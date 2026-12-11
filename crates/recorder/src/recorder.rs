@@ -37,6 +37,11 @@ const EARLY: i64 = SECOND / 500;
 /// The most slots filled with a repeated picture in one go.
 const FILL_BURST: i64 = 4;
 
+/// Slots that pass with no new picture before the screen counts as standing still and the
+/// last picture is repeated. At 60 fps that is 67 ms, so anything moving at 15 fps or more
+/// is left to capture alone.
+const STILL_SLOTS: i64 = 4;
+
 #[derive(Default)]
 pub struct Stats {
     /// Frames handed to the encoder.
@@ -268,11 +273,12 @@ impl Feed {
     /// Returns how long until it is worth calling again.
     fn fill(&mut self, now: i64) -> Duration {
         let current = (now - self.origin).div_euclid(self.interval);
-        // `frame` lets a picture fill the slot before the one it arrived in, so a slot is
-        // only capture's to fill until the slot after it has passed too.
-        self.repeat(current - 2, 0);
-        let due = (self.next + 2) * self.interval + self.origin - now;
-        Duration::from_nanos(due.clamp(SECOND / 1000, 2 * self.interval) as u64 * 100)
+        // Only once the screen has really stood still. Stepping in sooner competes with
+        // capture for the encoder: a repeat takes the opening a new picture was about to
+        // use, and the new picture is lost. Measured in a game: 9 pictures in 12 s.
+        self.repeat(current - STILL_SLOTS, 0);
+        let due = (self.next + STILL_SLOTS) * self.interval + self.origin - now;
+        Duration::from_nanos(due.clamp(SECOND / 1000, STILL_SLOTS * self.interval) as u64 * 100)
     }
 
     /// Gives the last picture to every empty slot up to and including `through`, for as
