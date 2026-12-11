@@ -17,7 +17,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAJOR_TYPE, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ANY_STREAM,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
     MFCreateAttributes, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFSTARTUP_FULL, MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4,
+    MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown,
+    MFStartup, MFTranscodeContainerType_MPEG4,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -32,8 +33,9 @@ pub type Problem = Box<dyn Error + Send + Sync>;
 
 /// Media Foundation counts time in tenths of a microsecond.
 const TICKS_A_SECOND: u128 = 10_000_000;
-/// Reads allowed to come back empty before the first picture after a seek.
-const PATIENCE: usize = 200;
+/// Frames looked through for the keyframe a cut starts on. A keyframe comes every second
+/// in our clips; this allows for one every minute at 60 fps.
+const PATIENCE: usize = 3600;
 /// How many more times, and how far apart, a clip still held open is sent to the bin.
 const RECYCLE_TRIES: usize = 5;
 const RECYCLE_WAIT: Duration = Duration::from_millis(100);
@@ -175,11 +177,11 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
             reader.SetCurrentMediaType(track as u32, None, kind)?;
         }
 
-        // A seek lands the picture on the keyframe at or before the time asked for, and
+        // A seek lands the picture on or near the keyframe before the time asked for, and
         // the sound at the time itself. Seeking again to that keyframe's own time starts
         // them together.
         seek(&reader, start)?;
-        let from = first_picture(&reader, picture as u32)?;
+        let from = keyframe_before(&reader, picture as u32, start)?;
         seek(&reader, from)?;
 
         let writer = writer(into)?;
@@ -194,6 +196,9 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
 
         let mut over = vec![false; tracks.len()];
         let mut length = 0;
+        // The picture starts on the keyframe and not before: a frame ahead of it could
+        // not be decoded.
+        let mut started = false;
         while over.iter().any(|over| !over) {
             let (mut track, mut flags, mut at) = (0, 0, 0);
             let mut sample: Option<IMFSample> = None;
@@ -220,7 +225,20 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
                 && !*done
                 && at >= from
             {
+                if track == picture && !started {
+                    if !keyframe(&sample).unwrap_or(true) {
+                        continue;
+                    }
+                    started = true;
+                }
                 sample.SetSampleTime(at - from)?;
+                // A frame can carry a second time, when it is to be decoded. Left counting
+                // from the old start, it has the writer put down a track longer than its
+                // frames (seen on the sound of a clip that was itself a cut).
+                if let Ok(decoded) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                    let decoded = (decoded as i64 - from).max(0);
+                    sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, decoded as u64)?;
+                }
                 writer.WriteSample(outputs[track], &sample)?;
                 if track == picture {
                     length = length.max(at - from + sample.GetSampleDuration().unwrap_or(0));
@@ -263,8 +281,23 @@ unsafe fn seek(reader: &IMFSourceReader, at: i64) -> windows::core::Result<()> {
     unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) }
 }
 
-/// The time of the next picture the reader gives.
-unsafe fn first_picture(reader: &IMFSourceReader, picture: u32) -> Result<i64, Problem> {
+/// Whether a frame can be decoded with nothing before it, if the file says.
+unsafe fn keyframe(sample: &IMFSample) -> Option<bool> {
+    unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
+        .ok()
+        .map(|clean| clean != 0)
+}
+
+/// The time of the keyframe a cut from `start` begins on: the last one at or before it,
+/// read on from where a seek to `start` has just put the reader. A seek does not always
+/// land on the keyframe itself (one file gave the frame ahead of it first), so the frames
+/// up to `start` are looked through. With no keyframe that early, the first one after.
+unsafe fn keyframe_before(
+    reader: &IMFSourceReader,
+    picture: u32,
+    start: i64,
+) -> Result<i64, Problem> {
+    let (mut first, mut last) = (None, None);
     for _ in 0..PATIENCE {
         let (mut flags, mut at) = (0, 0);
         let mut sample: Option<IMFSample> = None;
@@ -278,14 +311,24 @@ unsafe fn first_picture(reader: &IMFSourceReader, picture: u32) -> Result<i64, P
                 Some(&mut sample),
             )?;
         }
-        if sample.is_some() {
-            return Ok(at);
+        if let Some(sample) = sample {
+            // A file that does not say is taken to have landed on one.
+            if unsafe { keyframe(&sample) }.unwrap_or(first.is_none()) {
+                first.get_or_insert(at);
+                if at <= start {
+                    last = Some(at);
+                }
+            }
+            if at > start && first.is_some() {
+                break;
+            }
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             break;
         }
     }
-    Err("there is no picture at or after the start".into())
+    last.or(first)
+        .ok_or_else(|| "there is no picture at or after the start".into())
 }
 
 #[cfg(test)]
