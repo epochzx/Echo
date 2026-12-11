@@ -25,8 +25,8 @@ pub struct Audio {
     pub pc: bool,
     /// Record the default microphone.
     pub mic: bool,
-    /// The microphone's level in the mixed track, in percent of the PC audio's. The
-    /// microphone's own track is always at full level.
+    /// How loud the microphone is in the mixed track, in percent of what the device
+    /// delivers. The microphone's own track is always at full level.
     pub mic_volume: u32,
 }
 
@@ -70,7 +70,8 @@ impl Default for Audio {
         Self {
             pc: true,
             mic: true,
-            mic_volume: 50,
+            // Where Medal puts the microphone in its mix, measured from the user's clips.
+            mic_volume: 32,
         }
     }
 }
@@ -201,7 +202,7 @@ mod tests {
         let config = Config::parse("[audio]\nmic = false\n").unwrap();
         assert!(!config.audio.mic);
         assert!(config.audio.pc);
-        assert_eq!(config.audio.mic_volume, 50);
+        assert_eq!(config.audio.mic_volume, Audio::default().mic_volume);
     }
 
     #[test]
