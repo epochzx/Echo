@@ -86,6 +86,9 @@ pub struct Capture {
     pub clip_seconds: u32,
     /// What is recorded: `"game"`, `"hybrid"` or `"desktop"`.
     pub target: ClipTarget,
+    /// Which display is recorded when it is a display and not a game's window: Windows'
+    /// number for it, or 0 for the primary one, whichever that is.
+    pub monitor: u32,
 }
 
 /// What the recorder records, and so what a clip shows.
@@ -146,6 +149,7 @@ impl Default for Capture {
             codec: Codec::H265,
             clip_seconds: 30,
             target: ClipTarget::Game,
+            monitor: 0,
         }
     }
 }

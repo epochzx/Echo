@@ -1,5 +1,5 @@
-//! The settings screen. It edits a copy of the settings file; Save writes the file and
-//! tells a running recorder to read it again.
+//! The settings screen. Every change is written to the settings file as it is made, and a
+//! running recorder is told to read the file again.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -7,12 +7,14 @@ use std::rc::Rc;
 
 use gpui::{
     Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Window, canvas, div, prelude::*, px,
+    MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Window, canvas, deferred, div,
+    prelude::*, px,
 };
 use replay_core::config::{ClipTarget, Codec, Config, PcAudio};
+use replay_core::displays::{self, Display};
 use replay_core::hotkey::Hotkey;
 
-use crate::widgets::{button, choice, idle_button, key_cap, toggle};
+use crate::widgets::{button, choice, icon, key_cap, toggle};
 use crate::{format, link, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
@@ -23,13 +25,27 @@ const FRAME_RATES: [u32; 2] = [30, 60];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
 const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
 const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, ClipTarget::Desktop];
-/// Megabits per second, and how far one press of − or + moves it.
-const QUALITY: std::ops::RangeInclusive<u32> = 5..=150;
-const QUALITY_STEP: u32 = 5;
+/// Megabits per second: the slider's ends and the steps between them.
+const BITRATE_LEAST: u32 = 10;
+const BITRATE_MOST: u32 = 100;
+const BITRATE_STEP: u32 = 10;
 const MIC_LEVEL_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
+const MONITOR_LIST_WIDTH: f32 = 220.;
+/// Windows' icon for a list that drops down.
+const CHEVRON_DOWN: &str = "\u{e70d}";
+/// Set to `monitors` to open the settings with the monitor list dropped down, for looking
+/// at it without a click.
+pub const SHOW: &str = "REPLAY_SHOW";
+
+/// The settings that are set by dragging.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    Bitrate,
+    Mic,
+}
 
 pub struct Settings {
     path: PathBuf,
@@ -37,15 +53,24 @@ pub struct Settings {
     saved: Config,
     /// Why the file could not be read. Nothing is saved over a file like that.
     unreadable: Option<SharedString>,
-    /// The settings as the screen has them.
+    /// The settings as the screen has them. The same as `saved` but while a slider is
+    /// being dragged, or when the file could not be written.
     draft: Config,
     /// Waiting for the key that becomes the clip hotkey.
     capturing: bool,
     keys: FocusHandle,
-    /// Where the mic level slider is on screen, for turning a mouse position into a level.
-    slider: Rc<Cell<Bounds<Pixels>>>,
-    sliding: bool,
-    note: Option<SharedString>,
+    /// Where each slider is on screen, for turning a mouse position into a value.
+    sliders: [Rc<Cell<Bounds<Pixels>>>; 2],
+    /// The slider being dragged. Its setting is saved when it is let go.
+    sliding: Option<Slider>,
+    /// The displays connected when the monitor list was last opened.
+    displays: Vec<Display>,
+    choosing_monitor: bool,
+    /// Where the button that opens the monitor list is, so a click on it is not also taken
+    /// as a click away from the list.
+    monitor_button: Rc<Cell<Bounds<Pixels>>>,
+    /// Why the last change was not saved.
+    problem: Option<SharedString>,
 }
 
 /// The settings file was written.
@@ -67,9 +92,12 @@ impl Settings {
             unreadable,
             capturing: false,
             keys: cx.focus_handle(),
-            slider: Rc::default(),
-            sliding: false,
-            note: None,
+            sliders: Default::default(),
+            sliding: None,
+            displays: displays::connected(),
+            choosing_monitor: std::env::var(SHOW).is_ok_and(|show| show == "monitors"),
+            monitor_button: Rc::default(),
+            problem: None,
         }
     }
 
@@ -78,39 +106,31 @@ impl Settings {
         &self.saved
     }
 
+    /// Makes a change and saves it, unless it comes from a slider still being dragged:
+    /// that is saved once, when the slider is let go.
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Config)) {
         change(&mut self.draft);
-        self.note = None;
+        if self.sliding.is_none() {
+            self.save(cx);
+        }
         cx.notify();
     }
 
+    /// Writes the settings to the file if they differ from it, and has a running recorder
+    /// read them. A file that could not be read is never written over.
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.unreadable.is_some() {
+        if self.unreadable.is_some() || self.draft == self.saved {
             return;
         }
-        self.note = Some(match self.draft.save(&self.path) {
+        match self.draft.save(&self.path) {
             Ok(()) => {
-                // What a running recorder has to start over for.
-                let restarts = self.draft.capture != self.saved.capture
-                    || self.draft.audio != self.saved.audio;
                 self.saved = self.draft.clone();
+                self.problem = None;
                 cx.emit(Saved(self.saved.clone()));
-                match (link::reload(), restarts) {
-                    (true, true) => "Saved. The recorder started its replay buffer again.",
-                    (true, false) => "Saved. The recorder is using the new settings.",
-                    (false, _) => "Saved. The recorder will use them when it starts.",
-                }
-                .into()
+                link::reload();
             }
-            Err(e) => format!("Not saved: {e}").into(),
-        });
-        cx.notify();
-    }
-
-    fn revert(&mut self, cx: &mut Context<Self>) {
-        self.draft = self.saved.clone();
-        self.capturing = false;
-        self.note = None;
+            Err(e) => self.problem = Some(format!("That change was not saved: {e}").into()),
+        }
         cx.notify();
     }
 
@@ -159,12 +179,90 @@ impl Settings {
         .detach();
     }
 
-    /// Sets the mic level from where the mouse is along the slider.
-    fn slide_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let level = level_at(f32::from(x - self.slider.get().origin.x));
-        if level != self.draft.audio.mic_volume {
-            self.change(cx, |draft| draft.audio.mic_volume = level);
+    /// Sets a slider's setting from where the mouse is along it.
+    fn slide_to(&mut self, slider: Slider, x: Pixels, cx: &mut Context<Self>) {
+        let along = fraction_at(f32::from(x - self.sliders[slider as usize].get().origin.x));
+        match slider {
+            Slider::Bitrate => {
+                let bitrate = bitrate_at(along);
+                if bitrate != self.draft.capture.bitrate_mbps {
+                    self.change(cx, |draft| draft.capture.bitrate_mbps = bitrate);
+                }
+            }
+            Slider::Mic => {
+                let level = (along * MIC_LEVEL_MOST as f32).round() as u32;
+                if level != self.draft.audio.mic_volume {
+                    self.change(cx, |draft| draft.audio.mic_volume = level);
+                }
+            }
         }
+    }
+
+    /// A slider with its knob `along` the way from 0 to 1, and what it is set to beside it.
+    fn slider(
+        &self,
+        slider: Slider,
+        along: f32,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let along = along.clamp(0., 1.);
+        let place = self.sliders[slider as usize].clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id(("slider", slider as usize))
+                    .relative()
+                    .w(px(SLIDER_WIDTH))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.sliding = Some(slider);
+                            this.slide_to(slider, event.position.x, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(theme::hover())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(along * SLIDER_WIDTH))
+                                    .rounded_full()
+                                    .bg(theme::accent()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(along * (SLIDER_WIDTH - SLIDER_KNOB)))
+                            .size(px(SLIDER_KNOB))
+                            .rounded_full()
+                            .bg(theme::text()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(72.))
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child(value),
+            )
     }
 
     fn hotkey_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -240,8 +338,8 @@ impl Settings {
         row(
             "Clip target",
             "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-             only clips your game. Desktop lets you clip your entire screen even when no game \
-             is open",
+             only clips your game. Entire screen lets you clip your entire screen even when \
+             no game is open",
             div()
                 .flex()
                 .gap_2()
@@ -328,38 +426,130 @@ impl Settings {
     }
 
     fn quality_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // A bitrate written into the file by hand is shown as it is, with the knob at the
+        // nearest end if it is off the slider.
         let current = self.draft.capture.bitrate_mbps;
-        let step = |by: i64| {
-            move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.change(cx, |draft| {
-                    let moved = i64::from(draft.capture.bitrate_mbps) + by;
-                    draft.capture.bitrate_mbps =
-                        moved.clamp(i64::from(*QUALITY.start()), i64::from(*QUALITY.end())) as u32;
-                });
-            }
-        };
+        let along = current.clamp(BITRATE_LEAST, BITRATE_MOST) - BITRATE_LEAST;
         row(
             "Bitrate",
             "Higher looks better but makes file sizes bigger",
+            self.slider(
+                Slider::Bitrate,
+                along as f32 / (BITRATE_MOST - BITRATE_LEAST) as f32,
+                format!("{current} Mbps"),
+                cx,
+            ),
+        )
+    }
+
+    fn monitor_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let setting = self.draft.capture.monitor;
+        let chosen = displays::chosen(&self.displays, setting).map(|display| display.number);
+        let label = displays::chosen(&self.displays, setting)
+            .map_or_else(|| "No monitor found".to_owned(), Display::label);
+        let open = self.choosing_monitor;
+        let place = self.monitor_button.clone();
+        let button_place = self.monitor_button.clone();
+        row(
+            "Monitor",
+            "What screen to clip or record",
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    button("quality-down", "\u{2212}", false)
-                        .on_click(cx.listener(step(-i64::from(QUALITY_STEP)))),
-                )
+                .relative()
                 .child(
                     div()
-                        .w(px(84.))
+                        .id("monitor")
+                        .relative()
+                        .h(px(30.))
+                        .w(px(MONITOR_LIST_WIDTH))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if open {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .bg(theme::raised())
                         .text_sm()
-                        .text_center()
-                        .child(format!("{current} Mbps")),
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choosing_monitor = !this.choosing_monitor;
+                            if this.choosing_monitor {
+                                this.displays = displays::connected();
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .size_full(),
+                        )
+                        .child(label)
+                        .child(
+                            icon(CHEVRON_DOWN)
+                                .text_size(px(10.))
+                                .text_color(theme::muted()),
+                        ),
                 )
-                .child(
-                    button("quality-up", "+", false)
-                        .on_click(cx.listener(step(i64::from(QUALITY_STEP)))),
-                ),
+                .when(open, |control| {
+                    control.child(deferred(
+                        div()
+                            .id("monitors")
+                            .occlude()
+                            .absolute()
+                            .top(px(34.))
+                            .right_0()
+                            .w(px(MONITOR_LIST_WIDTH))
+                            .p_1()
+                            .flex()
+                            .flex_col()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::raised())
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    // A click on the button closes the list itself.
+                                    if !button_place.get().contains(&event.position) {
+                                        this.choosing_monitor = false;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .children(self.displays.iter().map(|display| {
+                                let number = display.number;
+                                // The primary display is kept as "the primary one", so
+                                // the setting follows it if Windows is told to use another.
+                                let setting = if display.primary { 0 } else { number };
+                                div()
+                                    .id(("monitor-choice", number as usize))
+                                    .h(px(30.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .text_sm()
+                                    .text_color(if chosen == Some(number) {
+                                        theme::text()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.choosing_monitor = false;
+                                        this.change(cx, |draft| draft.capture.monitor = setting);
+                                    }))
+                                    .child(display.label())
+                            })),
+                    ))
+                }),
         )
     }
 
@@ -400,99 +590,17 @@ impl Settings {
     }
 
     fn mic_level_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let level = self.draft.audio.mic_volume.min(MIC_LEVEL_MOST);
-        let along = level as f32 / MIC_LEVEL_MOST as f32;
-        let place = self.slider.clone();
+        let level = self.draft.audio.mic_volume;
         row(
             "Microphone volume",
             "",
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .id("mic-level")
-                        .relative()
-                        .w(px(SLIDER_WIDTH))
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                this.sliding = true;
-                                this.slide_to(event.position.x, cx);
-                            }),
-                        )
-                        .child(
-                            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
-                                .absolute()
-                                .size_full(),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(theme::hover())
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(px(along * SLIDER_WIDTH))
-                                        .rounded_full()
-                                        .bg(theme::accent()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(along * (SLIDER_WIDTH - SLIDER_KNOB)))
-                                .size(px(SLIDER_KNOB))
-                                .rounded_full()
-                                .bg(theme::text()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(44.))
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(format!("{}%", self.draft.audio.mic_volume)),
-                ),
+            self.slider(
+                Slider::Mic,
+                level as f32 / MIC_LEVEL_MOST as f32,
+                format!("{level}%"),
+                cx,
+            ),
         )
-    }
-
-    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let changed = self.draft != self.saved;
-        let can_save = changed && self.unreadable.is_none();
-        div()
-            .mx_auto()
-            .w_full()
-            .max_w(px(PAGE_WIDTH))
-            .px_6()
-            .py_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(if can_save {
-                button("save", "Save", true)
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                    .into_any_element()
-            } else {
-                idle_button("Save").into_any_element()
-            })
-            .child(if changed {
-                button("revert", "Undo changes", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.revert(cx)))
-                    .into_any_element()
-            } else {
-                idle_button("Undo changes").into_any_element()
-            })
-            .when_some(self.note.clone(), |footer, note| {
-                footer.child(div().text_sm().text_color(theme::muted()).child(note))
-            })
     }
 }
 
@@ -504,17 +612,23 @@ impl Render for Settings {
             .flex()
             .flex_col()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if this.sliding {
+                if let Some(slider) = this.sliding {
                     if event.pressed_button == Some(MouseButton::Left) {
-                        this.slide_to(event.position.x, cx);
+                        this.slide_to(slider, event.position.x, cx);
                     } else {
-                        this.sliding = false;
+                        // Let go somewhere the window did not see.
+                        this.sliding = None;
+                        this.save(cx);
                     }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.sliding = false),
+                cx.listener(|this, _, _, cx| {
+                    if this.sliding.take().is_some() {
+                        this.save(cx);
+                    }
+                }),
             )
             .child(
                 div()
@@ -545,6 +659,17 @@ impl Render for Settings {
                                     )),
                             )
                             })
+                            .when_some(self.problem.clone(), |page, problem| {
+                                page.child(
+                                    div()
+                                        .p_3()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::problem())
+                                        .text_sm()
+                                        .child(problem),
+                                )
+                            })
                             .child(
                                 section("Clips")
                                     .child(self.hotkey_row(cx))
@@ -557,7 +682,8 @@ impl Render for Settings {
                                     .child(self.resolution_row(cx))
                                     .child(self.frame_rate_row(cx))
                                     .child(self.quality_row(cx))
-                                    .child(self.codec_row(cx)),
+                                    .child(self.codec_row(cx))
+                                    .child(self.monitor_row(cx)),
                             )
                             .child(
                                 section("Audio")
@@ -576,15 +702,6 @@ impl Render for Settings {
                                     .child(self.mic_level_row(cx)),
                             ),
                     ),
-            )
-            // Outside what scrolls, so Save is always in reach.
-            .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .bg(theme::panel())
-                    .child(self.footer(cx)),
             )
     }
 }
@@ -607,11 +724,16 @@ fn hotkey_from(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Opti
     Hotkey::parse(&written).ok()
 }
 
-/// The mic level for a mouse this far along the slider from its left edge. The knob's
-/// middle follows the mouse, so the ends are half a knob in from the slider's own.
-fn level_at(along: f32) -> u32 {
-    let along = (along - SLIDER_KNOB / 2.) / (SLIDER_WIDTH - SLIDER_KNOB);
-    (along.clamp(0., 1.) * MIC_LEVEL_MOST as f32).round() as u32
+/// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
+/// The knob's middle follows the mouse, so the ends are half a knob in from the slider's.
+fn fraction_at(along: f32) -> f32 {
+    ((along - SLIDER_KNOB / 2.) / (SLIDER_WIDTH - SLIDER_KNOB)).clamp(0., 1.)
+}
+
+/// The bitrate this far along its slider: one of the steps from least to most.
+fn bitrate_at(along: f32) -> u32 {
+    let steps = (BITRATE_MOST - BITRATE_LEAST) / BITRATE_STEP;
+    BITRATE_LEAST + (along * steps as f32).round() as u32 * BITRATE_STEP
 }
 
 /// A titled block of settings.
@@ -688,11 +810,20 @@ mod tests {
     }
 
     #[test]
-    fn the_slider_covers_the_whole_range() {
-        assert_eq!(level_at(-50.), 0);
-        assert_eq!(level_at(SLIDER_KNOB / 2.), 0);
-        assert_eq!(level_at(SLIDER_WIDTH / 2.), 50);
-        assert_eq!(level_at(SLIDER_WIDTH - SLIDER_KNOB / 2.), MIC_LEVEL_MOST);
-        assert_eq!(level_at(SLIDER_WIDTH + 400.), MIC_LEVEL_MOST);
+    fn a_slider_covers_the_whole_range() {
+        assert_eq!(fraction_at(-50.), 0.);
+        assert_eq!(fraction_at(SLIDER_KNOB / 2.), 0.);
+        assert_eq!(fraction_at(SLIDER_WIDTH / 2.), 0.5);
+        assert_eq!(fraction_at(SLIDER_WIDTH - SLIDER_KNOB / 2.), 1.);
+        assert_eq!(fraction_at(SLIDER_WIDTH + 400.), 1.);
+    }
+
+    #[test]
+    fn the_bitrate_slider_moves_in_steps_of_ten() {
+        assert_eq!(bitrate_at(0.), 10);
+        assert_eq!(bitrate_at(0.04), 10);
+        assert_eq!(bitrate_at(0.07), 20);
+        assert_eq!(bitrate_at(0.5), 60);
+        assert_eq!(bitrate_at(1.), 100);
     }
 }

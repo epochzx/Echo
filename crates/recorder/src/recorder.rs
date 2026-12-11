@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use replay_core::config;
+use replay_core::{config, displays};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
 use windows::core::Result;
 
@@ -88,9 +88,13 @@ impl Recorder {
         let gpu = Gpu::new()?;
         let source = match only {
             Some(only) => Source::window(only)?,
-            None => Source::monitor(unsafe {
-                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
-            })?,
+            // The display the settings name, or the primary one if that one is not there.
+            None => Source::monitor(
+                displays::chosen(&displays::connected(), capture.monitor).map_or_else(
+                    || unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
+                    |display| HMONITOR(display.handle as _),
+                ),
+            )?,
         };
         // The display is captured whole and scaled, if at all, on its way to the encoder.
         let (width, height) = capture.picture_size(source.width, source.height);

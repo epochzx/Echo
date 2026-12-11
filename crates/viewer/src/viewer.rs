@@ -132,15 +132,17 @@ impl Viewer {
             || self.settings.read(cx).saved().clone(),
             |s| s.config.clone(),
         );
-        // A recorder with nothing to record says so with an empty name.
-        let recording = status.filter(|status| !status.app.is_empty());
-        let (state, detail): (&str, SharedString) = match (&self.recorder, recording) {
-            (_, Some(status)) => ("Recording", status.app.clone().into()),
-            (Some(_), None) => ("No game detected", "".into()),
-            (None, _) if self.starting.is_some() => ("Starting", "".into()),
-            (None, _) => ("Recorder not running", "".into()),
+        // What a press of the hotkey would clip. With no recorder there is nothing to say
+        // it, which is a different thing from a recorder with nothing to record.
+        let (state, game): (&str, Option<SharedString>) = match &self.recorder {
+            Some(_) => {
+                let (state, game) = format::clipping(status);
+                (state, game.map(|game| game.to_owned().into()))
+            }
+            None if self.starting.is_some() => ("Starting", None),
+            None => ("Recorder not running", None),
         };
-        let running = recording.is_some();
+        let running = status.is_some_and(|status| !status.app.is_empty());
 
         div()
             .window_control_area(WindowControlArea::Drag)
@@ -168,23 +170,22 @@ impl Viewer {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .text_sm()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .line_height(px(14.))
-                                    .text_color(theme::muted())
+                                    .flex_none()
+                                    .when(!running, |state| state.text_color(theme::muted()))
                                     .child(state),
                             )
-                            .when(!detail.is_empty(), |block| {
-                                block.child(
+                            .when_some(game, |line, game| {
+                                line.child(
                                     div()
-                                        .max_w(px(260.))
-                                        .text_sm()
-                                        .line_height(px(16.))
+                                        .max_w(px(240.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .truncate()
-                                        .child(detail),
+                                        .child(game),
                                 )
                             }),
                     ),

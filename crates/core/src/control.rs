@@ -34,11 +34,14 @@ pub fn is_ours(app: &str) -> bool {
 /// What the running recorder says about itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
-    /// The app a clip saved now would be filed under: the last one in front that is not
-    /// part of this app.
+    /// What a clip saved now would be filed under: the game's title, or "Desktop". Empty
+    /// when nothing is being recorded.
     pub app: String,
-    /// What is being recorded, in words: size, frame rate, quality, encoder.
+    /// What is being recorded, in words: size, frame rate, quality, encoder. Empty when
+    /// nothing is.
     pub recording: String,
+    /// The picture is a whole display, not one game's window.
+    pub whole_display: bool,
     /// The settings in use. They differ from the file's until the recorder reloads.
     pub config: Config,
 }
@@ -64,6 +67,7 @@ mod tests {
         let status = Status {
             app: "bf6".to_owned(),
             recording: "2560x1440 at 60 fps, 50 Mbps H.265 on \"an encoder\"".to_owned(),
+            whole_display: true,
             config: Config::default(),
         };
         let text = status.encode().unwrap();
@@ -82,6 +86,7 @@ mod tests {
         let status = Status {
             app: "x".repeat(STATUS_SIZE),
             recording: String::new(),
+            whole_display: false,
             config: Config::default(),
         };
         assert_eq!(status.encode(), None);

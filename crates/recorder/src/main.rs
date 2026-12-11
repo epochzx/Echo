@@ -323,15 +323,20 @@ impl Session {
     /// The note the viewer reads. With nothing being recorded, `app` and `recording` are
     /// empty.
     fn status(&self, config: &Config) -> Status {
-        let (app, recording) = self
-            .running
-            .as_ref()
-            .map_or_else(Default::default, |(recorder, target)| {
-                (target.title.clone(), recorder.describe())
-            });
+        let (app, recording, whole_display) =
+            self.running
+                .as_ref()
+                .map_or_else(Default::default, |(recorder, target)| {
+                    (
+                        target.title.clone(),
+                        recorder.describe(),
+                        target.window.is_none(),
+                    )
+                });
         Status {
             app,
             recording,
+            whole_display,
             config: config.clone(),
         }
     }

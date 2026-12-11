@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use replay_core::config::{Capture, ClipTarget, PcAudio};
+use replay_core::control::Status;
 
 /// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
 pub fn size(bytes: u64) -> String {
@@ -65,7 +66,20 @@ pub fn clip_target(target: ClipTarget) -> &'static str {
     match target {
         ClipTarget::Game => "Game only",
         ClipTarget::Hybrid => "Hybrid",
-        ClipTarget::Desktop => "Desktop",
+        ClipTarget::Desktop => "Entire screen",
+    }
+}
+
+/// What the top bar says a press of the hotkey would clip, from what the recorder says
+/// about itself: the words, and the game's name to follow them when it is a game's window.
+pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
+    match status.filter(|status| !status.app.is_empty()) {
+        None => ("Nothing to clip", None),
+        Some(status) if !status.whole_display => ("Clipping", Some(&status.app)),
+        Some(status) if status.config.capture.target == ClipTarget::Desktop => {
+            ("Clipping entire screen", None)
+        }
+        Some(_) => ("Clipping desktop", None),
     }
 }
 
@@ -152,6 +166,32 @@ mod tests {
         assert_eq!(day(date(2026, 12, 11), today), "Yesterday");
         assert_eq!(day(date(2026, 12, 3), today), "Thursday, December 3");
         assert_eq!(day(date(2025, 12, 31), today), "December 31, 2025");
+    }
+
+    #[test]
+    fn the_top_bar_says_what_a_clip_would_be_of() {
+        use replay_core::config::Config;
+
+        let status = |app: &str, whole_display, target| {
+            let mut config = Config::default();
+            config.capture.target = target;
+            Status {
+                app: app.to_owned(),
+                recording: String::new(),
+                whole_display,
+                config,
+            }
+        };
+        assert_eq!(clipping(None), ("Nothing to clip", None));
+        let idle = status("", false, ClipTarget::Game);
+        assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
+        let game = status("Battlefield 6", false, ClipTarget::Hybrid);
+        assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
+        let desktop = status("Desktop", true, ClipTarget::Hybrid);
+        assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
+        let screen = status("Battlefield 6", true, ClipTarget::Desktop);
+        assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
+        assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
     }
 
     #[test]

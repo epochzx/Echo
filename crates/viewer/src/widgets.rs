@@ -38,23 +38,6 @@ pub fn button(
         .child(label.into())
 }
 
-/// A button that cannot be pressed right now.
-pub fn idle_button(label: impl Into<SharedString>) -> Div {
-    div()
-        .h(px(30.))
-        .px_3()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::border())
-        .text_sm()
-        .text_color(theme::faint())
-        .child(label.into())
-}
-
 /// One of a row of choices of which exactly one is picked.
 pub fn choice(
     id: impl Into<ElementId>,
