@@ -127,22 +127,76 @@ impl Config {
         }
     }
 
-    fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(text)
+    fn parse(text: &str) -> Result<Self, Problem> {
+        let config: Self = toml::from_str(text).map_err(Problem::Syntax)?;
+        config.check().map_err(Problem::Value)?;
+        Ok(config)
+    }
+
+    /// Refuses values the recorder cannot run with.
+    fn check(&self) -> Result<(), String> {
+        let within = |name: &str, value: u32, range: std::ops::RangeInclusive<u32>| {
+            if range.contains(&value) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{name} is {value}; it must be from {} to {}",
+                    range.start(),
+                    range.end()
+                ))
+            }
+        };
+        within("capture.fps", self.capture.fps, 1..=240)?;
+        within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
+        within("capture.clip_seconds", self.capture.clip_seconds, 5..=600)?;
+        within("audio.mic_volume", self.audio.mic_volume, 0..=200)
+    }
+
+    /// Writes the settings file, creating its folder. The file is replaced in one step, so
+    /// a reader never sees half of it.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let unfinished = path.with_extension("toml.new");
+        fs::write(&unfinished, text)?;
+        fs::rename(&unfinished, path)
+    }
+}
+
+impl Capture {
+    /// Memory the replay buffer needs for the picture at these settings, in megabytes.
+    pub fn buffer_megabytes(&self) -> u32 {
+        self.bitrate_mbps * self.clip_seconds / 8
     }
 }
 
 #[derive(Debug)]
 pub enum ConfigError {
-    Read {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
+    Read { path: PathBuf, source: io::Error },
+    Parse { path: PathBuf, source: Problem },
 }
+
+/// What is wrong with a settings file that could be read.
+#[derive(Debug)]
+pub enum Problem {
+    /// Not TOML, or a key or value of the wrong kind.
+    Syntax(toml::de::Error),
+    /// A number the recorder cannot run with.
+    Value(String),
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Problem::Syntax(error) => error.fmt(f),
+            Problem::Value(problem) => f.write_str(problem),
+        }
+    }
+}
+
+impl std::error::Error for Problem {}
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -206,6 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn a_number_the_recorder_cannot_use_is_an_error() {
+        let error = Config::parse("[capture]\nfps = 0\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "capture.fps is 0; it must be from 1 to 240"
+        );
+        assert!(Config::parse("[capture]\nclip_seconds = 4\n").is_err());
+        assert!(Config::parse("[capture]\nbitrate_mbps = 301\n").is_err());
+        assert!(Config::parse("[audio]\nmic_volume = 201\n").is_err());
+        assert!(Config::parse("[audio]\nmic_volume = 0\n").is_ok());
+    }
+
+    #[test]
     fn unknown_key_is_an_error() {
         assert!(Config::parse("[capture]\nframerate = 60\n").is_err());
     }
@@ -214,6 +281,33 @@ mod tests {
     fn defaults_survive_a_round_trip() {
         let text = toml::to_string(&Config::default()).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn saved_settings_read_back_the_same() {
+        let folder = env::temp_dir().join(format!("replay-config-test-{}", std::process::id()));
+        let path = folder.join("nested").join("config.toml");
+        let mut config = Config {
+            library_dir: PathBuf::from("D:\\Clips \u{e9}"),
+            ..Config::default()
+        };
+        config.capture.clip_seconds = 60;
+        config.audio.mic = false;
+        config.hotkeys.clip = Hotkey::parse("Ctrl+F9").unwrap();
+
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        // Saving again replaces the file that is there.
+        config.capture.fps = 30;
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        assert!(!path.with_extension("toml.new").exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn buffer_size_follows_quality_and_length() {
+        assert_eq!(Capture::default().buffer_megabytes(), 187);
     }
 
     #[test]

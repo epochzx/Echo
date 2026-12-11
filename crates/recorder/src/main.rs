@@ -26,12 +26,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use replay_core::config::Config;
+use replay_core::control::{RELOAD, Status, is_ours};
 use replay_core::library::{ClipTime, Library};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{INFINITE, SetEvent};
+use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
 };
@@ -43,10 +44,14 @@ use crate::recorder::{Clip, Recorder};
 
 const USAGE: &str = "usage: replay-recorder          record until stopped
        replay-recorder clip     save a clip from the running recorder
+       replay-recorder reload   have the running recorder read the settings again
        replay-recorder stop     stop the running recorder";
 
 /// Triggers closer together than this make one clip, as in Medal.
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// How often the recorder looks at which app is in front.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// The stop event, for the console handler, which Windows calls on a thread of its own.
 static STOP: AtomicIsize = AtomicIsize::new(0);
@@ -71,6 +76,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         [] => record(),
         ["clip"] => signal(control::CLIP),
+        ["reload"] => signal(RELOAD),
         ["stop"] => signal(control::STOP),
         _ => Err(USAGE.into()),
     }
@@ -85,32 +91,40 @@ fn signal(event: &str) -> Result<(), Box<dyn Error>> {
 }
 
 fn record() -> Result<(), Box<dyn Error>> {
-    let config = Config::load(&Config::path())?;
+    let mut config = Config::load(&Config::path())?;
     let Some(control) = Control::claim()? else {
         return Err("replay-recorder is already running".into());
     };
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
-    let recorder = Recorder::start(&config.capture, &config.audio)?;
-    let library = Library::new(&config.library_dir);
+    let mut recorder = Recorder::start(&config.capture, &config.audio)?;
+    let mut library = Library::new(&config.library_dir);
     keys::listen(config.hotkeys.clip, control.clip)?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
 
-    println!("recording {}", recorder.describe());
-    println!("sound: {}", recorder.sound());
-    println!(
-        "{} saves the last {} s under {}",
-        config.hotkeys.clip,
-        config.capture.clip_seconds,
-        library.root().display()
-    );
+    // The last app in front that is not part of this one: where a clip is filed.
+    let mut app = "Desktop".to_owned();
+    note_app_in_front(&mut app);
+    announce(&recorder, &config, &library);
+    control.publish(&status(&recorder, &config, &app));
 
     let (clips, saver) = start_saver();
     let mut last_clip: Option<Instant> = None;
+    let mut last_look = Instant::now();
     loop {
-        match wait(&[control.clip, control.stop]) {
+        let woken = wait(
+            &[control.clip, control.stop, control.reload],
+            LOOK.saturating_sub(last_look.elapsed()),
+        );
+        if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(0)) {
+            last_look = Instant::now();
+            if note_app_in_front(&mut app) {
+                control.publish(&status(&recorder, &config, &app));
+            }
+        }
+        match woken {
             Wake::Event(0) => {
                 if last_clip.is_some_and(|at| at.elapsed() < CLIP_COOLDOWN) {
                     continue;
@@ -119,14 +133,40 @@ fn record() -> Result<(), Box<dyn Error>> {
                 match recorder.clip() {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
-                        let app = foreground::app_name().unwrap_or_else(|| "Desktop".to_owned());
                         let _ = clips.send((library.clip_path(&app, &local_time()), clip));
                     }
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
             }
+            Wake::Event(2) => {
+                let changed = match Config::load(&Config::path()) {
+                    Ok(changed) if changed != config => changed,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("settings not applied: {e}");
+                        continue;
+                    }
+                };
+                if changed.capture != config.capture || changed.audio != config.audio {
+                    // The new recording starts before the old one stops, so settings that
+                    // cannot be recorded with leave the old one running.
+                    match Recorder::start(&changed.capture, &changed.audio) {
+                        Ok(started) => std::mem::replace(&mut recorder, started).stop(),
+                        Err(e) => {
+                            eprintln!("settings not applied: {e}");
+                            continue;
+                        }
+                    }
+                }
+                keys::rebind(changed.hotkeys.clip);
+                library = Library::new(&changed.library_dir);
+                config = changed;
+                announce(&recorder, &config, &library);
+                control.publish(&status(&recorder, &config, &app));
+            }
             Wake::Event(_) | Wake::Failed => break,
             Wake::Messages => pump_messages(),
+            Wake::Nothing => {}
         }
     }
 
@@ -146,16 +186,54 @@ fn record() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn announce(recorder: &Recorder, config: &Config, library: &Library) {
+    println!("recording {}", recorder.describe());
+    println!("sound: {}", recorder.sound());
+    println!(
+        "{} saves the last {} s under {}",
+        config.hotkeys.clip,
+        config.capture.clip_seconds,
+        library.root().display()
+    );
+}
+
+fn status(recorder: &Recorder, config: &Config, app: &str) -> Status {
+    Status {
+        app: app.to_owned(),
+        recording: recorder.describe(),
+        config: config.clone(),
+    }
+}
+
+/// Keeps `app` as the last app in front that is not part of this one, so a clip asked for
+/// from the viewer is still filed under the game. True if it changed.
+fn note_app_in_front(app: &mut String) -> bool {
+    match foreground::app_name() {
+        Some(front) if !is_ours(&front) && front != *app => {
+            *app = front;
+            true
+        }
+        _ => false,
+    }
+}
+
 enum Wake {
     /// The event at this index was set.
     Event(usize),
     /// The thread's message queue has something in it.
     Messages,
+    /// The time ran out.
+    Nothing,
     Failed,
 }
 
-fn wait(events: &[HANDLE]) -> Wake {
-    let woken = unsafe { MsgWaitForMultipleObjects(Some(events), false, INFINITE, QS_ALLINPUT) };
+fn wait(events: &[HANDLE], at_most: Duration) -> Wake {
+    let woken = unsafe {
+        MsgWaitForMultipleObjects(Some(events), false, at_most.as_millis() as u32, QS_ALLINPUT)
+    };
+    if woken == WAIT_TIMEOUT {
+        return Wake::Nothing;
+    }
     match woken.0.checked_sub(WAIT_OBJECT_0.0) {
         Some(index) if (index as usize) < events.len() => Wake::Event(index as usize),
         Some(index) if index as usize == events.len() => Wake::Messages,

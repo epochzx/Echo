@@ -1,7 +1,9 @@
 //! Where clips live under the library root. The layout follows Medal's, so a library reads
 //! the same in Explorer: `Clips\<Game>\<clip>.mp4`, with `Thumbnails\<clip>.jpg` beside.
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
@@ -26,6 +28,62 @@ impl Library {
         self.root.join("Thumbnails")
     }
 
+    /// Where the still picture shown for `clip` in the gallery is kept.
+    pub fn thumbnail_path(&self, clip: &Path) -> PathBuf {
+        let mut name = clip.file_stem().unwrap_or_default().to_owned();
+        name.push(".jpg");
+        self.thumbnails_dir().join(name)
+    }
+
+    /// Every clip in the library, newest first. Read from the folders alone, without
+    /// opening a clip, so a large library lists at once. No library yet gives no clips.
+    pub fn clips(&self) -> Vec<ClipFile> {
+        let mut clips = Vec::new();
+        for game in entries(&self.root.join("Clips")) {
+            if !game.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = game.file_name().to_string_lossy().into_owned();
+            for file in entries(&game.path()) {
+                let path = file.path();
+                let is_clip = path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
+                let Ok(details) = file.metadata() else {
+                    continue;
+                };
+                if is_clip && details.is_file() {
+                    clips.push(ClipFile {
+                        path,
+                        game: name.clone(),
+                        size: details.len(),
+                        saved: details.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    });
+                }
+            }
+        }
+        clips.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.path.cmp(&b.path)));
+        clips
+    }
+}
+
+/// One clip as the folders describe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipFile {
+    pub path: PathBuf,
+    /// The folder it is filed under.
+    pub game: String,
+    /// Bytes.
+    pub size: u64,
+    /// When the file was last written.
+    pub saved: SystemTime,
+}
+
+fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(folder).into_iter().flatten().flatten()
+}
+
+impl Library {
     /// Where a clip of `game` saved at `at` goes. The name follows Medal's pattern with
     /// our own prefix: `Replay<Game><yyyyMMddHHmmssfff>.mp4`, the game without spaces.
     pub fn clip_path(&self, game: &str, at: &ClipTime) -> PathBuf {
@@ -107,6 +165,49 @@ mod tests {
         assert_eq!(
             Library::new(r"D:\Replay").clip_path("Battlefield 6", &at),
             Path::new(r"D:\Replay\Clips\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
+        );
+    }
+
+    #[test]
+    fn lists_clips_newest_first_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("replay-library-test-{}", std::process::id()));
+        let library = Library::new(&root);
+        assert!(library.clips().is_empty(), "no library yet");
+
+        let old = library.clips_dir("Alpha").join("ReplayAlpha1.mp4");
+        let new = library.clips_dir("Beta Game").join("ReplayBetaGame2.MP4");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&old, b"12345").unwrap();
+        fs::write(&new, b"123").unwrap();
+        fs::write(old.with_extension("mp4.partial"), b"half written").unwrap();
+        fs::write(
+            root.join("Clips").join("stray.mp4"),
+            b"not in a game folder",
+        )
+        .unwrap();
+        let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+
+        let clips = library.clips();
+        assert_eq!(clips.len(), 2);
+        assert_eq!((clips[0].path.as_path(), clips[0].size), (new.as_path(), 3));
+        assert_eq!(clips[0].game, "Beta Game");
+        assert_eq!((clips[1].path.as_path(), clips[1].size), (old.as_path(), 5));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_thumbnail_is_named_for_its_clip() {
+        let library = Library::new(r"D:\Replay");
+        assert_eq!(
+            library.thumbnail_path(Path::new(r"D:\Replay\Clips\Alpha\ReplayAlpha1.mp4")),
+            Path::new(r"D:\Replay\Thumbnails\ReplayAlpha1.jpg")
         );
     }
 

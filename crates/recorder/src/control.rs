@@ -1,23 +1,30 @@
-//! How the running recorder is told to do things from outside: two named Windows events.
-//! `replay-recorder clip` and `replay-recorder stop` set them, and the hotkey sets the clip
-//! event too, so there is one path for every trigger.
+//! How the running recorder is told to do things from outside, and how it says what it is
+//! doing: named Windows events and a block of shared memory. `replay-recorder clip` and
+//! `replay-recorder stop` set the events, the viewer sets them too, and the hotkey sets the
+//! clip event, so there is one path for every trigger. The names are in `replay_core`.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub use replay_core::control::{CLIP, STOP};
+use replay_core::control::{INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
 };
 use windows::core::{HSTRING, Result};
 
-const INSTANCE: &str = "Local\\Replay.Recorder";
-pub const CLIP: &str = "Local\\Replay.Recorder.Clip";
-pub const STOP: &str = "Local\\Replay.Recorder.Stop";
-
 /// Held by the one running recorder for as long as it lives.
 pub struct Control {
     pub clip: HANDLE,
     pub stop: HANDLE,
+    pub reload: HANDLE,
+    /// The shared memory the status is written to. It goes when the process does.
+    status: *mut u8,
     _instance: HANDLE,
 }
 
@@ -29,12 +36,46 @@ impl Control {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 return Ok(None);
             }
+            let memory = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                STATUS_SIZE as u32,
+                &HSTRING::from(STATUS),
+            )?;
+            let status = MapViewOfFile(memory, FILE_MAP_WRITE, 0, 0, STATUS_SIZE).Value;
+            if status.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
             // Auto-reset: each signal is one request.
             Ok(Some(Self {
                 clip: CreateEventW(None, false, false, &HSTRING::from(CLIP))?,
                 stop: CreateEventW(None, false, false, &HSTRING::from(STOP))?,
+                reload: CreateEventW(None, false, false, &HSTRING::from(RELOAD))?,
+                status: status.cast(),
                 _instance: instance,
             }))
+        }
+    }
+
+    /// Replaces the status anyone can read. The counter at the front is odd while the text
+    /// is being changed, so a reader that catches it mid-write knows to look again.
+    pub fn publish(&self, status: &Status) {
+        let Some(text) = status.encode() else {
+            return;
+        };
+        unsafe {
+            let counter = &*self.status.cast::<AtomicU32>();
+            let length = &*self.status.add(4).cast::<AtomicU32>();
+            counter.fetch_add(1, Ordering::AcqRel);
+            std::ptr::copy_nonoverlapping(
+                text.as_ptr(),
+                self.status.add(STATUS_HEADER),
+                text.len(),
+            );
+            length.store(text.len() as u32, Ordering::Release);
+            counter.fetch_add(1, Ordering::AcqRel);
         }
     }
 }

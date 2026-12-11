@@ -1,5 +1,8 @@
-//! Shared by the recorder and the viewer: the settings file and where clips live on disk.
+//! Shared by the recorder and the viewer: the settings file, where clips live on disk, and
+//! how the two programs talk.
 
 pub mod config;
+pub mod control;
 pub mod hotkey;
 pub mod library;
+pub mod mp4;

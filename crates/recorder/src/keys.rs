@@ -76,6 +76,13 @@ pub fn listen(hotkey: Hotkey, event: HANDLE) -> Result<()> {
     }
 }
 
+/// Listens for a different hotkey from now on.
+pub fn rebind(hotkey: Hotkey) {
+    if let Some(listener) = LISTENER.lock().unwrap().as_mut() {
+        listener.tracker = Tracker::new(hotkey);
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
