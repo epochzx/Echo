@@ -5,4 +5,4 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-replay-core = { version = "0.1.0", path = "../core" }
+replay-core = { path = "../core" }
