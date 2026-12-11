@@ -8,7 +8,9 @@ conditions, then hands over to bench.ps1. Start it while Medal is buffering a ga
 param(
     # Process name of the game being captured, recorded as load context.
     [string]$Game = '',
-    [int]$Duration = 300
+    [int]$Duration = 300,
+    # What Medal was doing, as intended by whoever started the run. Not detected.
+    [string]$State = 'buffering in the background'
 )
 
 $local = Join-Path $env:LOCALAPPDATA 'Medal'
@@ -30,7 +32,8 @@ $conditions = @{
     'overlay'            = if ($rec.video.overlay.videoOverlayEnabled) { 'on' } else { 'off' }
     'program files, MB'  = & $sizeMb $local
     'data and cache, MB' = & $sizeMb $roaming
-    'state'              = 'buffering in the background, window not in use, no clip saved during the run'
+    'clip length, s'     = ($rec.triggerHotkeys | Where-Object action -eq 'clip' | Select-Object -First 1).length
+    'state (intended)'   = $State
 }
 if ($Game) { $conditions['game'] = $Game }
 
