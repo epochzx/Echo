@@ -13,7 +13,6 @@ mod encoder;
 mod foreground;
 mod gpu;
 mod keys;
-mod mp4;
 mod recorder;
 mod timeline;
 mod watch;

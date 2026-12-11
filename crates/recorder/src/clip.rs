@@ -10,9 +10,10 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{HSTRING, Result};
 
+use replay_core::tracks;
+
 use crate::buffer::Frame;
 use crate::com::Agile;
-use crate::mp4;
 
 /// One track of a clip: the picture, or one of the sound tracks.
 pub struct Stream<'a> {
@@ -92,7 +93,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
         return Err(e);
     }
     // The clip is whole and plays either way, so a failure here is not a failed save.
-    if let Err(e) = mp4::play_first_sound_track_only(&partial) {
+    if let Err(e) = tracks::play_first_sound_track_only(&partial) {
         eprintln!("every sound track is marked to play at once: {e}");
     }
     std::fs::rename(&partial, path).map_err(|e| {
