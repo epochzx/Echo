@@ -5,6 +5,7 @@
 // is sent somewhere: `replay-viewer 2> viewer.log`.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod files;
 mod format;
 mod gallery;
 mod link;
@@ -22,6 +23,14 @@ use crate::viewer::{Page, Viewer};
 const USAGE: &str = "usage: replay-viewer [settings]
        settings   open on the settings";
 
+/// Whether the window was asked to open with `what` already showing: `REPLAY_SHOW=monitors`
+/// drops the monitor list down, `REPLAY_SHOW=menu` opens the first clip's menu. For looking
+/// at what otherwise takes a click to see. With `REPLAY_SHOW` set to anything the window
+/// opens without taking the keyboard.
+fn shown(what: &str) -> bool {
+    std::env::var("REPLAY_SHOW").is_ok_and(|show| show == what)
+}
+
 fn main() {
     let mut page = Page::Clips;
     for argument in std::env::args().skip(1) {
@@ -34,10 +43,14 @@ fn main() {
         }
     }
 
+    // A window opened to be looked at by a test does not take the keyboard from whatever
+    // the user is doing.
+    let looked_at = std::env::var_os("REPLAY_SHOW").is_some();
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         cx.open_window(
             WindowOptions {
+                focus: !looked_at,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Replay".into()),
@@ -58,6 +71,8 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if !looked_at {
+            cx.activate(true);
+        }
     });
 }

@@ -10,15 +10,17 @@ use std::time::{Duration, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, Context, Entity, ImageCache, ImageCacheError, ImageCacheItem, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, RenderImage,
-    Resource, SharedString, Task, Window, div, hash, img, list, point, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, ImageCache, ImageCacheError, ImageCacheItem,
+    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
+    Point, RenderImage, Resource, SharedString, Stateful, Task, Window, anchored, deferred, div,
+    hash, img, list, point, prelude::*, px,
 };
 use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
 
 use crate::thumbnails::{Done, Job, Thumbnails};
-use crate::{format, theme};
+use crate::widgets::icon;
+use crate::{files, format, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
@@ -51,6 +53,10 @@ pub struct Gallery {
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
     drag: Option<Drag>,
+    /// The clip whose menu is open, and where on the window the menu's corner is.
+    menu: Option<(PathBuf, Point<Pixels>)>,
+    /// Why the last thing asked of a clip's menu did not happen.
+    problem: Option<SharedString>,
     reading_lengths: Option<Task<()>>,
     _pictures_made: Task<()>,
 }
@@ -120,6 +126,8 @@ impl Gallery {
             thumbnails: Thumbnails::start(made),
             cache: cx.new(|cx| PictureCache::new(PICTURES_KEPT, cx)),
             drag: None,
+            menu: None,
+            problem: None,
             reading_lengths: None,
             _pictures_made: pictures,
         };
@@ -158,9 +166,21 @@ impl Gallery {
         if self.listed && clips == self.clips && today == self.today {
             return;
         }
+        if !self.listed
+            && crate::shown("menu")
+            && let Some(first) = clips.first()
+        {
+            self.menu = Some((first.path.clone(), point(px(300.), px(330.))));
+        }
         self.listed = true;
         self.today = today;
         self.days = days(&clips, today);
+        // A menu for a clip that has gone is closed.
+        if let Some((clip, _)) = &self.menu
+            && !clips.iter().any(|listed| listed.path == *clip)
+        {
+            self.menu = None;
+        }
         self.clips = clips;
         self.arrange();
         self.read_lengths(cx);
@@ -289,6 +309,12 @@ impl Gallery {
             .duration_since(clip.saved)
             .unwrap_or_default();
         let path = clip.path.clone();
+        let for_menu = clip.path.clone();
+        let for_button = clip.path.clone();
+        let menu_open = self
+            .menu
+            .as_ref()
+            .is_some_and(|(open, _)| *open == clip.path);
 
         div()
             .id(("clip", index))
@@ -299,11 +325,22 @@ impl Gallery {
             .rounded_lg()
             .overflow_hidden()
             .border_1()
-            .border_color(theme::border())
+            .border_color(if menu_open {
+                theme::accent()
+            } else {
+                theme::border()
+            })
             .bg(theme::panel())
             .cursor_pointer()
             .hover(|style| style.border_color(theme::accent()))
             .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.menu = Some((for_menu.clone(), event.position));
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .relative()
@@ -349,31 +386,140 @@ impl Gallery {
             .child(
                 div()
                     .h(px(CAPTION))
-                    .px_3()
+                    .pl_3()
+                    .pr_1p5()
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap_1()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(clip.game.clone()),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(clip.game.clone()),
+                            )
+                            .child(div().text_xs().text_color(theme::muted()).truncate().child(
+                                format!("{} \u{b7} {}", format::size(clip.size), format::age(age)),
+                            )),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .id(("clip-menu", index))
+                            .size(px(28.))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
                             .text_color(theme::muted())
-                            .truncate()
-                            .child(format!(
-                                "{} \u{b7} {}",
-                                format::size(clip.size),
-                                format::age(age)
-                            )),
+                            .when(menu_open, |button| button.bg(theme::hover()))
+                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The click is the button's alone: it does not open the clip.
+                                cx.stop_propagation();
+                                this.menu = Some((for_button.clone(), event.position()));
+                                cx.notify();
+                            }))
+                            // Three dots, one over another.
+                            .child(
+                                div().flex().flex_col().gap(px(3.)).children(
+                                    (0..3).map(|_| {
+                                        div().size(px(3.)).rounded_full().bg(theme::muted())
+                                    }),
+                                ),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    /// The menu for one clip, with its corner at `at`.
+    fn clip_menu(&self, clip: &Path, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let to_show = clip.to_owned();
+        let to_delete = clip.to_owned();
+        deferred(
+            anchored().position(at).snap_to_window().child(
+                div()
+                    .id("clip-menu")
+                    .occlude()
+                    .w(px(210.))
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::raised())
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    // Compress is here for when it is built; for now it only closes the menu.
+                    .child(
+                        menu_item("compress", COMPRESS, "Compress").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.menu = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        menu_item("show", FOLDER, "Open File Location").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.menu = None;
+                                this.problem = files::show_in_folder(&to_show)
+                                    .err()
+                                    .map(|e| format!("Explorer could not be opened: {e}").into());
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(menu_item("delete", DELETE, "Delete").on_click(
+                        cx.listener(move |this, _, _, cx| this.delete(to_delete.clone(), cx)),
+                    )),
+            ),
+        )
+        .with_priority(1)
+        .into_any_element()
+    }
+
+    /// Sends a clip to the Recycle Bin and takes it off the screen.
+    fn delete(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        let picture = self.library.thumbnail_path(&clip);
+        cx.spawn(async move |this, cx| {
+            let file = clip.clone();
+            let done = cx
+                .background_spawn(async move { files::recycle(&file) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => {
+                        // The picture is ours, made from the clip, and goes with it.
+                        let _ = std::fs::remove_file(&picture);
+                        this.pictures.remove(&clip);
+                        this.lengths.remove(&clip);
+                        this.problem = None;
+                        this.refresh(cx);
+                    }
+                    Err(e) => {
+                        let name = clip.file_name().unwrap_or_default().to_string_lossy();
+                        this.problem = Some(format!("{name} was not deleted: {e}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// How tall the scrollbar's handle is and how far down it sits, with what it takes to
@@ -436,6 +582,28 @@ impl Gallery {
     }
 }
 
+/// Windows' icons for a zipped folder, a folder and a bin.
+const COMPRESS: &str = "\u{f012}";
+const FOLDER: &str = "\u{e838}";
+const DELETE: &str = "\u{e74d}";
+
+/// One line of a clip's menu.
+fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon(glyph).text_size(px(14.)).text_color(theme::muted()))
+        .child(label)
+}
+
 struct Scrollbar {
     handle: Pixels,
     top: Pixels,
@@ -475,12 +643,30 @@ impl Render for Gallery {
         }
 
         let bar = self.scrollbar();
+        let menu = self
+            .menu
+            .clone()
+            .map(|(clip, at)| self.clip_menu(&clip, at, cx));
         div()
             .image_cache(self.cache.clone())
             .id("gallery")
             .relative()
             .size_full()
             .pt_2()
+            .flex()
+            .flex_col()
+            .children(menu)
+            .when_some(self.problem.clone(), |gallery, problem| {
+                gallery.child(
+                    div()
+                        .flex_none()
+                        .px(px(EDGE))
+                        .pb_2()
+                        .text_sm()
+                        .text_color(theme::problem())
+                        .child(problem),
+                )
+            })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.drag_scrollbar(event, cx);
             }))
@@ -493,7 +679,9 @@ impl Render for Gallery {
                     self.list.clone(),
                     cx.processor(|this, index: usize, _window, cx| this.row(index, cx)),
                 )
-                .size_full(),
+                .flex_1()
+                .min_h_0()
+                .w_full(),
             )
             .when_some(bar, |gallery, bar| {
                 let offset = bar.offset;

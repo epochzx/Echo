@@ -36,9 +36,6 @@ const PAGE_WIDTH: f32 = 820.;
 const MONITOR_LIST_WIDTH: f32 = 220.;
 /// Windows' icon for a list that drops down.
 const CHEVRON_DOWN: &str = "\u{e70d}";
-/// Set to `monitors` to open the settings with the monitor list dropped down, for looking
-/// at it without a click.
-pub const SHOW: &str = "REPLAY_SHOW";
 
 /// The settings that are set by dragging.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,7 +92,7 @@ impl Settings {
             sliders: Default::default(),
             sliding: None,
             displays: displays::connected(),
-            choosing_monitor: std::env::var(SHOW).is_ok_and(|show| show == "monitors"),
+            choosing_monitor: crate::shown("monitors"),
             monitor_button: Rc::default(),
             problem: None,
         }
