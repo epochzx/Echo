@@ -1,30 +1,35 @@
 //! The clip gallery: every clip in the library as a card, newest first, under a heading
-//! for each day. Only the rows on screen are built, and only their pictures are loaded.
+//! for each day, below a toolbar that narrows them to one game, orders them, and acts on
+//! the ones selected. Only the rows on screen are built, and only their pictures are loaded.
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, ImageCache, ImageCacheError, ImageCacheItem,
-    ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
-    Point, RenderImage, Resource, SharedString, Stateful, Task, Window, anchored, deferred, div,
-    hash, img, list, point, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ImageCache,
+    ImageCacheError, ImageCacheItem, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource, Rgba, SharedString, Stateful,
+    Task, Window, anchored, canvas, deferred, div, hash, img, list, point, prelude::*, px,
 };
 use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
 
 use crate::thumbnails::{Done, Job, Thumbnails};
-use crate::widgets::icon;
+use crate::widgets::{button, danger_button, icon, icon_by_words};
 use crate::{files, format, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
 const GAP: f32 = 16.;
+/// Height of the toolbar over the clips.
+const TOOLBAR: f32 = 46.;
 /// A card is never narrower than this; the window's width decides how many fit in a row.
 const NARROWEST_CARD: f32 = 280.;
 /// Height of a card below its picture.
@@ -39,7 +44,19 @@ const LENGTHS_AT_A_TIME: usize = 48;
 
 pub struct Gallery {
     library: Library,
+    /// Every clip in the library, newest first, as last read.
+    all: Vec<ClipFile>,
+    /// The clips shown: `all` narrowed to one game if asked, in the order asked for.
     clips: Vec<ClipFile>,
+    /// The one game whose clips are shown, or every game's.
+    game: Option<String>,
+    sort: Sort,
+    selected: HashSet<PathBuf>,
+    /// The toolbar list that is dropped down.
+    choosing: Option<Choosing>,
+    /// Where the toolbar's two list buttons are, so a press on one is not taken for a
+    /// press outside its list.
+    choosers: [Rc<Cell<Bounds<Pixels>>>; 2],
     days: Vec<Day>,
     today: Date,
     rows: Vec<Row>,
@@ -61,9 +78,55 @@ pub struct Gallery {
     _pictures_made: Task<()>,
 }
 
+/// A run of the clips shown that share a heading: a day's, or all of them when they are
+/// not in order of time.
 struct Day {
     label: SharedString,
+    /// Where its clips start among those shown.
+    first: usize,
     clips: usize,
+}
+
+/// The order clips are shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Sort {
+    #[default]
+    Newest,
+    Oldest,
+    Largest,
+    Smallest,
+}
+
+const SORTS: [Sort; 4] = [Sort::Newest, Sort::Oldest, Sort::Largest, Sort::Smallest];
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::Largest => "Largest first",
+            Self::Smallest => "Smallest first",
+        }
+    }
+
+    /// Whether clips in this order fall into days.
+    fn by_day(self) -> bool {
+        matches!(self, Self::Newest | Self::Oldest)
+    }
+}
+
+/// One of the toolbar's two lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choosing {
+    Game = 0,
+    Sort = 1,
+}
+
+/// A line picked from one of the toolbar's lists.
+#[derive(Clone)]
+enum Pick {
+    Game(Option<String>),
+    Sort(Sort),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +174,13 @@ impl Gallery {
         });
         let mut gallery = Self {
             library,
+            all: Vec::new(),
             clips: Vec::new(),
+            game: None,
+            sort: Sort::default(),
+            selected: HashSet::new(),
+            choosing: None,
+            choosers: Default::default(),
             days: Vec::new(),
             today: format::day_of(SystemTime::now()),
             rows: Vec::new(),
@@ -159,29 +228,114 @@ impl Gallery {
         .detach();
     }
 
-    fn show(&mut self, clips: Vec<ClipFile>, cx: &mut Context<Self>) {
+    fn show(&mut self, all: Vec<ClipFile>, cx: &mut Context<Self>) {
         let today = format::day_of(SystemTime::now());
-        if self.listed && clips == self.clips && today == self.today {
+        if self.listed && all == self.all && today == self.today {
             return;
         }
-        if !self.listed
-            && crate::shown("menu")
-            && let Some(first) = clips.first()
-        {
-            self.menu = Some((first.path.clone(), point(px(300.), px(330.))));
-        }
+        let first_look = !self.listed;
         self.listed = true;
         self.today = today;
-        self.days = days(&clips, today);
-        // A menu for a clip that has gone is closed.
+        self.all = all;
+        if first_look {
+            self.show_as_asked();
+        }
+        self.apply();
+        self.read_lengths(cx);
+        cx.notify();
+    }
+
+    /// Opens what `REPLAY_SHOW` asks to have showing, for a look without a click.
+    fn show_as_asked(&mut self) {
+        if crate::shown("menu")
+            && let Some(first) = self.all.first()
+        {
+            self.menu = Some((first.path.clone(), point(px(300.), px(376.))));
+        }
+        if crate::shown("selected") {
+            self.selected = self
+                .all
+                .iter()
+                .take(2)
+                .map(|clip| clip.path.clone())
+                .collect();
+        }
+        if crate::shown("games") {
+            self.choosing = Some(Choosing::Game);
+        }
+        if crate::shown("sort") {
+            self.choosing = Some(Choosing::Sort);
+            self.sort = Sort::Largest;
+        }
+    }
+
+    /// Works out the clips to show from all of them, the game asked for and the order.
+    fn apply(&mut self) {
+        // A game with no clips left is no longer one to narrow to.
+        if let Some(game) = &self.game
+            && !self.all.iter().any(|clip| clip.game == *game)
+        {
+            self.game = None;
+        }
+        self.clips = arranged(&self.all, self.game.as_deref(), self.sort);
+        self.days = if self.sort.by_day() {
+            days(&self.clips, self.today)
+        } else {
+            vec![Day {
+                label: "All clips".into(),
+                first: 0,
+                clips: self.clips.len(),
+            }]
+        };
+        // Nothing stays selected, or keeps a menu open, that is not on the screen.
+        let shown: HashSet<&PathBuf> = self.clips.iter().map(|clip| &clip.path).collect();
+        self.selected.retain(|clip| shown.contains(clip));
         if let Some((clip, _)) = &self.menu
-            && !clips.iter().any(|listed| listed.path == *clip)
+            && !shown.contains(clip)
         {
             self.menu = None;
         }
-        self.clips = clips;
         self.arrange();
-        self.read_lengths(cx);
+    }
+
+    /// Takes a line picked from one of the toolbar's lists.
+    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        self.choosing = None;
+        match pick {
+            Pick::Game(game) => self.game = game,
+            Pick::Sort(sort) => self.sort = sort,
+        }
+        self.apply();
+        cx.notify();
+    }
+
+    fn toggle(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
+        if !self.selected.remove(&clip) {
+            self.selected.insert(clip);
+        }
+        cx.notify();
+    }
+
+    /// Whether every clip under a heading is selected.
+    fn day_selected(&self, day: usize) -> bool {
+        let day = &self.days[day];
+        day.clips > 0
+            && self.clips[day.first..day.first + day.clips]
+                .iter()
+                .all(|clip| self.selected.contains(&clip.path))
+    }
+
+    /// Selects every clip under a heading, or none of them if all were.
+    fn toggle_day(&mut self, day: usize, cx: &mut Context<Self>) {
+        let all = self.day_selected(day);
+        let day = &self.days[day];
+        for clip in &self.clips[day.first..day.first + day.clips] {
+            if all {
+                self.selected.remove(&clip.path);
+            } else {
+                self.selected.insert(clip.path.clone());
+            }
+        }
         cx.notify();
     }
 
@@ -198,7 +352,7 @@ impl Gallery {
     /// Reads how long each clip runs, for the clips not read yet.
     fn read_lengths(&mut self, cx: &mut Context<Self>) {
         let unread: Vec<PathBuf> = self
-            .clips
+            .all
             .iter()
             .filter(|clip| !self.lengths.contains_key(&clip.path))
             .map(|clip| clip.path.clone())
@@ -255,7 +409,7 @@ impl Gallery {
 
     fn row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         match self.rows.get(index).cloned() {
-            Some(Row::Day(day)) => self.heading(day).into_any_element(),
+            Some(Row::Day(day)) => self.heading(day, cx),
             Some(Row::Clips(clips)) => {
                 let spare = self.columns.saturating_sub(clips.len());
                 let cards: Vec<AnyElement> = clips.map(|clip| self.card(clip, cx)).collect();
@@ -274,20 +428,193 @@ impl Gallery {
         }
     }
 
-    fn heading(&self, day: usize) -> impl IntoElement + use<> {
-        let day = &self.days[day];
+    fn heading(&self, day: usize, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.day_selected(day);
         div()
             .w_full()
             .h(px(HEADING))
             .px(px(EDGE))
             .flex()
             .items_center()
+            .gap_3()
+            // Selects the whole day.
+            .child(
+                select_circle(("select-day", day), selected, theme::faint())
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx))),
+            )
             .child(
                 div()
                     .flex_none()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(day.label.clone()),
+                    .child(self.days[day].label.clone()),
             )
+            .into_any_element()
+    }
+
+    /// The bar over the clips: which game, what order, and what to do with the selection.
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut games: Vec<(SharedString, bool, Pick)> =
+            vec![("All games".into(), self.game.is_none(), Pick::Game(None))];
+        games.extend(games_in(&self.all).into_iter().map(|game| {
+            let picked = self.game.as_deref() == Some(game.as_str());
+            (game.clone().into(), picked, Pick::Game(Some(game)))
+        }));
+        let orders = SORTS
+            .into_iter()
+            .map(|sort| (sort.label().into(), sort == self.sort, Pick::Sort(sort)))
+            .collect();
+        let game: SharedString = self
+            .game
+            .clone()
+            .map_or_else(|| "All games".into(), Into::into);
+        let selected = self.selected.len();
+
+        div()
+            .flex_none()
+            .h(px(TOOLBAR))
+            .px(px(EDGE))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.chooser(Choosing::Game, FILTER, game, games, cx))
+            .child(self.chooser(Choosing::Sort, SORT, self.sort.label().into(), orders, cx))
+            .child(div().flex_1())
+            .when(selected > 0, |bar| {
+                bar.child(
+                    div()
+                        .mr_1()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(format!("{selected} selected")),
+                )
+                .child(
+                    button("clear-selection", "Clear selection", false).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.selected.clear();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    danger_button("delete-selected", "Delete all")
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                )
+            })
+    }
+
+    /// One of the toolbar's lists: a button saying what is picked, and under it, while it
+    /// is open, the lines to pick from.
+    fn chooser(
+        &self,
+        which: Choosing,
+        glyph: &'static str,
+        label: SharedString,
+        lines: Vec<(SharedString, bool, Pick)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.choosing == Some(which);
+        let place = self.choosers[which as usize].clone();
+        let button_place = place.clone();
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(("chooser", which as usize))
+                    .relative()
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(theme::raised())
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choosing = (this.choosing != Some(which)).then_some(which);
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        icon_by_words(glyph)
+                            .text_size(px(14.))
+                            .text_color(theme::muted()),
+                    )
+                    .child(label)
+                    .child(
+                        icon(CHEVRON_DOWN)
+                            .text_size(px(10.))
+                            .text_color(theme::muted()),
+                    ),
+            )
+            .when(open, |control| {
+                control.child(
+                    deferred(
+                        div()
+                            .id(("choices", which as usize))
+                            .occlude()
+                            .absolute()
+                            .top(px(34.))
+                            .left_0()
+                            .min_w(px(200.))
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .p_1()
+                            .flex()
+                            .flex_col()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::raised())
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    // A press on the button closes the list itself.
+                                    if !button_place.get().contains(&event.position) {
+                                        this.choosing = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .children(lines.into_iter().enumerate().map(
+                                |(line, (label, picked, pick))| {
+                                    div()
+                                        .id(("choice", line))
+                                        .h(px(30.))
+                                        .px_2()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .text_sm()
+                                        .text_color(if picked {
+                                            theme::text()
+                                        } else {
+                                            theme::muted()
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme::hover()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pick(pick.clone(), cx);
+                                        }))
+                                        .child(label)
+                                },
+                            )),
+                    )
+                    .with_priority(1),
+                )
+            })
     }
 
     fn card(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -301,13 +628,20 @@ impl Gallery {
         let path = clip.path.clone();
         let for_menu = clip.path.clone();
         let for_button = clip.path.clone();
+        let for_circle = clip.path.clone();
         let menu_open = self
             .menu
             .as_ref()
             .is_some_and(|(open, _)| *open == clip.path);
+        let selected = self.selected.contains(&clip.path);
+        // The circle that selects a clip shows on the card under the mouse, and on every
+        // card once any is selected.
+        let circles_show = !self.selected.is_empty();
+        let hovered: SharedString = format!("clip-{index}").into();
 
         div()
             .id(("clip", index))
+            .group(hovered.clone())
             .flex_1()
             .min_w_0()
             .flex()
@@ -315,7 +649,7 @@ impl Gallery {
             .rounded_lg()
             .overflow_hidden()
             .border_1()
-            .border_color(if menu_open {
+            .border_color(if menu_open || selected {
                 theme::accent()
             } else {
                 theme::border()
@@ -371,7 +705,24 @@ impl Gallery {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(format::length(length)),
                         )
-                    }),
+                    })
+                    .child(
+                        select_circle(("select", index), selected, theme::text())
+                            .absolute()
+                            .top_2()
+                            .left_2()
+                            .when(!selected, |circle| circle.bg(theme::badge()))
+                            .when(!circles_show, |circle| {
+                                circle
+                                    .opacity(0.)
+                                    .group_hover(hovered, |style| style.opacity(1.))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                // The click is the circle's alone: it does not open the clip.
+                                cx.stop_propagation();
+                                this.toggle(for_circle.clone(), cx);
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -522,6 +873,50 @@ impl Gallery {
         .detach();
     }
 
+    /// Sends every selected clip to the Recycle Bin.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let clips: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|clip| self.selected.contains(&clip.path))
+            .map(|clip| clip.path.clone())
+            .collect();
+        if clips.is_empty() {
+            return;
+        }
+        let pictures: Vec<PathBuf> = clips
+            .iter()
+            .map(|clip| self.library.thumbnail_path(clip))
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let files = clips.clone();
+            // Which went, as well as whether all did: one may be held open by a player.
+            let (done, gone) = cx
+                .background_spawn(async move {
+                    let done = files::recycle_all(&files);
+                    let gone: Vec<bool> = files.iter().map(|file| !file.exists()).collect();
+                    (done, gone)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for ((clip, picture), gone) in clips.iter().zip(&pictures).zip(gone) {
+                    if gone {
+                        let _ = std::fs::remove_file(picture);
+                        this.pictures.remove(clip);
+                        this.lengths.remove(clip);
+                        this.selected.remove(clip);
+                    }
+                }
+                this.problem = done
+                    .err()
+                    .map(|e| format!("Not every clip was deleted: {e}").into());
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// How tall the scrollbar's handle is and how far down it sits, with what it takes to
     /// turn a drag back into scrolling. `None` when everything fits.
     fn scrollbar(&self) -> Option<Scrollbar> {
@@ -586,6 +981,63 @@ impl Gallery {
 const COMPRESS: &str = "\u{f012}";
 const FOLDER: &str = "\u{e838}";
 const DELETE: &str = "\u{e74d}";
+/// And for a filter, an order, a list that drops down and a tick.
+const FILTER: &str = "\u{e71c}";
+const SORT: &str = "\u{e8cb}";
+const CHEVRON_DOWN: &str = "\u{e70d}";
+const TICK: &str = "\u{e73e}";
+
+/// The circle that selects a clip or a day's clips: an outline in `rim`, filled and
+/// ticked when `on`.
+fn select_circle(id: impl Into<ElementId>, on: bool, rim: Rgba) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(22.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_2()
+        .border_color(if on { theme::accent() } else { rim })
+        .when(on, |circle| {
+            circle
+                .bg(theme::accent())
+                .child(icon(TICK).text_size(px(11.)))
+        })
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme::accent()))
+}
+
+/// The clips to show: one game's or every game's, in the order asked for. `all` is newest
+/// first.
+fn arranged(all: &[ClipFile], game: Option<&str>, sort: Sort) -> Vec<ClipFile> {
+    let mut clips: Vec<ClipFile> = all
+        .iter()
+        .filter(|clip| game.is_none_or(|game| clip.game == game))
+        .cloned()
+        .collect();
+    match sort {
+        Sort::Newest => {}
+        Sort::Oldest => clips.reverse(),
+        // Clips of one size stay newest first.
+        Sort::Largest => clips.sort_by_key(|clip| std::cmp::Reverse(clip.size)),
+        Sort::Smallest => clips.sort_by_key(|clip| clip.size),
+    }
+    clips
+}
+
+/// Every game with a clip, each once, in the order of the alphabet.
+fn games_in(all: &[ClipFile]) -> Vec<String> {
+    let mut games: Vec<String> = Vec::new();
+    for clip in all {
+        if !games.contains(&clip.game) {
+            games.push(clip.game.clone());
+        }
+    }
+    games.sort_by_key(|game| game.to_lowercase());
+    games
+}
 
 /// One line of a clip's menu.
 fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
@@ -600,7 +1052,11 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
         .text_sm()
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .child(icon(glyph).text_size(px(14.)).text_color(theme::muted()))
+        .child(
+            icon_by_words(glyph)
+                .text_size(px(14.))
+                .text_color(theme::muted()),
+        )
         .child(label)
 }
 
@@ -622,7 +1078,7 @@ fn dangerous_menu_item(
         .text_color(theme::problem())
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .child(icon(glyph).text_size(px(14.)))
+        .child(icon_by_words(glyph).text_size(px(14.)))
         .child(label)
 }
 
@@ -654,7 +1110,7 @@ impl Render for Gallery {
         if !self.listed {
             return self.message("Looking for clips", String::new());
         }
-        if self.clips.is_empty() {
+        if self.all.is_empty() {
             return self.message(
                 "No clips yet",
                 format!(
@@ -678,6 +1134,7 @@ impl Render for Gallery {
             .flex()
             .flex_col()
             .children(menu)
+            .child(self.toolbar(cx))
             .when_some(self.problem.clone(), |gallery, problem| {
                 gallery.child(
                     div()
@@ -752,7 +1209,7 @@ fn card_width(width: f32, columns: usize) -> f32 {
     ((width - 2. * EDGE - GAP * (columns as f32 - 1.)) / columns as f32).max(0.)
 }
 
-/// Groups clips, already newest first, by the local day they were saved.
+/// Groups clips, already in order of time, by the local day they were saved.
 fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
     let mut days: Vec<(Date, usize)> = Vec::new();
     for clip in clips {
@@ -762,10 +1219,16 @@ fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
             _ => days.push((day, 1)),
         }
     }
+    let mut first = 0;
     days.into_iter()
-        .map(|(day, clips)| Day {
-            label: format::day(day, today).into(),
-            clips,
+        .map(|(day, clips)| {
+            let day = Day {
+                label: format::day(day, today).into(),
+                first,
+                clips,
+            };
+            first += clips;
+            day
         })
         .collect()
 }
@@ -907,9 +1370,40 @@ mod tests {
         // The first three may straddle midnight; together they are still three clips.
         assert_eq!(days.iter().map(|day| day.clips).sum::<usize>(), 4);
         assert_eq!(days.last().unwrap().clips, 1);
+        assert_eq!(days.last().unwrap().first, 3);
         if days.len() == 2 {
             assert_eq!(days[0].label.as_ref(), "Today");
-            assert_eq!(days[0].clips, 3);
+            assert_eq!((days[0].first, days[0].clips), (0, 3));
         }
+    }
+
+    #[test]
+    fn clips_are_narrowed_to_a_game_and_put_in_order() {
+        let clip = |name: &str, game: &str, size: u64, seconds_ago: u64| ClipFile {
+            path: PathBuf::from(name),
+            game: game.to_owned(),
+            size,
+            saved: SystemTime::now() - Duration::from_secs(seconds_ago),
+        };
+        // Newest first, as the library lists them.
+        let all = [
+            clip("a", "Wardogs", 30, 1),
+            clip("b", "Battlefield 6", 10, 2),
+            clip("c", "Wardogs", 20, 3),
+            clip("d", "apex", 30, 4),
+        ];
+        let names = |game, sort| -> String {
+            arranged(&all, game, sort)
+                .iter()
+                .map(|clip| clip.path.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(None, Sort::Newest), "abcd");
+        assert_eq!(names(None, Sort::Oldest), "dcba");
+        assert_eq!(names(None, Sort::Largest), "adcb");
+        assert_eq!(names(None, Sort::Smallest), "bcad");
+        assert_eq!(names(Some("Wardogs"), Sort::Oldest), "ca");
+        assert_eq!(names(Some("Nothing"), Sort::Newest), "");
+        assert_eq!(games_in(&all), ["apex", "Battlefield 6", "Wardogs"]);
     }
 }

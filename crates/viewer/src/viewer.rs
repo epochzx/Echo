@@ -11,7 +11,7 @@ use replay_core::library::Library;
 
 use crate::gallery::Gallery;
 use crate::settings::{Saved, Settings, hotkey_cap};
-use crate::widgets::icon;
+use crate::widgets::{icon, icon_by_words};
 use crate::{format, link, theme};
 
 /// How often the recorder is asked how it is doing.
@@ -285,7 +285,7 @@ impl Viewer {
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
-            .child(icon(glyph).text_size(px(15.)))
+            .child(icon_by_words(glyph).text_size(px(15.)))
             .child(name)
     }
 }
@@ -293,10 +293,10 @@ impl Viewer {
 /// How far under the middle of the top bar the state's dot is drawn.
 const DOT_DROP: f32 = 2.;
 
-/// Windows' icons for a display, a loudspeaker, a film and a cog.
+/// Windows' icons for a display, a loudspeaker, a video camera and a cog.
 const MONITOR: &str = "\u{e7f4}";
 const SPEAKER: &str = "\u{e767}";
-const CLIPS: &str = "\u{e8b2}";
+const CLIPS: &str = "\u{e714}";
 const GEAR: &str = "\u{e713}";
 
 /// One group of settings in the top bar, set off from the one before it by a line.
@@ -313,7 +313,9 @@ fn glance() -> gpui::Div {
 }
 
 fn glance_icon(glyph: &'static str) -> gpui::Div {
-    icon(glyph).text_size(px(15.)).text_color(theme::muted())
+    icon_by_words(glyph)
+        .text_size(px(15.))
+        .text_color(theme::muted())
 }
 
 /// One of the window's own three buttons. Windows does the minimising, maximising and

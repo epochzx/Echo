@@ -1,7 +1,7 @@
 //! The few controls the window needs, as plain styled boxes. Each returns the element for
 //! the caller to hang a click on.
 
-use gpui::{Div, ElementId, SharedString, Stateful, div, prelude::*, px, relative};
+use gpui::{Div, ElementId, Rgba, SharedString, Stateful, div, prelude::*, px, relative};
 
 use crate::theme;
 
@@ -35,6 +35,32 @@ pub fn button(
         .text_sm()
         .cursor_pointer()
         .hover(move |style| style.bg(over).opacity(if strong { 0.9 } else { 1. }))
+        .child(label.into())
+}
+
+/// A button for something that destroys: red. ⚠️ A box takes one `hover` only (a second
+/// panics in an ordinary build), so this is not `button` restyled.
+pub fn danger_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let tint = |a| Rgba {
+        a,
+        ..theme::problem()
+    };
+    div()
+        .id(id)
+        .h(px(30.))
+        .px_3()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::problem())
+        .bg(tint(0.14))
+        .text_sm()
+        .text_color(theme::problem())
+        .cursor_pointer()
+        .hover(move |style| style.bg(tint(0.28)))
         .child(label.into())
 }
 
@@ -99,6 +125,12 @@ pub fn icon(glyph: &'static str) -> Div {
         .line_height(relative(1.))
         .flex_none()
         .child(glyph)
+}
+
+/// An icon that sits beside words: a pixel lower than the middle of the line, which is
+/// where the words themselves are drawn.
+pub fn icon_by_words(glyph: &'static str) -> Div {
+    icon(glyph).relative().top(px(1.))
 }
 
 /// A small label in a box, like a key cap.

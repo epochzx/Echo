@@ -3,7 +3,7 @@
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
@@ -54,8 +54,46 @@ pub fn recycle(file: &Path) -> io::Result<()> {
     if !file.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
     }
-    // A list of paths, each ended by a zero and the list by another.
-    let mut from = wide(file);
+    send(wide(file))?;
+    if file.exists() {
+        return Err(io::Error::other("it was not moved to the Recycle Bin"));
+    }
+    Ok(())
+}
+
+/// Sends several files to the Recycle Bin as one deletion, so Windows asks once at most.
+/// A file already gone is passed over. An error says how many are still there.
+pub fn recycle_all(files: &[PathBuf]) -> io::Result<()> {
+    let mut from = Vec::new();
+    for file in files {
+        if !file.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a full path",
+            ));
+        }
+        if file.is_file() {
+            from.extend(wide(file));
+        }
+    }
+    if from.is_empty() {
+        return Ok(());
+    }
+    let sent = send(from);
+    let left = files.iter().filter(|file| file.exists()).count();
+    if left > 0 {
+        let why = sent.err().map_or_else(String::new, |e| format!(": {e}"));
+        return Err(io::Error::other(format!(
+            "{left} of {} still there{why}",
+            files.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Hands Windows a list of whole paths, each ended by a zero, to move to the Recycle Bin.
+fn send(mut from: Vec<u16>) -> io::Result<()> {
+    // The list itself ends with one more zero.
     from.push(0);
     let flags =
         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
@@ -71,7 +109,7 @@ pub fn recycle(file: &Path) -> io::Result<()> {
             "Windows could not move it to the Recycle Bin (error {failed:#x})"
         )));
     }
-    if delete.fAnyOperationsAborted.as_bool() || file.exists() {
+    if delete.fAnyOperationsAborted.as_bool() {
         return Err(io::Error::other("it was not moved to the Recycle Bin"));
     }
     Ok(())
@@ -116,5 +154,33 @@ mod tests {
         std::fs::write(&file, "a test file from Replay, safe to delete").unwrap();
         recycle(&file).unwrap();
         assert!(!file.exists());
+    }
+
+    /// Leaves `replay-recycle-test-1.txt` and `-2.txt` in the Recycle Bin.
+    #[test]
+    #[ignore = "puts two files in the Recycle Bin"]
+    fn several_files_go_to_the_recycle_bin_together() {
+        let files: Vec<PathBuf> = (1..=2)
+            .map(|n| std::env::temp_dir().join(format!("replay-recycle-test-{n}.txt")))
+            .collect();
+        for file in &files {
+            std::fs::write(file, "a test file from Replay, safe to delete").unwrap();
+        }
+        // One that is already gone is passed over.
+        let mut asked = files.clone();
+        asked.push(std::env::temp_dir().join("replay-no-such-clip.mp4"));
+        recycle_all(&asked).unwrap();
+        assert!(files.iter().all(|file| !file.exists()));
+    }
+
+    #[test]
+    fn nothing_to_recycle_is_no_error() {
+        recycle_all(&[]).unwrap();
+        assert_eq!(
+            recycle_all(&[PathBuf::from("clip.mp4")])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }
