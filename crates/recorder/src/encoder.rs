@@ -122,7 +122,12 @@ impl Encoder {
 
     /// Whether a frame submitted now would be taken.
     pub fn wants_frame(&self) -> bool {
-        self.credits.load(Ordering::Acquire) > 0
+        self.wanted() > 0
+    }
+
+    /// How many frames submitted now would be taken.
+    pub fn wanted(&self) -> u32 {
+        self.credits.load(Ordering::Acquire)
     }
 
     /// A pooled NV12 texture to render the next frame into, wrapped in the sample that

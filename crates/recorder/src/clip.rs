@@ -1,5 +1,5 @@
-//! Writes buffered frames to an MP4. The frames are already compressed, so they are copied
-//! into the file as they are: nothing is decoded or encoded again.
+//! Writes buffered frames to an MP4, picture and sound. The frames are already compressed,
+//! so they are copied into the file as they are: nothing is decoded or encoded again.
 
 use std::path::Path;
 
@@ -12,28 +12,38 @@ use windows::core::{HSTRING, Result};
 
 use crate::buffer::Frame;
 use crate::com::Agile;
+use crate::mp4;
 
-pub struct Written {
-    /// Length of the clip in 100 ns units.
-    pub duration: i64,
+/// One track of a clip: the picture, or one of the sound tracks.
+pub struct Stream<'a> {
+    /// The encoder's output type, which carries the headers the file needs.
+    pub media: &'a IMFMediaType,
+    pub frames: &'a [Frame<Agile<IMFSample>>],
+    /// How long the final frame lasts, which no later frame can tell us.
+    pub last_duration: i64,
 }
 
-/// Writes `frames` to `path` as MP4. `stream` is the encoder's output type; `last_duration`
-/// is how long the final frame is shown, which no later frame can tell us.
+/// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
+/// the recorder's clock that becomes zero in the file.
 ///
 /// The file is written under a temporary name and renamed when complete, so a half-written
 /// clip never appears in the library.
-pub fn write_mp4(
-    path: &Path,
-    stream: &IMFMediaType,
-    frames: &[Frame<Agile<IMFSample>>],
-    last_duration: i64,
-) -> Result<Written> {
-    let Some(first) = frames.first() else {
-        return Ok(Written { duration: 0 });
-    };
-    let start = first.time;
+pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
     let partial = path.with_extension("mp4.partial");
+
+    // A file plays back best with its tracks interleaved, so frames are written in the order
+    // they happened, whichever track they belong to.
+    let mut order: Vec<(i64, usize, usize)> = streams
+        .iter()
+        .enumerate()
+        .flat_map(|(stream, each)| {
+            each.frames
+                .iter()
+                .enumerate()
+                .map(move |(position, frame)| (frame.time, stream, position))
+        })
+        .collect();
+    order.sort_unstable();
 
     let result = (|| unsafe {
         let mut attributes = None;
@@ -46,15 +56,21 @@ pub fn write_mp4(
 
         let writer =
             MFCreateSinkWriterFromURL(&HSTRING::from(partial.as_os_str()), None, &attributes)?;
-        let index = writer.AddStream(stream)?;
-        // Input type equal to the stream type means "already encoded, copy it".
-        writer.SetInputMediaType(index, stream, None)?;
+        let mut indexes = Vec::with_capacity(streams.len());
+        for stream in streams {
+            let index = writer.AddStream(stream.media)?;
+            // Input type equal to the stream type means "already encoded, copy it".
+            writer.SetInputMediaType(index, stream.media, None)?;
+            indexes.push(index);
+        }
         writer.BeginWriting()?;
 
-        for (position, frame) in frames.iter().enumerate() {
+        for (_, stream, position) in order {
+            let frames = streams[stream].frames;
+            let frame = &frames[position];
             let duration = frames
                 .get(position + 1)
-                .map_or(last_duration, |next| next.time - frame.time);
+                .map_or(streams[stream].last_duration, |next| next.time - frame.time);
             // The buffer still owns the original sample and may be writing another clip
             // from it, so the timestamps go on a copy that shares the same bytes.
             let sample = MFCreateSample()?;
@@ -66,7 +82,7 @@ pub fn write_mp4(
             if frame.keyframe {
                 sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
             }
-            writer.WriteSample(index, &sample)?;
+            writer.WriteSample(indexes[stream], &sample)?;
         }
         writer.Finalize()
     })();
@@ -75,13 +91,12 @@ pub fn write_mp4(
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
+    // The clip is whole and plays either way, so a failure here is not a failed save.
+    if let Err(e) = mp4::play_first_sound_track_only(&partial) {
+        eprintln!("every sound track is marked to play at once: {e}");
+    }
     std::fs::rename(&partial, path).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
         windows::core::Error::from(e)
-    })?;
-
-    let last = frames.last().expect("frames is not empty");
-    Ok(Written {
-        duration: last.time - start + last_duration,
     })
 }

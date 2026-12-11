@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
-    GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+    GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -18,7 +18,7 @@ use windows::core::{Interface, Result, factory};
 
 use crate::gpu::Gpu;
 
-/// Frames Windows may have waiting for us. One being converted and one arriving.
+/// Frames Windows may have out at once. One kept as the newest picture and one arriving.
 const POOL_FRAMES: i32 = 2;
 
 pub struct Capture {
@@ -49,7 +49,8 @@ impl Source {
 
 impl Capture {
     /// Starts capturing. `on_frame` gets each frame's texture and its time in 100 ns units
-    /// on the system's monotonic clock; the texture is only valid during the call.
+    /// on the system's monotonic clock. The texture keeps that picture until the next call,
+    /// so it can be kept and shown again while the screen stands still.
     ///
     /// `min_interval` (100 ns units) asks Windows not to deliver frames closer together
     /// than that; older Windows ignores it and delivers every frame.
@@ -87,7 +88,8 @@ impl Capture {
             duration: min_interval,
         });
 
-        let on_frame = Mutex::new(on_frame);
+        // The callback, and the frame whose texture it was last given.
+        let state = Mutex::new((on_frame, None::<Direct3D11CaptureFrame>));
         let token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
             windows::core::IInspectable,
@@ -98,13 +100,20 @@ impl Capture {
             // Always take the frame, or the pool fills and Windows stops delivering.
             let frame = pool.TryGetNextFrame()?;
             // If the previous frame is still being handled, this one is dropped.
-            if let Ok(mut on_frame) = on_frame.try_lock() {
-                let time = frame.SystemRelativeTime()?.duration;
-                let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                on_frame(&texture, time);
+            let Ok(mut state) = state.try_lock() else {
+                return frame.Close();
+            };
+            let (on_frame, held) = &mut *state;
+            let time = frame.SystemRelativeTime()?.duration;
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            on_frame(&texture, time);
+            // Windows reuses a frame's texture once the frame is closed. Closing the one
+            // before only now is what keeps the newest texture good until the next arrives.
+            match held.replace(frame) {
+                Some(previous) => previous.Close(),
+                None => Ok(()),
             }
-            frame.Close()
         }))?;
 
         session.StartCapture()?;

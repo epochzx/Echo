@@ -51,6 +51,11 @@ impl<T: Clone> ReplayBuffer<T> {
         }
     }
 
+    /// The time of the newest frame held.
+    pub fn newest(&self) -> Option<i64> {
+        self.frames.back().map(|frame| frame.time)
+    }
+
     /// The frames a clip saved now would hold, oldest first, starting on a keyframe.
     pub fn snapshot(&self) -> Vec<Frame<T>> {
         self.frames

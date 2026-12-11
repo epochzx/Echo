@@ -1,8 +1,11 @@
 //! The background process that runs while a game is open.
 
+mod aac;
+mod audio;
 mod buffer;
 mod capture;
 mod clip;
+mod clock;
 mod com;
 mod control;
 mod convert;
@@ -10,7 +13,9 @@ mod encoder;
 mod foreground;
 mod gpu;
 mod keys;
+mod mp4;
 mod recorder;
+mod timeline;
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -32,8 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::clock::SECOND;
 use crate::control::Control;
-use crate::recorder::{Clip, Recorder, SECOND};
+use crate::recorder::{Clip, Recorder};
 
 const USAGE: &str = "usage: replay-recorder          record until stopped
        replay-recorder clip     save a clip from the running recorder
@@ -86,13 +92,14 @@ fn record() -> Result<(), Box<dyn Error>> {
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
-    let recorder = Recorder::start(&config.capture)?;
+    let recorder = Recorder::start(&config.capture, &config.audio)?;
     let library = Library::new(&config.library_dir);
     keys::listen(config.hotkeys.clip, control.clip)?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
 
     println!("recording {}", recorder.describe());
+    println!("sound: {}", recorder.sound());
     println!(
         "{} saves the last {} s under {}",
         config.hotkeys.clip,
@@ -128,8 +135,9 @@ fn record() -> Result<(), Box<dyn Error>> {
     let _ = saver.join();
     let stats = recorder.stats();
     println!(
-        "stopped: {} frames recorded, {} skipped, {} failed",
+        "stopped: {} frames recorded, {} of them a still screen repeated, {} skipped, {} failed",
         stats.encoded.load(Ordering::Relaxed),
+        stats.repeated.load(Ordering::Relaxed),
         stats.skipped.load(Ordering::Relaxed),
         stats.failed.load(Ordering::Relaxed),
     );
@@ -194,10 +202,15 @@ fn save(path: &Path, clip: &Clip) -> Result<String, Box<dyn Error>> {
     }
     let written = clip.write(path)?;
     Ok(format!(
-        "saved {} ({:.1} s, {} MB)",
+        "saved {} ({:.1} s, {} MB, {})",
         path.display(),
         written.duration as f64 / SECOND as f64,
         std::fs::metadata(path)?.len() / 1_000_000,
+        match written.sound_tracks {
+            0 => "no sound".to_owned(),
+            1 => "1 sound track".to_owned(),
+            tracks => format!("{tracks} sound tracks"),
+        },
     ))
 }
 

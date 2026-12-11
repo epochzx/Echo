@@ -14,7 +14,20 @@ pub struct Config {
     /// Root of the clip library. See [`crate::library::Library`] for what goes under it.
     pub library_dir: PathBuf,
     pub capture: Capture,
+    pub audio: Audio,
     pub hotkeys: Hotkeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Audio {
+    /// Record what the PC plays through the default output device.
+    pub pc: bool,
+    /// Record the default microphone.
+    pub mic: bool,
+    /// The microphone's level in the mixed track, in percent of the PC audio's. The
+    /// microphone's own track is always at full level.
+    pub mic_volume: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +59,18 @@ impl Default for Config {
         Self {
             library_dir: home_dir().join("Videos").join("Replay"),
             capture: Capture::default(),
+            audio: Audio::default(),
             hotkeys: Hotkeys::default(),
+        }
+    }
+}
+
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            pc: true,
+            mic: true,
+            mic_volume: 50,
         }
     }
 }
@@ -170,6 +194,14 @@ mod tests {
         let config = Config::parse("[hotkeys]\nclip = \"Ctrl+F9\"\n").unwrap();
         assert_eq!(config.hotkeys.clip.to_string(), "Ctrl+F9");
         assert!(Config::parse("[hotkeys]\nclip = \"F99\"\n").is_err());
+    }
+
+    #[test]
+    fn audio_sources_can_be_turned_off() {
+        let config = Config::parse("[audio]\nmic = false\n").unwrap();
+        assert!(!config.audio.mic);
+        assert!(config.audio.pc);
+        assert_eq!(config.audio.mic_volume, 50);
     }
 
     #[test]
