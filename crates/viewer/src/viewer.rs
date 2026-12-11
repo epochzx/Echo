@@ -162,11 +162,20 @@ impl Viewer {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(8.)).rounded_full().bg(if running {
-                        theme::recording()
-                    } else {
-                        theme::faint()
-                    }))
+                    // Moved down to sit on the words' baseline: letters are drawn under the
+                    // middle of their line, so a dot in the middle of it looks high.
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(DOT_DROP))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(if running {
+                                theme::recording()
+                            } else {
+                                theme::faint()
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -221,8 +230,8 @@ impl Viewer {
                             ),
                     ),
             )
-            .child(self.tab("Clips", Page::Clips, cx))
-            .child(self.tab("Settings", Page::Settings, cx))
+            .child(self.tab("Clips", CLIPS, Page::Clips, cx))
+            .child(self.tab("Settings", GEAR, Page::Settings, cx))
             .child(div().w_3())
             .child(caption_button(
                 "minimize",
@@ -248,7 +257,13 @@ impl Viewer {
             ))
     }
 
-    fn tab(&self, name: &'static str, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab(
+        &self,
+        name: &'static str,
+        glyph: &'static str,
+        page: Page,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let shown = self.page == page;
         div()
             .id(name)
@@ -258,6 +273,7 @@ impl Viewer {
             .flex()
             .flex_none()
             .items_center()
+            .gap_2()
             .border_b_2()
             .border_color(if shown {
                 theme::accent()
@@ -269,13 +285,19 @@ impl Viewer {
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+            .child(icon(glyph).text_size(px(15.)))
             .child(name)
     }
 }
 
-/// Windows' icons for a display and for a loudspeaker.
+/// How far under the middle of the top bar the state's dot is drawn.
+const DOT_DROP: f32 = 2.;
+
+/// Windows' icons for a display, a loudspeaker, a film and a cog.
 const MONITOR: &str = "\u{e7f4}";
 const SPEAKER: &str = "\u{e767}";
+const CLIPS: &str = "\u{e8b2}";
+const GEAR: &str = "\u{e713}";
 
 /// One group of settings in the top bar, set off from the one before it by a line.
 fn glance() -> gpui::Div {

@@ -3,7 +3,13 @@
 //! The recorder records one of them and the settings offer the choice, so both read the
 //! same list.
 
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -14,8 +20,12 @@ const PRIMARY: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Display {
-    /// Windows' number for it: 1 for `\\.\DISPLAY1`.
+    /// The number in its device name, 1 for `\\.\DISPLAY1`: what the `monitor` setting holds.
     pub number: u32,
+    /// The number Windows' own display settings show for it, which is not always the same.
+    pub shown: u32,
+    /// What the monitor calls itself ("LG ULTRAGEAR"), or nothing where it does not say.
+    pub name: String,
     pub primary: bool,
     /// Windows' handle to it, as a number.
     pub handle: isize,
@@ -24,32 +34,141 @@ pub struct Display {
 }
 
 impl Display {
-    /// As the settings name it: "Monitor 1 (Primary)", "Monitor 2".
+    /// As the settings name it, and as Windows does: "Display 1: LG ULTRAGEAR", "Display 2"
+    /// for a monitor that gives no name, with "(Primary)" after the primary one.
     pub fn label(&self) -> String {
-        if self.primary {
-            format!("Monitor {} (Primary)", self.number)
-        } else {
-            format!("Monitor {}", self.number)
+        let mut label = format!("Display {}", self.shown);
+        if !self.name.is_empty() {
+            label.push_str(": ");
+            label.push_str(&self.name);
         }
+        if self.primary {
+            label.push_str(" (Primary)");
+        }
+        label
     }
 }
 
-/// Every connected display, lowest number first.
+/// A monitor as Windows' display configuration knows it.
+struct Monitor {
+    /// The number in the device name of the display it is plugged into.
+    device: u32,
+    /// Where Windows' display settings put it: the adapter, then the output on it.
+    order: (i32, u32, u32),
+    name: String,
+}
+
+/// Gives each display its monitor's name and the number Windows' display settings show:
+/// monitors are counted in the order of the outputs they are plugged into. A display with
+/// no monitor known for it is counted after the rest.
+fn number_as_windows_does(displays: &mut [Display], mut monitors: Vec<Monitor>) {
+    monitors.sort_by_key(|monitor| monitor.order);
+    let mut next = 1;
+    for monitor in monitors {
+        if let Some(display) = displays
+            .iter_mut()
+            .find(|display| display.number == monitor.device && display.shown == 0)
+        {
+            display.shown = next;
+            display.name = monitor.name;
+            next += 1;
+        }
+    }
+    displays.sort_by_key(|display| (display.shown == 0, display.shown, display.number));
+    for display in displays.iter_mut().filter(|display| display.shown == 0) {
+        display.shown = next;
+        next += 1;
+    }
+}
+
+/// The text in a fixed run of UTF-16 that ends at its first zero.
+fn text(letters: &[u16]) -> String {
+    let end = letters
+        .iter()
+        .position(|&letter| letter == 0)
+        .unwrap_or(letters.len());
+    String::from_utf16_lossy(&letters[..end])
+}
+
+/// Every monitor in use, from Windows' display configuration.
+fn monitors() -> Vec<Monitor> {
+    let (mut paths, mut modes) = (0u32, 0u32);
+    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
+        != ERROR_SUCCESS
+    {
+        return Vec::new();
+    }
+    let mut path_list = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+    let mut mode_list = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+    if unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path_list.as_mut_ptr(),
+            &mut modes,
+            mode_list.as_mut_ptr(),
+            None,
+        )
+    } != ERROR_SUCCESS
+    {
+        return Vec::new();
+    }
+    path_list.truncate(paths as usize);
+
+    let mut found = Vec::new();
+    for path in &path_list {
+        // The display's device name, which carries its number.
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // The monitor plugged into it, which carries its name.
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0
+            || unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0
+        {
+            continue;
+        }
+        if let Some(device) = number_in(&text(&source.viewGdiDeviceName)) {
+            found.push(Monitor {
+                device,
+                order: (
+                    path.targetInfo.adapterId.HighPart,
+                    path.targetInfo.adapterId.LowPart,
+                    path.targetInfo.id,
+                ),
+                name: text(&target.monitorFriendlyDeviceName).trim().to_owned(),
+            });
+        }
+    }
+    found
+}
+
+/// Every connected display, in the order Windows' display settings number them.
 pub fn connected() -> Vec<Display> {
     unsafe extern "system" fn found(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<Display>) };
         let mut about = MONITORINFOEXW::default();
         about.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         if unsafe { GetMonitorInfoW(monitor, (&raw mut about).cast()) }.as_bool() {
-            let end = about
-                .szDevice
-                .iter()
-                .position(|&letter| letter == 0)
-                .unwrap_or(about.szDevice.len());
             let place = about.monitorInfo.rcMonitor;
             list.push(Display {
-                number: number_in(&String::from_utf16_lossy(&about.szDevice[..end]))
-                    .unwrap_or(list.len() as u32 + 1),
+                number: number_in(&text(&about.szDevice)).unwrap_or(list.len() as u32 + 1),
+                shown: 0,
+                name: String::new(),
                 primary: about.monitorInfo.dwFlags & PRIMARY != 0,
                 handle: monitor.0 as isize,
                 width: (place.right - place.left).max(0) as u32,
@@ -61,7 +180,7 @@ pub fn connected() -> Vec<Display> {
 
     let mut list = Vec::<Display>::new();
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(found), LPARAM(&raw mut list as isize)) };
-    list.sort_by_key(|display| display.number);
+    number_as_windows_does(&mut list, monitors());
     list
 }
 
@@ -91,6 +210,8 @@ mod tests {
     fn display(number: u32, primary: bool) -> Display {
         Display {
             number,
+            shown: number,
+            name: String::new(),
             primary,
             handle: number as isize,
             width: 2560,
@@ -107,9 +228,54 @@ mod tests {
     }
 
     #[test]
-    fn displays_are_named_as_the_settings_show_them() {
-        assert_eq!(display(1, true).label(), "Monitor 1 (Primary)");
-        assert_eq!(display(2, false).label(), "Monitor 2");
+    fn displays_are_named_as_windows_names_them() {
+        let mut named = display(1, true);
+        named.name = "LG ULTRAGEAR".to_owned();
+        assert_eq!(named.label(), "Display 1: LG ULTRAGEAR (Primary)");
+        assert_eq!(display(2, false).label(), "Display 2");
+    }
+
+    #[test]
+    fn displays_are_numbered_by_the_output_their_monitor_is_on() {
+        let unnumbered = |number| Display {
+            shown: 0,
+            ..display(number, number == 1)
+        };
+        let monitor = |device, output, name: &str| Monitor {
+            device,
+            order: (0, 7, output),
+            name: name.to_owned(),
+        };
+        // As on the machine this was written on: the primary display is the second output.
+        let mut displays = vec![unnumbered(1), unnumbered(2), unnumbered(3)];
+        number_as_windows_does(
+            &mut displays,
+            vec![
+                monitor(1, 28933, "PG27AQDM"),
+                monitor(2, 28931, "LG ULTRAGEAR"),
+            ],
+        );
+        let labels: Vec<_> = displays.iter().map(Display::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Display 1: LG ULTRAGEAR",
+                "Display 2: PG27AQDM (Primary)",
+                "Display 3"
+            ]
+        );
+        // The setting still goes by the device's number.
+        assert_eq!(displays[0].number, 2);
+        assert!(displays[1].primary);
+    }
+
+    /// Prints what the settings would offer: `cargo test -p replay-core displays -- --nocapture`.
+    #[test]
+    fn this_pcs_displays_have_labels() {
+        for display in connected() {
+            println!("{}", display.label());
+            assert!(display.label().starts_with("Display "));
+        }
     }
 
     #[test]

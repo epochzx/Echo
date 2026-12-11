@@ -33,7 +33,7 @@ const MIC_LEVEL_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
-const MONITOR_LIST_WIDTH: f32 = 220.;
+const MONITOR_LIST_WIDTH: f32 = 280.;
 /// Windows' icon for a list that drops down.
 const CHEVRON_DOWN: &str = "\u{e70d}";
 
@@ -195,7 +195,8 @@ impl Settings {
         }
     }
 
-    /// A slider with its knob `along` the way from 0 to 1, and what it is set to beside it.
+    /// A slider with its knob `along` the way from 0 to 1, and what it is set to before it,
+    /// so the slider itself ends where every other row's control ends.
     fn slider(
         &self,
         slider: Slider,
@@ -209,6 +210,7 @@ impl Settings {
             .flex()
             .items_center()
             .gap_3()
+            .child(div().text_sm().text_color(theme::muted()).child(value))
             .child(
                 div()
                     .id(("slider", slider as usize))
@@ -252,13 +254,6 @@ impl Settings {
                             .rounded_full()
                             .bg(theme::text()),
                     ),
-            )
-            .child(
-                div()
-                    .w(px(72.))
-                    .text_sm()
-                    .text_color(theme::muted())
-                    .child(value),
             )
     }
 
@@ -335,8 +330,7 @@ impl Settings {
         row(
             "Clip target",
             "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-             only clips your game. Entire screen lets you clip your entire screen even when \
-             no game is open",
+             only clips your game",
             div()
                 .flex()
                 .gap_2()
@@ -526,6 +520,7 @@ impl Settings {
                                 let setting = if display.primary { 0 } else { number };
                                 div()
                                     .id(("monitor-choice", number as usize))
+                                    .flex_none()
                                     .h(px(30.))
                                     .px_2()
                                     .flex()
