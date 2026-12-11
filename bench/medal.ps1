@@ -32,7 +32,7 @@ $conditions = @{
     'overlay'            = if ($rec.video.overlay.videoOverlayEnabled) { 'on' } else { 'off' }
     'program files, MB'  = & $sizeMb $local
     'data and cache, MB' = & $sizeMb $roaming
-    'clip length, s'     = ($rec.triggerHotkeys | Where-Object action -eq 'clip' | Select-Object -First 1).length
+    'clip length, s'     = if ("$($rec.triggerHotkeys.action)" -match 'clip;length=(\d+)') { $Matches[1] } else { 'not found' }
     'state (intended)'   = $State
 }
 if ($Game) { $conditions['game'] = $Game }
