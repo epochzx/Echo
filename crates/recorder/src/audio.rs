@@ -9,23 +9,31 @@
 //! A device that is missing, refused or unplugged never stops the recording. Its track
 //! carries silence and the device is tried again every few seconds.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use replay_core::config;
+use replay_core::config::{self, PcAudio};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, EDataFlow, IAudioCaptureClient, IAudioClient,
-    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture,
-    eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, EDataFlow,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
+    eRender,
 };
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::core::{PWSTR, Result};
+use windows::core::{Interface, PWSTR, Ref, Result, implement};
 
 use crate::aac::{Aac, FRAME, FRAME_TIME};
 use crate::buffer::{Frame, ReplayBuffer};
@@ -72,12 +80,29 @@ pub struct TrackClip {
 impl Audio {
     /// Starts recording sound on the clock that began at `origin`, keeping enough for a clip
     /// `window` long. `None` when the settings turn every source off.
-    pub fn start(settings: &config::Audio, origin: i64, window: i64) -> Result<Option<Self>> {
-        let pc = || Source::new("pc audio", eRender);
-        let mic = || Source::new("microphone", eCapture);
-        let (summary, sources, plan) = match (settings.pc, settings.mic) {
+    ///
+    /// `game` is the process of the game being recorded, if there is one. When the settings
+    /// ask for the game's sound alone, that process is all the PC track holds; with no
+    /// game, or where Windows cannot single it out, the track holds everything instead.
+    pub fn start(
+        settings: &config::Audio,
+        game: Option<u32>,
+        origin: i64,
+        window: i64,
+    ) -> Result<Option<Self>> {
+        let game = game.filter(|_| settings.pc == PcAudio::Game);
+        let pc = || match game {
+            Some(process) => Source::new("game audio", Tap::Process(process)),
+            None => Source::new("pc audio", Tap::Device(eRender)),
+        };
+        let mic = || Source::new("microphone", Tap::Device(eCapture));
+        let (summary, sources, plan) = match (settings.pc != PcAudio::Off, settings.mic) {
             (true, true) => (
-                "pc audio and microphone, mixed and on their own tracks",
+                if game.is_some() {
+                    "game audio and microphone, mixed and on their own tracks"
+                } else {
+                    "pc audio and microphone, mixed and on their own tracks"
+                },
                 vec![pc(), mic()],
                 vec![
                     (Recipe::Mix, FULL_BITRATE),
@@ -86,7 +111,11 @@ impl Audio {
                 ],
             ),
             (true, false) => (
-                "pc audio",
+                if game.is_some() {
+                    "game audio"
+                } else {
+                    "pc audio"
+                },
                 vec![pc()],
                 vec![(Recipe::Only(0), FULL_BITRATE)],
             ),
@@ -283,10 +312,20 @@ impl Engine {
     }
 }
 
+/// Where a source's sound comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Tap {
+    /// The default device of this kind: what a playback device plays, or what a
+    /// microphone hears.
+    Device(EDataFlow),
+    /// What this process and the processes it started play, and nothing else.
+    Process(u32),
+}
+
 /// One device being recorded, or waiting to be.
 struct Source {
     label: &'static str,
-    flow: EDataFlow,
+    from: Tap,
     timeline: Timeline,
     open: Option<Open>,
     /// When to next try the device, or check it is still the default.
@@ -304,10 +343,10 @@ struct Open {
 }
 
 impl Source {
-    fn new(label: &'static str, flow: EDataFlow) -> Self {
+    fn new(label: &'static str, from: Tap) -> Self {
         Self {
             label,
-            flow,
+            from,
             timeline: Timeline::new(),
             open: None,
             recheck: Instant::now(),
@@ -334,9 +373,33 @@ impl Source {
     /// Opens the default device if none is open, and moves to a new default if the user
     /// switched, say from speakers to a headset.
     fn follow_default(&mut self, devices: &IMMDeviceEnumerator) {
+        let flow = match self.from {
+            Tap::Device(flow) => flow,
+            Tap::Process(process) => {
+                if self.open.is_some() {
+                    return;
+                }
+                match unsafe { open_process(process) } {
+                    Ok(open) => {
+                        self.open = Some(open);
+                        self.timeline.resync();
+                        self.say("the game's own sound, nothing else".to_owned());
+                    }
+                    Err(e) => {
+                        // Better everything than nothing: the default device from here on.
+                        self.say(format!(
+                            "cannot single out the game, recording all pc audio ({e})"
+                        ));
+                        self.from = Tap::Device(eRender);
+                        self.recheck = Instant::now();
+                    }
+                }
+                return;
+            }
+        };
         let found = unsafe {
             devices
-                .GetDefaultAudioEndpoint(self.flow, eConsole)
+                .GetDefaultAudioEndpoint(flow, eConsole)
                 .and_then(|device| Ok((take_string(device.GetId()?), device)))
         };
         let (id, device) = match found {
@@ -352,7 +415,7 @@ impl Source {
         }
         // Dropped first: the old stream is stopped before a new one starts.
         self.open = None;
-        match unsafe { open(&device, self.flow, id) } {
+        match unsafe { open(&device, flow, id) } {
             Ok(open) => {
                 self.open = Some(open);
                 self.timeline.resync();
@@ -386,8 +449,13 @@ impl Source {
                     None,
                     Some(&mut stamp),
                 )?;
+                // A stamp is trusted only if it says so and is on our clock: within a few
+                // seconds of now. One game's sound alone comes stamped by a different part
+                // of Windows, which is not taken on trust.
                 let time = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
-                    .then(|| stamp as i64 - origin);
+                    .then_some(stamp as i64)
+                    .filter(|stamp| (clock::now() - stamp).abs() < 5 * SECOND)
+                    .map(|stamp| stamp - origin);
                 let samples = frames as usize * CHANNELS;
                 if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                     silence.resize(samples, 0);
@@ -417,16 +485,7 @@ impl Source {
 unsafe fn open(device: &IMMDevice, flow: EDataFlow, id: String) -> Result<Open> {
     unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        let block = (CHANNELS * size_of::<i16>()) as u16;
-        let format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: CHANNELS as u16,
-            nSamplesPerSec: RATE as u32,
-            nAvgBytesPerSec: RATE as u32 * u32::from(block),
-            nBlockAlign: block,
-            wBitsPerSample: 16,
-            cbSize: 0,
-        };
+        let format = stream_format();
         let mut flags =
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         if flow == eRender {
@@ -447,6 +506,102 @@ unsafe fn open(device: &IMMDevice, flow: EDataFlow, id: String) -> Result<Open> 
             _client: client,
             id,
         })
+    }
+}
+
+/// Starts a stream of what one process and the processes it started play, in the same
+/// format as a device's. Windows does the singling out, in its own audio engine: the
+/// process is named by id and never opened.
+unsafe fn open_process(process: u32) -> Result<Open> {
+    /// Told when Windows has the stream ready.
+    #[implement(IActivateAudioInterfaceCompletionHandler)]
+    struct Ready(Mutex<Sender<()>>);
+    impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
+        fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
+            let _ = self.0.lock().unwrap().send(());
+            Ok(())
+        }
+    }
+    /// The settings travel as a `PROPVARIANT` holding a block of bytes, laid out by hand
+    /// because the binding's own type cannot be built around a block.
+    #[repr(C)]
+    struct Block {
+        kind: u16,
+        reserved: [u16; 3],
+        bytes: u32,
+        data: *const c_void,
+    }
+    const BLOCK: u16 = 65; // VT_BLOB
+
+    unsafe {
+        let wanted = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: process,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+        let block = Block {
+            kind: BLOCK,
+            reserved: [0; 3],
+            bytes: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+            data: (&raw const wanted).cast(),
+        };
+        let (ready, readied) = mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Ready(Mutex::new(ready)).into();
+        let asked = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some((&raw const block).cast()),
+            &handler,
+        )?;
+        if readied.recv_timeout(Duration::from_secs(3)).is_err() {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                "Windows did not answer in time",
+            ));
+        }
+        let mut outcome = windows::core::HRESULT(0);
+        let mut made = None;
+        asked.GetActivateResult(&mut outcome, &mut made)?;
+        outcome.ok()?;
+        let client: IAudioClient = made
+            .ok_or_else(|| windows::core::Error::new(E_FAIL, "Windows gave no stream"))?
+            .cast()?;
+        let format = stream_format();
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            DEVICE_BUFFER,
+            0,
+            &format,
+            None,
+        )?;
+        let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
+        Ok(Open {
+            capture,
+            _client: client,
+            id: format!("process {process}"),
+        })
+    }
+}
+
+/// 48 kHz 16-bit stereo, which every stream here is asked for.
+fn stream_format() -> WAVEFORMATEX {
+    let block = (CHANNELS * size_of::<i16>()) as u16;
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: CHANNELS as u16,
+        nSamplesPerSec: RATE as u32,
+        nAvgBytesPerSec: RATE as u32 * u32::from(block),
+        nBlockAlign: block,
+        wBitsPerSample: 16,
+        cbSize: 0,
     }
 }
 

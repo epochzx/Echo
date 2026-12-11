@@ -1,0 +1,354 @@
+//! What a game is called. A clip is filed under the game's title ("Battlefield 6"), not
+//! its program's file name ("bf6").
+//!
+//! The title comes from what is already on disk: Steam's own record of what it installed
+//! where, and failing that the name the program's file gives itself. Nothing here looks at
+//! a running game.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The games Steam has installed, by the folder each lives in.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SteamGames {
+    /// Each game's folder, lower case with a trailing backslash, and its title.
+    games: Vec<(String, String)>,
+}
+
+impl SteamGames {
+    /// Reads Steam's records under `steam`, the folder Steam itself is installed in. Steam
+    /// keeps a list of its libraries there, and in each library one small file per game
+    /// naming the game and its folder. A Steam that is not there gives no games.
+    pub fn read(steam: &Path) -> Self {
+        let mut libraries = vec![steam.to_owned()];
+        if let Ok(list) = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
+            libraries.extend(values(&list, "path").map(PathBuf::from));
+        }
+        let mut games = Vec::new();
+        for library in libraries {
+            let apps = library.join("steamapps");
+            for entry in fs::read_dir(&apps).into_iter().flatten().flatten() {
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                if !(file.starts_with("appmanifest_") && file.ends_with(".acf")) {
+                    continue;
+                }
+                let Ok(record) = fs::read_to_string(entry.path()) else {
+                    continue;
+                };
+                let name = values(&record, "name").next();
+                let folder = values(&record, "installdir").next();
+                if let (Some(name), Some(folder)) = (name, folder) {
+                    let title = as_its_folder_spells_it(tidy(&name), &folder);
+                    let folder = comparable(&apps.join("common").join(folder)) + "\\";
+                    if !games.iter().any(|(known, _)| *known == folder) {
+                        games.push((folder, title));
+                    }
+                }
+            }
+        }
+        Self { games }
+    }
+
+    /// The title of the Steam game `program` belongs to, if it belongs to one.
+    pub fn title_of(&self, program: &Path) -> Option<&str> {
+        let program = comparable(program);
+        self.games
+            .iter()
+            .find(|(folder, _)| program.starts_with(folder.as_str()))
+            .map(|(_, title)| title.as_str())
+    }
+}
+
+/// A shop title written all in capitals ("WARDOGS") as the game's own folder writes the
+/// same word ("Wardogs"). A title the folder does not repeat is left alone: "DOOM" in a
+/// folder called "DOOM" stays "DOOM".
+fn as_its_folder_spells_it(title: String, folder: &str) -> String {
+    let shouted = !title.chars().any(char::is_lowercase);
+    let same_word = title.to_lowercase() == folder.to_lowercase();
+    if shouted && same_word && folder.chars().any(char::is_lowercase) {
+        folder.to_owned()
+    } else {
+        title
+    }
+}
+
+/// Programs whose window can fill the display without being a game, by file name, lower
+/// case: browsers and players showing a video full screen.
+const FULL_SCREEN_BUT_NOT_GAMES: [&str; 12] = [
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "vlc", "mpv", "mpc-hc64",
+    "wmplayer", "explorer",
+];
+
+/// Whether a program filling the display counts as a game. True for all but the few
+/// programs known to fill it with something else.
+pub fn a_game_when_full_screen(file: &str) -> bool {
+    let file = file.to_lowercase();
+    !FULL_SCREEN_BUT_NOT_GAMES.contains(&file.as_str())
+}
+
+/// Folders the game shops install games into, as they appear in a program's path, lower
+/// case. A program under one of these is a game.
+const GAME_FOLDERS: [&str; 9] = [
+    "\\steamapps\\common\\",
+    "\\epic games\\",
+    "\\xboxgames\\",
+    "\\ea games\\",
+    "\\riot games\\",
+    "\\rockstar games\\",
+    "\\roblox\\versions\\",
+    "\\ubisoft game launcher\\games\\",
+    "\\gog galaxy\\games\\",
+];
+
+/// The shops' own programs, which live in those folders too and are not games.
+const NOT_GAMES: [&str; 3] = ["\\launcher\\", "\\riot client\\", "\\steamworks shared\\"];
+
+/// Whether a program lives where a game shop installs games. This is one of the ways a
+/// game is known; Steam's records and a window filling the display are the others.
+pub fn in_a_games_folder(program: &Path) -> bool {
+    let program = comparable(program);
+    GAME_FOLDERS.iter().any(|folder| program.contains(folder))
+        && !NOT_GAMES.iter().any(|folder| program.contains(folder))
+}
+
+/// A path in the one spelling two paths to the same place share: lower case, backslashes,
+/// none doubled and none at the end.
+fn comparable(path: &Path) -> String {
+    let mut spelled = String::new();
+    for part in path
+        .to_string_lossy()
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+    {
+        if !spelled.is_empty() {
+            spelled.push('\\');
+        }
+        spelled.push_str(&part.to_lowercase());
+    }
+    spelled
+}
+
+/// Every value written against `key` in one of Steam's records, which are lines of
+/// `"key"  "value"` with backslashes doubled.
+fn values<'a>(record: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
+    record.lines().filter_map(move |line| {
+        let mut quoted = line.trim().split('"');
+        // Split on quotes: before the key, the key, between, the value.
+        let (_, found, _, value) = (
+            quoted.next()?,
+            quoted.next()?,
+            quoted.next()?,
+            quoted.next()?,
+        );
+        found
+            .eq_ignore_ascii_case(key)
+            .then(|| value.replace("\\\\", "\\"))
+    })
+}
+
+/// A title without the marks a shop puts on it: "Battlefield™ 6" is "Battlefield 6".
+pub fn tidy(title: &str) -> String {
+    let plain: String = title
+        .chars()
+        .filter(|mark| !matches!(mark, '\u{2122}' | '\u{ae}' | '\u{a9}' | '\u{2120}'))
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The title to show for a program, from the best source there is: Steam's name for the
+/// game, then the product the file says it is part of, then what the file says it is, then
+/// the file's own name.
+///
+/// Windows' own programs all give Windows as their product, so for them the description is
+/// the name ("Notepad"), and the desktop itself is "Desktop".
+pub fn title(
+    steam: Option<&str>,
+    product: Option<&str>,
+    description: Option<&str>,
+    file: &str,
+) -> String {
+    if let Some(steam) = steam.map(tidy).filter(|title| !title.is_empty()) {
+        return steam;
+    }
+    if file.eq_ignore_ascii_case("explorer") {
+        return "Desktop".to_owned();
+    }
+    let product = product
+        .map(tidy)
+        .filter(|product| !product.is_empty() && !product.contains("Operating System"));
+    let description = description.map(tidy).filter(|said| !said.is_empty());
+    product.or(description).unwrap_or_else(|| file.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shop_marks_are_dropped_from_a_title() {
+        assert_eq!(tidy("Battlefield\u{2122} 6"), "Battlefield 6");
+        assert_eq!(tidy("Call of Duty\u{ae}"), "Call of Duty");
+        assert_eq!(
+            tidy("The Last of Us\u{2122} Part II  Remastered"),
+            "The Last of Us Part II Remastered"
+        );
+        assert_eq!(tidy("WARDOGS"), "WARDOGS");
+    }
+
+    #[test]
+    fn a_title_in_capitals_is_spelled_as_its_folder_spells_it() {
+        let spelled = |title: &str, folder: &str| as_its_folder_spells_it(title.to_owned(), folder);
+        assert_eq!(spelled("WARDOGS", "Wardogs"), "Wardogs");
+        assert_eq!(spelled("DOOM", "DOOM"), "DOOM");
+        assert_eq!(
+            spelled("PUBG: BATTLEGROUNDS", "PUBG"),
+            "PUBG: BATTLEGROUNDS"
+        );
+        assert_eq!(spelled("Battlefield 6", "battlefield 6"), "Battlefield 6");
+    }
+
+    #[test]
+    fn a_browser_filling_the_display_is_not_a_game() {
+        assert!(!a_game_when_full_screen("chrome"));
+        assert!(!a_game_when_full_screen("Explorer"));
+        assert!(a_game_when_full_screen("RobloxPlayerBeta"));
+    }
+
+    #[test]
+    fn a_steam_record_gives_up_its_values() {
+        let record = "\"AppState\"\n{\n\t\"appid\"\t\t\"2807960\"\n\t\"name\"\t\t\"Battlefield\u{2122} 6\"\n\t\"installdir\"\t\t\"Battlefield 6\"\n}\n";
+        assert_eq!(
+            values(record, "name").collect::<Vec<_>>(),
+            ["Battlefield\u{2122} 6"]
+        );
+        assert_eq!(
+            values(record, "installdir").collect::<Vec<_>>(),
+            ["Battlefield 6"]
+        );
+        assert_eq!(values(record, "AppState").count(), 0);
+        let list = "\t\t\"path\"\t\t\"E:\\\\SteamLibrary\"\n";
+        assert_eq!(
+            values(list, "path").collect::<Vec<_>>(),
+            ["E:\\SteamLibrary"]
+        );
+    }
+
+    #[test]
+    fn a_program_in_a_steam_game_has_that_games_title() {
+        let root = std::env::temp_dir().join(format!("replay-games-test-{}", std::process::id()));
+        let steam = root.join("Steam");
+        let second = root.join("Second Library");
+        fs::create_dir_all(steam.join("steamapps")).unwrap();
+        fs::create_dir_all(second.join("steamapps")).unwrap();
+        fs::write(
+            steam.join("steamapps").join("libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+                steam.display().to_string().replace('\\', "\\\\"),
+                second.display().to_string().replace('\\', "\\\\"),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            steam.join("steamapps").join("appmanifest_1.acf"),
+            "\"AppState\"\n{\n\t\"name\"\t\t\"Battlefield\u{2122} 6\"\n\t\"installdir\"\t\t\"Battlefield 6\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            second.join("steamapps").join("appmanifest_2.acf"),
+            "\"AppState\"\n{\n\t\"name\"\t\t\"WARDOGS\"\n\t\"installdir\"\t\t\"Wardogs\"\n}\n",
+        )
+        .unwrap();
+
+        let games = SteamGames::read(&steam);
+        let common = steam.join("steamapps").join("common");
+        assert_eq!(
+            games.title_of(&common.join("Battlefield 6").join("bf6.exe")),
+            Some("Battlefield 6")
+        );
+        // However the path is spelled, and however deep the program sits.
+        let deep = second
+            .join("STEAMAPPS")
+            .join("common")
+            .join("wardogs")
+            .join("Wardogs")
+            .join("Binaries")
+            .join("Win64")
+            .join("WardogsClient-Win64-Shipping.exe");
+        assert_eq!(games.title_of(&deep), Some("Wardogs"));
+        // A folder that only starts with a game's name is not that game.
+        assert_eq!(
+            games.title_of(&common.join("Battlefield 6 Beta").join("bf6.exe")),
+            None
+        );
+        assert_eq!(games.title_of(Path::new("C:\\Windows\\notepad.exe")), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_program_in_a_shops_folder_is_a_game() {
+        for game in [
+            "C:\\Games\\Steam\\steamapps\\common\\Battlefield 6\\bf6.exe",
+            "C:\\Program Files\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe",
+            "C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe",
+            "C:\\Users\\someone\\AppData\\Local\\Roblox\\Versions\\version-1\\RobloxPlayerBeta.exe",
+            "C:\\XboxGames\\Some Game\\Content\\game.exe",
+            "C:\\Program Files\\Rockstar Games\\Grand Theft Auto V\\GTA5.exe",
+        ] {
+            assert!(in_a_games_folder(Path::new(game)), "{game}");
+        }
+        for other in [
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "C:\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe",
+            "C:\\Riot Games\\Riot Client\\RiotClientServices.exe",
+            "C:\\Program Files\\Rockstar Games\\Launcher\\Launcher.exe",
+            "C:\\Games\\Steam\\steam.exe",
+        ] {
+            assert!(!in_a_games_folder(Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn no_steam_is_no_games() {
+        let games = SteamGames::read(Path::new("Q:\\no\\steam\\here"));
+        assert_eq!(games, SteamGames::default());
+    }
+
+    #[test]
+    fn the_best_name_on_offer_is_the_title() {
+        assert_eq!(
+            title(Some("Battlefield\u{2122} 6"), Some("x"), Some("y"), "bf6"),
+            "Battlefield 6"
+        );
+        assert_eq!(
+            title(
+                None,
+                Some("Roblox"),
+                Some("Roblox Game Client"),
+                "RobloxPlayerBeta"
+            ),
+            "Roblox"
+        );
+        assert_eq!(
+            title(
+                None,
+                Some("Microsoft\u{ae} Windows\u{ae} Operating System"),
+                Some("Notepad"),
+                "notepad"
+            ),
+            "Notepad"
+        );
+        assert_eq!(
+            title(
+                None,
+                Some("Microsoft\u{ae} Windows\u{ae} Operating System"),
+                Some("Windows Explorer"),
+                "explorer"
+            ),
+            "Desktop"
+        );
+        assert_eq!(title(None, None, Some("  "), "game"), "game");
+        assert_eq!(title(None, Some(""), None, "game"), "game");
+    }
+}

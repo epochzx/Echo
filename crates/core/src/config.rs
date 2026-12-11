@@ -21,13 +21,49 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Audio {
-    /// Record what the PC plays through the default output device.
-    pub pc: bool,
+    /// Which of the PC's sound is recorded: `"all"`, `"game"` or `"off"`.
+    pub pc: PcAudio,
     /// Record the default microphone.
     pub mic: bool,
     /// How loud the microphone is in the mixed track, in percent of what the device
     /// delivers. The microphone's own track is always at full level.
     pub mic_volume: u32,
+}
+
+/// Which of the PC's sound goes into a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PcAudio {
+    /// Everything played through the default output device.
+    All,
+    /// Only what the game being recorded plays.
+    Game,
+    Off,
+}
+
+impl<'de> Deserialize<'de> for PcAudio {
+    /// Read as one of the three words. `true` and `false` are read as well, as "all" and
+    /// "off": the key was an on/off switch before it had three settings.
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Word {
+            All,
+            Game,
+            Off,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Switch(bool),
+            Word(Word),
+        }
+        Ok(match Written::deserialize(from)? {
+            Written::Switch(true) | Written::Word(Word::All) => PcAudio::All,
+            Written::Word(Word::Game) => PcAudio::Game,
+            Written::Switch(false) | Written::Word(Word::Off) => PcAudio::Off,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +84,20 @@ pub struct Capture {
     pub codec: Codec,
     /// Seconds of gameplay the clip hotkey saves.
     pub clip_seconds: u32,
+    /// What is recorded: `"game"`, `"hybrid"` or `"desktop"`.
+    pub target: ClipTarget,
+}
+
+/// What the recorder records, and so what a clip shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipTarget {
+    /// The game's own window, and only while a game is open.
+    Game,
+    /// The game's own window while a game is open, and the whole display while none is.
+    Hybrid,
+    /// The whole display at all times, game or no game.
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +121,7 @@ impl Default for Config {
 impl Default for Audio {
     fn default() -> Self {
         Self {
-            pc: true,
+            pc: PcAudio::All,
             mic: true,
             // Where Medal puts the microphone in its mix, measured from the user's clips.
             mic_volume: 32,
@@ -95,6 +145,7 @@ impl Default for Capture {
             bitrate_mbps: 50,
             codec: Codec::H265,
             clip_seconds: 30,
+            target: ClipTarget::Game,
         }
     }
 }
@@ -272,8 +323,31 @@ mod tests {
     fn audio_sources_can_be_turned_off() {
         let config = Config::parse("[audio]\nmic = false\n").unwrap();
         assert!(!config.audio.mic);
-        assert!(config.audio.pc);
+        assert_eq!(config.audio.pc, PcAudio::All);
         assert_eq!(config.audio.mic_volume, Audio::default().mic_volume);
+    }
+
+    #[test]
+    fn pc_audio_is_one_of_three_and_reads_the_old_switch() {
+        let pc = |written: &str| {
+            Config::parse(&format!("[audio]\npc = {written}\n")).map(|config| config.audio.pc)
+        };
+        assert_eq!(pc("\"all\"").unwrap(), PcAudio::All);
+        assert_eq!(pc("\"game\"").unwrap(), PcAudio::Game);
+        assert_eq!(pc("\"off\"").unwrap(), PcAudio::Off);
+        assert_eq!(pc("true").unwrap(), PcAudio::All);
+        assert_eq!(pc("false").unwrap(), PcAudio::Off);
+        assert!(pc("\"loud\"").is_err());
+        let game = Config {
+            audio: Audio {
+                pc: PcAudio::Game,
+                ..Audio::default()
+            },
+            ..Config::default()
+        };
+        let text = toml::to_string(&game).unwrap();
+        assert!(text.contains("pc = \"game\""), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), game);
     }
 
     #[test]

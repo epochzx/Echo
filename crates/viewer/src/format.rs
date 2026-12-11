@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use replay_core::config::{Audio, Capture};
+use replay_core::config::{Capture, ClipTarget, PcAudio};
 
 /// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
 pub fn size(bytes: u64) -> String {
@@ -55,22 +55,40 @@ pub fn clip_length(seconds: u32) -> String {
     }
 }
 
-/// The video settings in a few words: `60 fps · 50 Mbps · H.265`.
-pub fn quality(capture: &Capture) -> String {
-    format!(
-        "{} fps \u{b7} {} Mbps \u{b7} {}",
-        capture.fps, capture.bitrate_mbps, capture.codec
-    )
+/// The picture settings as the top bar says them: `1440p 60 fps`.
+pub fn video(capture: &Capture) -> String {
+    format!("{}p {} fps", capture.height, capture.fps)
 }
 
-/// What sound is recorded, in a few words.
-pub fn sound(audio: &Audio) -> &'static str {
-    match (audio.pc, audio.mic) {
-        (true, true) => "PC audio + mic",
-        (true, false) => "PC audio",
-        (false, true) => "Mic only",
-        (false, false) => "No sound",
+/// What is recorded, as the settings name the choice.
+pub fn clip_target(target: ClipTarget) -> &'static str {
+    match target {
+        ClipTarget::Game => "Game only",
+        ClipTarget::Hybrid => "Hybrid",
+        ClipTarget::Desktop => "Desktop",
     }
+}
+
+/// Which of the PC's sound is recorded, as the settings name the choice.
+pub fn pc_audio(pc: PcAudio) -> &'static str {
+    match pc {
+        PcAudio::All => "All",
+        PcAudio::Game => "Game Only",
+        PcAudio::Off => "Off",
+    }
+}
+
+/// The same, as the top bar says it.
+pub fn pc_audio_short(pc: PcAudio) -> &'static str {
+    match pc {
+        PcAudio::Game => "Game only",
+        other => pc_audio(other),
+    }
+}
+
+/// Whether the microphone is recorded, as the top bar says it.
+pub fn mic(on: bool) -> &'static str {
+    if on { "Mic on" } else { "Mic off" }
 }
 
 /// The local calendar day a moment falls on.
@@ -98,7 +116,6 @@ pub fn day(day: Date, today: Date) -> String {
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;
-    use replay_core::config::Codec;
 
     use super::*;
 
@@ -140,16 +157,19 @@ mod tests {
     #[test]
     fn settings_read_in_a_few_words() {
         let capture = Capture::default();
-        assert_eq!(quality(&capture), "60 fps \u{b7} 50 Mbps \u{b7} H.265");
+        assert_eq!(video(&capture), "1440p 60 fps");
         let capture = Capture {
-            codec: Codec::H264,
+            height: 1080,
             fps: 30,
             ..capture
         };
-        assert_eq!(quality(&capture), "30 fps \u{b7} 50 Mbps \u{b7} H.264");
+        assert_eq!(video(&capture), "1080p 30 fps");
         assert_eq!(clip_length(30), "30s");
         assert_eq!(clip_length(120), "2 min");
         assert_eq!(clip_length(90), "90s");
-        assert_eq!(sound(&Audio::default()), "PC audio + mic");
+        assert_eq!(pc_audio(PcAudio::Game), "Game Only");
+        assert_eq!(pc_audio_short(PcAudio::Game), "Game only");
+        assert_eq!(pc_audio_short(PcAudio::All), "All");
+        assert_eq!(mic(false), "Mic off");
     }
 }

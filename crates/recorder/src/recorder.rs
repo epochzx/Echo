@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use replay_core::config;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
@@ -72,15 +72,26 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    /// Starts recording the primary monitor, and sound, into the replay buffers.
-    pub fn start(capture: &config::Capture, audio: &config::Audio) -> Result<Self> {
+    /// Starts recording picture and sound into the replay buffers. The picture is `only`,
+    /// one window alone, or the whole primary monitor when there is none. `game` is the
+    /// process whose sound is wanted when the settings ask for the game's sound alone.
+    pub fn start(
+        capture: &config::Capture,
+        audio: &config::Audio,
+        only: Option<HWND>,
+        game: Option<u32>,
+    ) -> Result<Self> {
         // Zero for every timestamp, picture and sound alike.
         let origin = clock::now();
         let window = i64::from(capture.clip_seconds) * SECOND;
-        let audio = Audio::start(audio, origin, window)?;
+        let audio = Audio::start(audio, game, origin, window)?;
         let gpu = Gpu::new()?;
-        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let source = Source::monitor(monitor)?;
+        let source = match only {
+            Some(only) => Source::window(only)?,
+            None => Source::monitor(unsafe {
+                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+            })?,
+        };
         // The display is captured whole and scaled, if at all, on its way to the encoder.
         let (width, height) = capture.picture_size(source.width, source.height);
         let settings = EncoderSettings {

@@ -10,6 +10,7 @@ use windows::Graphics::Capture::{
     GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -27,7 +28,7 @@ pub struct Capture {
     token: i64,
 }
 
-/// A monitor that can be captured, before capture starts.
+/// A monitor or a window that can be captured, before capture starts.
 pub struct Source {
     item: GraphicsCaptureItem,
     pub width: u32,
@@ -38,6 +39,19 @@ impl Source {
     pub fn monitor(monitor: HMONITOR) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+        let size = item.Size()?;
+        Ok(Self {
+            item,
+            width: size.Width as u32,
+            height: size.Height as u32,
+        })
+    }
+
+    /// One window alone, whatever is in front of it. The picture is the size the window is
+    /// now; a window that changes size afterwards is cut or padded to it.
+    pub fn window(window: HWND) -> Result<Self> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window)? };
         let size = item.Size()?;
         Ok(Self {
             item,

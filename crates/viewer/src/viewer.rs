@@ -11,7 +11,7 @@ use replay_core::library::Library;
 
 use crate::gallery::Gallery;
 use crate::settings::{Saved, Settings, hotkey_cap};
-use crate::widgets::{button, icon};
+use crate::widgets::icon;
 use crate::{format, link, theme};
 
 /// How often the recorder is asked how it is doing.
@@ -63,7 +63,7 @@ impl Viewer {
                 }
             }
         });
-        Self {
+        let mut viewer = Self {
             page,
             gallery,
             settings,
@@ -72,7 +72,18 @@ impl Viewer {
             problem: None,
             _looking: looking,
             _saved: saved,
+        };
+        // The recorder is started with the window if it is not already running: it is what
+        // watches for games, so there is nothing to press to start it.
+        if viewer.recorder.is_none() {
+            match link::start() {
+                Ok(()) => viewer.starting = Some(Instant::now()),
+                Err(e) => {
+                    viewer.problem = Some(format!("The recorder could not be started: {e}").into());
+                }
+            }
         }
+        viewer
     }
 
     fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -102,15 +113,6 @@ impl Viewer {
         }
     }
 
-    fn start_recorder(&mut self, cx: &mut Context<Self>) {
-        self.problem = None;
-        match link::start() {
-            Ok(()) => self.starting = Some(Instant::now()),
-            Err(e) => self.problem = Some(format!("The recorder could not be started: {e}").into()),
-        }
-        cx.notify();
-    }
-
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
@@ -124,24 +126,21 @@ impl Viewer {
     /// The top bar: what is being recorded and with which settings, at a glance, and the
     /// window's own buttons. It is also the handle the window is dragged by.
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.recorder.is_some();
         let status = self.recorder.as_ref().and_then(Option::as_ref);
         // What the recorder is using if it says; what the file says if not.
         let config = status.map_or_else(
             || self.settings.read(cx).saved().clone(),
             |s| s.config.clone(),
         );
-        let (state, detail): (&str, SharedString) = match (running, status) {
-            (true, Some(status)) => ("Recording", status.app.clone().into()),
-            (true, None) => ("Recording", "".into()),
-            (false, _) if self.starting.is_some() => ("Starting", "".into()),
-            (false, _) => ("Not recording", "".into()),
+        // A recorder with nothing to record says so with an empty name.
+        let recording = status.filter(|status| !status.app.is_empty());
+        let (state, detail): (&str, SharedString) = match (&self.recorder, recording) {
+            (_, Some(status)) => ("Recording", status.app.clone().into()),
+            (Some(_), None) => ("No game detected", "".into()),
+            (None, _) if self.starting.is_some() => ("Starting", "".into()),
+            (None, _) => ("Recorder not running", "".into()),
         };
-        // The recorder's own words start with the size of the picture: "2560x1440 at ...".
-        let picture = status
-            .and_then(|status| status.recording.split_whitespace().next())
-            .filter(|size| size.contains('x'))
-            .map(str::to_owned);
+        let running = recording.is_some();
 
         div()
             .window_control_area(WindowControlArea::Drag)
@@ -190,59 +189,35 @@ impl Viewer {
                             }),
                     ),
             )
-            .child(if running {
-                button("recorder", "Stop", false)
-                    .occlude()
-                    .on_click(cx.listener(|_, _, _, _| {
-                        link::stop();
-                    }))
-            } else {
-                button("recorder", "Start", true)
-                    .occlude()
-                    .on_click(cx.listener(|this, _, _, cx| this.start_recorder(cx)))
-            })
             .child(
                 div()
-                    .ml_5()
+                    .ml_2()
+                    .h_full()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap_5()
                     .overflow_hidden()
                     .text_sm()
                     .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
+                        glance()
                             .child(hotkey_cap(config.hotkeys.clip))
-                            .child(format!(
-                                "Clip {}",
-                                format::clip_length(config.capture.clip_seconds)
-                            )),
+                            .child(format::clip_length(config.capture.clip_seconds)),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::muted())
-                            .child(match picture {
-                                Some(picture) => {
-                                    format!("{picture} \u{b7} {}", format::quality(&config.capture))
-                                }
-                                None => format!(
-                                    "{}p \u{b7} {}",
-                                    config.capture.height,
-                                    format::quality(&config.capture)
-                                ),
-                            }),
+                        glance()
+                            .child(glance_icon(MONITOR))
+                            .child(format::video(&config.capture)),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::muted())
-                            .child(format::sound(&config.audio)),
+                        glance()
+                            .child(glance_icon(SPEAKER))
+                            .child(format::pc_audio_short(config.audio.pc))
+                            .child(
+                                div()
+                                    .text_color(theme::muted())
+                                    .child(format::mic(config.audio.mic)),
+                            ),
                     ),
             )
             .child(self.tab("Clips", Page::Clips, cx))
@@ -295,6 +270,27 @@ impl Viewer {
             .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
             .child(name)
     }
+}
+
+/// Windows' icons for a display and for a loudspeaker.
+const MONITOR: &str = "\u{e7f4}";
+const SPEAKER: &str = "\u{e767}";
+
+/// One group of settings in the top bar, set off from the one before it by a line.
+fn glance() -> gpui::Div {
+    div()
+        .h(px(22.))
+        .px_4()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .border_l_1()
+        .border_color(theme::border())
+}
+
+fn glance_icon(glyph: &'static str) -> gpui::Div {
+    icon(glyph).text_size(px(15.)).text_color(theme::muted())
 }
 
 /// One of the window's own three buttons. Windows does the minimising, maximising and

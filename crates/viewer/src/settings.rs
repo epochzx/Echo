@@ -9,7 +9,7 @@ use gpui::{
     Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Window, canvas, div, prelude::*, px,
 };
-use replay_core::config::{Codec, Config};
+use replay_core::config::{ClipTarget, Codec, Config, PcAudio};
 use replay_core::hotkey::Hotkey;
 
 use crate::widgets::{button, choice, idle_button, key_cap, toggle};
@@ -21,6 +21,8 @@ const RESOLUTIONS: [u32; 2] = [1080, 1440];
 /// The frame rates and codecs the recorder has been run with.
 const FRAME_RATES: [u32; 2] = [30, 60];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
+const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
+const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, ClipTarget::Desktop];
 /// Megabits per second, and how far one press of − or + moves it.
 const QUALITY: std::ops::RangeInclusive<u32> = 5..=150;
 const QUALITY_STEP: u32 = 5;
@@ -173,7 +175,7 @@ impl Settings {
         };
         row(
             "Clip hotkey",
-            "Saves the last moments of play. Click, then press the key to use. It still reaches the game.",
+            "",
             div()
                 .id("hotkey")
                 .track_focus(&self.keys)
@@ -216,7 +218,7 @@ impl Settings {
         }
         row(
             "Clip length",
-            "How much the hotkey saves.",
+            "",
             div()
                 .flex()
                 .gap_2()
@@ -233,10 +235,33 @@ impl Settings {
         )
     }
 
+    fn target_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.capture.target;
+        row(
+            "Clip target",
+            "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
+             only clips your game. Desktop lets you clip your entire screen even when no game \
+             is open",
+            div()
+                .flex()
+                .gap_2()
+                .children(CLIP_TARGETS.into_iter().enumerate().map(|(index, target)| {
+                    choice(
+                        ("target", index),
+                        format::clip_target(target),
+                        target == current,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change(cx, |draft| draft.capture.target = target);
+                    }))
+                })),
+        )
+    }
+
     fn folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         row(
             "Clip folder",
-            "Clips go in a folder for each game under here.",
+            "Where clips will be saved",
             div()
                 .flex()
                 .items_center()
@@ -250,7 +275,7 @@ impl Settings {
                         .child(self.draft.library_dir.display().to_string()),
                 )
                 .child(
-                    button("folder", "Change\u{2026}", false)
+                    button("folder", "Change", false)
                         .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx))),
                 ),
         )
@@ -264,8 +289,8 @@ impl Settings {
             heights.sort_unstable();
         }
         row(
-            "Resolution",
-            "Lines in the picture. A display with fewer is recorded at its own size.",
+            "Quality",
+            "",
             div()
                 .flex()
                 .gap_2()
@@ -291,7 +316,7 @@ impl Settings {
         }
         row(
             "Frame rate",
-            "Frames per second.",
+            "",
             div().flex().gap_2().children(rates.into_iter().map(|fps| {
                 choice(("fps", fps as usize), fps.to_string(), fps == current).on_click(
                     cx.listener(move |this, _, _, cx| {
@@ -314,8 +339,8 @@ impl Settings {
             }
         };
         row(
-            "Quality",
-            "Megabits per second. Higher looks better and makes bigger clips.",
+            "Bitrate",
+            "Higher looks better but makes file sizes bigger",
             div()
                 .flex()
                 .items_center()
@@ -341,8 +366,8 @@ impl Settings {
     fn codec_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.codec;
         row(
-            "Format",
-            "H.265 keeps more detail at the same size. H.264 plays in more places.",
+            "Codec",
+            "H.265 provides the best quality. Only use H.264 if you have compatibility issues",
             div()
                 .flex()
                 .gap_2()
@@ -356,13 +381,31 @@ impl Settings {
         )
     }
 
+    fn pc_audio_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.audio.pc;
+        row(
+            "Record Audio",
+            "",
+            div()
+                .flex()
+                .gap_2()
+                .children(PC_AUDIO.into_iter().enumerate().map(|(index, pc)| {
+                    choice(("pc-audio", index), format::pc_audio(pc), pc == current).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change(cx, |draft| draft.audio.pc = pc);
+                        }),
+                    )
+                })),
+        )
+    }
+
     fn mic_level_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let level = self.draft.audio.mic_volume.min(MIC_LEVEL_MOST);
         let along = level as f32 / MIC_LEVEL_MOST as f32;
         let place = self.slider.clone();
         row(
-            "Mic level in the mix",
-            "How loud your voice is over the game. The mic's own track is always full level.",
+            "Microphone volume",
+            "",
             div()
                 .flex()
                 .items_center()
@@ -480,16 +523,16 @@ impl Render for Settings {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(
-                    div()
-                        .mx_auto()
-                        .w_full()
-                        .max_w(px(PAGE_WIDTH))
-                        .p_6()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .when_some(self.unreadable.clone(), |page, problem| {
-                            page.child(
+                        div()
+                            .mx_auto()
+                            .w_full()
+                            .max_w(px(PAGE_WIDTH))
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .when_some(self.unreadable.clone(), |page, problem| {
+                                page.child(
                                 div()
                                     .p_3()
                                     .rounded_md()
@@ -501,58 +544,38 @@ impl Render for Settings {
                                      be saved until it is fixed or removed. {problem}"
                                     )),
                             )
-                        })
-                        .child(
-                            section("Clips")
-                                .child(self.hotkey_row(cx))
-                                .child(self.length_row(cx))
-                                .child(self.folder_row(cx)),
-                        )
-                        .child(
-                            section("Video")
-                                .child(self.resolution_row(cx))
-                                .child(self.frame_rate_row(cx))
-                                .child(self.quality_row(cx))
-                                .child(self.codec_row(cx))
-                                .child(div().text_xs().text_color(theme::faint()).child(format!(
-                                    "The replay buffer is kept in memory: about {} MB for the \
-                                     picture at this quality and clip length.",
-                                    self.draft.capture.buffer_megabytes()
-                                ))),
-                        )
-                        .child(
-                            section("Sound")
-                                .child(row(
-                                    "PC audio",
-                                    "Everything the PC plays through the default output.",
-                                    toggle("pc-audio", audio.pc).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.change(cx, |draft| {
-                                                draft.audio.pc = !draft.audio.pc
-                                            });
-                                        },
-                                    )),
-                                ))
-                                .child(row(
-                                    "Microphone",
-                                    "The default microphone, mixed in and on a track of its own.",
-                                    toggle("mic", audio.mic).on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.change(cx, |draft| {
-                                                draft.audio.mic = !draft.audio.mic
-                                            });
-                                        },
-                                    )),
-                                ))
-                                .child(self.mic_level_row(cx)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::faint())
-                                .child(format!("Settings file: {}", self.path.display())),
-                        ),
-                ),
+                            })
+                            .child(
+                                section("Clips")
+                                    .child(self.hotkey_row(cx))
+                                    .child(self.length_row(cx))
+                                    .child(self.target_row(cx))
+                                    .child(self.folder_row(cx)),
+                            )
+                            .child(
+                                section("Video")
+                                    .child(self.resolution_row(cx))
+                                    .child(self.frame_rate_row(cx))
+                                    .child(self.quality_row(cx))
+                                    .child(self.codec_row(cx)),
+                            )
+                            .child(
+                                section("Audio")
+                                    .child(self.pc_audio_row(cx))
+                                    .child(row(
+                                        "Microphone",
+                                        "",
+                                        toggle("mic", audio.mic).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.change(cx, |draft| {
+                                                    draft.audio.mic = !draft.audio.mic
+                                                });
+                                            },
+                                        )),
+                                    ))
+                                    .child(self.mic_level_row(cx)),
+                            ),
+                    ),
             )
             // Outside what scrolls, so Save is always in reach.
             .child(
@@ -611,7 +634,8 @@ fn section(title: &'static str) -> gpui::Div {
         )
 }
 
-/// One setting: what it is on the left, the control on the right.
+/// One setting: what it is on the left, the control on the right. `about` is a line under
+/// the name, left out when empty.
 fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
@@ -626,7 +650,9 @@ fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> im
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(name))
-                .child(div().text_xs().text_color(theme::muted()).child(about)),
+                .when(!about.is_empty(), |text| {
+                    text.child(div().text_xs().text_color(theme::muted()).child(about))
+                }),
         )
         .child(div().flex_none().child(control))
 }

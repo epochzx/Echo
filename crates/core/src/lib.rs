@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod control;
+pub mod games;
 pub mod hotkey;
 pub mod library;
 pub mod mp4;

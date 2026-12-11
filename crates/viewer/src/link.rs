@@ -4,13 +4,13 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use replay_core::config::Config;
 use replay_core::control::{
-    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, STOP, Status,
+    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Memory::{
@@ -79,11 +79,6 @@ pub fn reload() -> bool {
     signal(RELOAD)
 }
 
-/// Asks the running recorder to stop. False if none is running.
-pub fn stop() -> bool {
-    signal(STOP)
-}
-
 fn signal(event: &str) -> bool {
     unsafe {
         let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(event)) else {
@@ -95,15 +90,32 @@ fn signal(event: &str) -> bool {
     }
 }
 
+/// The recorder to start for the viewer at `viewer`: the one beside it, or the one in the
+/// `release` folder next to the viewer's own, whichever was built last. The viewer runs
+/// from the ordinary build and the recorder is at its best in the release build.
+fn recorder_program(viewer: &Path) -> PathBuf {
+    let file = format!("{RECORDER_EXE}.exe");
+    let beside = viewer.with_file_name(&file);
+    let release = viewer
+        .parent()
+        .and_then(Path::parent)
+        .map(|builds| builds.join("release").join(&file));
+    let built = |program: &Path| fs::metadata(program).and_then(|file| file.modified()).ok();
+    match release {
+        Some(release) if built(&release) > built(&beside) => release,
+        _ => beside,
+    }
+}
+
 /// Where a recorder started from here writes what it would have printed.
 pub fn log_path() -> PathBuf {
     Config::path().with_file_name("recorder.log")
 }
 
-/// Starts the recorder that sits beside this program, with no window. It outlives the
-/// viewer, which is the point: only the recorder runs while a game is open.
+/// Starts the recorder, with no window. It outlives the viewer, which is the point: only
+/// the recorder runs while a game is open.
 pub fn start() -> io::Result<()> {
-    let program = std::env::current_exe()?.with_file_name(format!("{RECORDER_EXE}.exe"));
+    let program = recorder_program(&std::env::current_exe()?);
     let log = log_path();
     if let Some(folder) = log.parent() {
         fs::create_dir_all(folder)?;
