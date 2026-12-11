@@ -105,10 +105,10 @@ fn record() -> Result<(), Box<dyn Error>> {
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
 
     // The last app in front that is not part of this one: where a clip is filed.
-    let mut app = "Desktop".to_owned();
-    note_app_in_front(&mut app);
+    let mut app = Front::default();
+    app.look();
     announce(&recorder, &config, &library);
-    control.publish(&status(&recorder, &config, &app));
+    control.publish(&status(&recorder, &config, &app.name));
 
     let (clips, saver) = start_saver();
     let mut last_clip: Option<Instant> = None;
@@ -120,8 +120,8 @@ fn record() -> Result<(), Box<dyn Error>> {
         );
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(0)) {
             last_look = Instant::now();
-            if note_app_in_front(&mut app) {
-                control.publish(&status(&recorder, &config, &app));
+            if app.look() {
+                control.publish(&status(&recorder, &config, &app.name));
             }
         }
         match woken {
@@ -133,7 +133,7 @@ fn record() -> Result<(), Box<dyn Error>> {
                 match recorder.clip() {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
-                        let _ = clips.send((library.clip_path(&app, &local_time()), clip));
+                        let _ = clips.send((library.clip_path(&app.name, &local_time()), clip));
                     }
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
@@ -162,7 +162,7 @@ fn record() -> Result<(), Box<dyn Error>> {
                 library = Library::new(&changed.library_dir);
                 config = changed;
                 announce(&recorder, &config, &library);
-                control.publish(&status(&recorder, &config, &app));
+                control.publish(&status(&recorder, &config, &app.name));
             }
             Wake::Event(_) | Wake::Failed => break,
             Wake::Messages => pump_messages(),
@@ -205,15 +205,39 @@ fn status(recorder: &Recorder, config: &Config, app: &str) -> Status {
     }
 }
 
-/// Keeps `app` as the last app in front that is not part of this one, so a clip asked for
-/// from the viewer is still filed under the game. True if it changed.
-fn note_app_in_front(app: &mut String) -> bool {
-    match foreground::app_name() {
-        Some(front) if !is_ours(&front) && front != *app => {
-            *app = front;
-            true
+/// The last app in front that is not part of this one, so a clip asked for with the viewer
+/// in front is still filed under the game.
+struct Front {
+    name: String,
+    /// The process in front at the last look, whoever it belonged to.
+    process: Option<u32>,
+}
+
+impl Default for Front {
+    fn default() -> Self {
+        Self {
+            name: "Desktop".to_owned(),
+            process: None,
         }
-        _ => false,
+    }
+}
+
+impl Front {
+    /// Looks at what is in front now. True if the app to file clips under changed. The
+    /// process's name is only looked up when a different process has come to the front.
+    fn look(&mut self) -> bool {
+        let process = foreground::process();
+        if process == self.process {
+            return false;
+        }
+        self.process = process;
+        match process.and_then(foreground::name_of) {
+            Some(name) if !is_ours(&name) && name != self.name => {
+                self.name = name;
+                true
+            }
+            _ => false,
+        }
     }
 }
 

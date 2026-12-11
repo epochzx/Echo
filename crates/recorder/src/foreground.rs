@@ -10,9 +10,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-/// The foreground app's file name without `.exe`, or `None` if there is no foreground
-/// window or its process has gone.
-pub fn app_name() -> Option<String> {
+/// The id of the process whose window is in front, or `None` if no window is. Costs next
+/// to nothing, so it is what gets asked every second.
+pub fn process() -> Option<u32> {
     unsafe {
         let window = GetForegroundWindow();
         if window.is_invalid() {
@@ -20,10 +20,14 @@ pub fn app_name() -> Option<String> {
         }
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
-        if process == 0 {
-            return None;
-        }
+        (process != 0).then_some(process)
+    }
+}
 
+/// A process's file name without `.exe`, or `None` if it has gone. This walks the whole
+/// process list, so it is asked only when the process in front has changed.
+pub fn name_of(process: u32) -> Option<String> {
+    unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
