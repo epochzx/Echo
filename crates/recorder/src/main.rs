@@ -1,38 +1,69 @@
-//! The background process that runs while a game is open. It reads the settings and reports
-//! them; capture is not built yet.
+//! The background process that runs while a game is open.
 
+mod buffer;
+mod capture;
+mod clip;
+mod com;
+mod convert;
+mod encoder;
+mod gpu;
+mod recorder;
+
+use std::error::Error;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use replay_core::config::Config;
-use replay_core::library::Library;
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
+
+use crate::recorder::{Recorder, SECOND};
 
 fn main() -> ExitCode {
-    let path = Config::path();
-    let config = match Config::load(&path) {
-        Ok(config) => config,
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
-    let library = Library::new(&config.library_dir);
-    let capture = config.capture;
+    }
+}
 
-    println!("replay-recorder {}", env!("CARGO_PKG_VERSION"));
-    println!(
-        "settings  {} ({})",
-        path.display(),
-        if path.exists() {
-            "found"
-        } else {
-            "not found, using defaults"
+fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (seconds, output) = match args.as_slice() {
+        [flag, seconds, output] if flag == "--probe" => {
+            (seconds.parse::<u64>()?, PathBuf::from(output))
         }
-    );
-    println!("library   {}", library.root().display());
+        _ => return Err("usage: replay-recorder --probe <seconds> <output.mp4>".into()),
+    };
+
+    let config = Config::load(&Config::path())?;
+    com::enter_apartment();
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
+
+    let recorder = Recorder::start(&config.capture)?;
+    println!("recording {}", recorder.describe());
+    std::thread::sleep(Duration::from_secs(seconds));
+
+    let written = recorder.save(&output)?;
+    let stats = recorder.stats();
     println!(
-        "capture   {} fps, {} Mbps {}, {} s clips",
-        capture.fps, capture.bitrate_mbps, capture.codec, capture.clip_seconds
+        "saved {} ({:.1} s, {} frames)",
+        output.display(),
+        written.duration as f64 / SECOND as f64,
+        written.frames
     );
-    println!("capture is not built yet: nothing is recorded");
-    ExitCode::SUCCESS
+    println!(
+        "submitted {} skipped {} failed {} encoded {} ({} MB)",
+        stats.submitted.load(Ordering::Relaxed),
+        stats.skipped.load(Ordering::Relaxed),
+        stats.failed.load(Ordering::Relaxed),
+        stats.encoded.load(Ordering::Relaxed),
+        stats.bytes.load(Ordering::Relaxed) / 1_000_000,
+    );
+    recorder.stop();
+    unsafe { MFShutdown()? };
+    Ok(())
 }
