@@ -1,6 +1,6 @@
 //! Makes the still picture shown for a clip: its first frame, decoded by Windows and saved
-//! small as a JPEG under the library's `Thumbnails` folder. One thread does it, one clip at
-//! a time, the clip asked for last going first because it is the one on screen.
+//! small as a JPEG in the `Thumbnails` folder beside the settings file. One thread does it,
+//! one clip at a time, the clip asked for last going first because it is the one on screen.
 
 use std::error::Error;
 use std::fs::{self, File};

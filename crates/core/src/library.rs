@@ -1,18 +1,26 @@
-//! Where clips live under the library root. The layout follows Medal's, so a library reads
-//! the same in Explorer: `Clips\<Game>\<clip>.mp4`, with `Thumbnails\<clip>.jpg` beside.
+//! Where clips live. The clip folder holds one folder per game and nothing else:
+//! `<clip folder>\<Game>\<clip>.mp4`. The gallery's pictures of them are the app's own and
+//! are kept with its settings, out of the clip folder.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::config::Config;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
     root: PathBuf,
+    thumbnails: PathBuf,
 }
 
 impl Library {
+    /// The library whose clip folder is `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            thumbnails: Config::path().with_file_name("Thumbnails"),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -21,11 +29,12 @@ impl Library {
 
     /// The folder holding one game's clips.
     pub fn clips_dir(&self, game: &str) -> PathBuf {
-        self.root.join("Clips").join(folder_name(game))
+        self.root.join(folder_name(game))
     }
 
-    pub fn thumbnails_dir(&self) -> PathBuf {
-        self.root.join("Thumbnails")
+    /// Where the gallery's pictures are kept: beside the settings file.
+    pub fn thumbnails_dir(&self) -> &Path {
+        &self.thumbnails
     }
 
     /// Where the still picture shown for `clip` in the gallery is kept.
@@ -39,7 +48,7 @@ impl Library {
     /// opening a clip, so a large library lists at once. No library yet gives no clips.
     pub fn clips(&self) -> Vec<ClipFile> {
         let mut clips = Vec::new();
-        for game in entries(&self.root.join("Clips")) {
+        for game in entries(&self.root) {
             if !game.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
@@ -164,7 +173,7 @@ mod tests {
         };
         assert_eq!(
             Library::new(r"D:\Replay").clip_path("Battlefield 6", &at),
-            Path::new(r"D:\Replay\Clips\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
+            Path::new(r"D:\Replay\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
         );
     }
 
@@ -181,11 +190,7 @@ mod tests {
         fs::write(&old, b"12345").unwrap();
         fs::write(&new, b"123").unwrap();
         fs::write(old.with_extension("mp4.partial"), b"half written").unwrap();
-        fs::write(
-            root.join("Clips").join("stray.mp4"),
-            b"not in a game folder",
-        )
-        .unwrap();
+        fs::write(root.join("stray.mp4"), b"not in a game folder").unwrap();
         let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
             .write(true)
@@ -205,19 +210,19 @@ mod tests {
     #[test]
     fn a_thumbnail_is_named_for_its_clip() {
         let library = Library::new(r"D:\Replay");
-        assert_eq!(
-            library.thumbnail_path(Path::new(r"D:\Replay\Clips\Alpha\ReplayAlpha1.mp4")),
-            Path::new(r"D:\Replay\Thumbnails\ReplayAlpha1.jpg")
-        );
+        let picture = library.thumbnail_path(Path::new(r"D:\Replay\Alpha\ReplayAlpha1.mp4"));
+        assert_eq!(picture, library.thumbnails_dir().join("ReplayAlpha1.jpg"));
+        // Kept with the settings, never in the clip folder.
+        assert!(!picture.starts_with(r"D:\Replay"));
+        assert_eq!(library.thumbnails_dir().parent(), Config::path().parent());
     }
 
     #[test]
-    fn clips_sit_under_their_game() {
+    fn clips_sit_in_a_folder_for_their_game() {
         let library = Library::new(r"D:\Replay");
         assert_eq!(
             library.clips_dir("Battlefield 6"),
-            Path::new(r"D:\Replay\Clips\Battlefield 6")
+            Path::new(r"D:\Replay\Battlefield 6")
         );
-        assert_eq!(library.thumbnails_dir(), Path::new(r"D:\Replay\Thumbnails"));
     }
 }
