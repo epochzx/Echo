@@ -262,8 +262,8 @@ impl Feed {
     /// Called on a timer with the time now. Windows sends a frame only when the screen
     /// changes, so on a still screen (a loading screen, a menu, a paused game) the video
     /// would stop while the clock and the sound ran on. Slots capture has left empty are
-    /// given the last picture again, which keeps the video at its full rate, a keyframe
-    /// every second, and the end of the video at the present.
+    /// given the last picture again, which keeps frames flowing, keyframes about a second
+    /// apart, and the end of the video at the present.
     ///
     /// Returns how long until it is worth calling again.
     fn fill(&mut self, now: i64) -> Duration {
