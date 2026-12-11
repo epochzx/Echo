@@ -9,10 +9,10 @@ use replay_core::config;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-use windows::Win32::Media::MediaFoundation::IMFSample;
+use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
 use windows::core::Result;
 
-use crate::buffer::ReplayBuffer;
+use crate::buffer::{Frame, ReplayBuffer};
 use crate::capture::{Capture, Source};
 use crate::clip::{Written, write_mp4};
 use crate::com::Agile;
@@ -128,15 +128,32 @@ impl Recorder {
         &self.stats
     }
 
-    /// Writes what the replay buffer holds right now to `path`.
-    pub fn save(&self, path: &Path) -> Result<Written> {
-        let frames = self.buffer.lock().unwrap().snapshot();
-        write_mp4(path, &self.encoder.output_type()?, &frames, self.interval)
+    /// Takes what the replay buffer holds right now. Cheap: the frames are shared with the
+    /// buffer, not copied, so the slow part, writing the file, can happen elsewhere.
+    pub fn clip(&self) -> Result<Clip> {
+        Ok(Clip {
+            frames: self.buffer.lock().unwrap().snapshot(),
+            stream: Agile(self.encoder.output_type()?),
+            last_duration: self.interval,
+        })
     }
 
     pub fn stop(mut self) {
         self.capture = None;
         self.encoder.stop();
+    }
+}
+
+/// The frames of one clip, ready to be written to a file on any thread.
+pub struct Clip {
+    pub frames: Vec<Frame<Agile<IMFSample>>>,
+    stream: Agile<IMFMediaType>,
+    last_duration: i64,
+}
+
+impl Clip {
+    pub fn write(&self, path: &Path) -> Result<Written> {
+        write_mp4(path, &self.stream.0, &self.frames, self.last_duration)
     }
 }
 

@@ -16,7 +16,6 @@ use crate::com::Agile;
 pub struct Written {
     /// Length of the clip in 100 ns units.
     pub duration: i64,
-    pub frames: usize,
 }
 
 /// Writes `frames` to `path` as MP4. `stream` is the encoder's output type; `last_duration`
@@ -31,10 +30,7 @@ pub fn write_mp4(
     last_duration: i64,
 ) -> Result<Written> {
     let Some(first) = frames.first() else {
-        return Ok(Written {
-            duration: 0,
-            frames: 0,
-        });
+        return Ok(Written { duration: 0 });
     };
     let start = first.time;
     let partial = path.with_extension("mp4.partial");
@@ -87,6 +83,5 @@ pub fn write_mp4(
     let last = frames.last().expect("frames is not empty");
     Ok(Written {
         duration: last.time - start + last_duration,
-        frames: frames.len(),
     })
 }

@@ -6,12 +6,22 @@ use std::{env, fmt, fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::Hotkey;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Root of the clip library. See [`crate::library::Library`] for what goes under it.
     pub library_dir: PathBuf,
     pub capture: Capture,
+    pub hotkeys: Hotkeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hotkeys {
+    /// Saves the last [`Capture::clip_seconds`] as a clip.
+    pub clip: Hotkey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +46,15 @@ impl Default for Config {
         Self {
             library_dir: home_dir().join("Videos").join("Replay"),
             capture: Capture::default(),
+            hotkeys: Hotkeys::default(),
+        }
+    }
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            clip: Hotkey::parse("F7").expect("F7 is a key"),
         }
     }
 }
@@ -144,6 +163,13 @@ mod tests {
         assert_eq!(config.capture.clip_seconds, 60);
         assert_eq!(config.capture.fps, Capture::default().fps);
         assert_eq!(config.library_dir, Config::default().library_dir);
+    }
+
+    #[test]
+    fn hotkey_is_read_as_written() {
+        let config = Config::parse("[hotkeys]\nclip = \"Ctrl+F9\"\n").unwrap();
+        assert_eq!(config.hotkeys.clip.to_string(), "Ctrl+F9");
+        assert!(Config::parse("[hotkeys]\nclip = \"F99\"\n").is_err());
     }
 
     #[test]
