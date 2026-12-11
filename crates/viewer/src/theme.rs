@@ -1,0 +1,64 @@
+//! The window's colours and sizes, in one place.
+
+use gpui::{Rgba, rgb, rgba};
+
+pub fn background() -> Rgba {
+    rgb(0x0e0f13)
+}
+
+/// The top bar and cards: one step up from the background.
+pub fn panel() -> Rgba {
+    rgb(0x16171c)
+}
+
+/// Controls sitting on a panel.
+pub fn raised() -> Rgba {
+    rgb(0x202229)
+}
+
+pub fn hover() -> Rgba {
+    rgb(0x2a2d36)
+}
+
+pub fn border() -> Rgba {
+    rgb(0x282a32)
+}
+
+pub fn text() -> Rgba {
+    rgb(0xe9eaee)
+}
+
+pub fn muted() -> Rgba {
+    rgb(0x9a9ca8)
+}
+
+pub fn faint() -> Rgba {
+    rgb(0x6a6c78)
+}
+
+pub fn accent() -> Rgba {
+    rgb(0x4f8cff)
+}
+
+/// The dot beside "Recording".
+pub fn recording() -> Rgba {
+    rgb(0xef4444)
+}
+
+pub fn problem() -> Rgba {
+    rgb(0xf87171)
+}
+
+/// Behind a clip's length, over its picture.
+pub fn badge() -> Rgba {
+    rgba(0x000000b8)
+}
+
+pub fn close_hover() -> Rgba {
+    rgb(0xc42b1c)
+}
+
+/// The font Windows 11 keeps its own icons in.
+pub const ICONS: &str = "Segoe Fluent Icons";
+
+pub const TOP_BAR_HEIGHT: f32 = 44.;

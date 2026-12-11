@@ -1,0 +1,155 @@
+//! How sizes, lengths and dates are worded on screen.
+
+use std::time::{Duration, SystemTime};
+
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use replay_core::config::{Audio, Capture};
+
+/// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
+pub fn size(bytes: u64) -> String {
+    const KB: f64 = 1000.;
+    let bytes = bytes as f64;
+    if bytes < KB * KB {
+        format!("{:.0} KB", bytes / KB)
+    } else if bytes < KB * KB * KB {
+        format!("{:.1} MB", bytes / (KB * KB))
+    } else {
+        format!("{:.2} GB", bytes / (KB * KB * KB))
+    }
+}
+
+/// How long a clip runs, to the nearest second: `0:30`, `2:05`, `1:02:03`.
+pub fn length(length: Duration) -> String {
+    let seconds = length.as_secs_f64().round() as u64;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
+pub fn age(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let (count, unit) = match seconds {
+        0..60 => return "just now".to_owned(),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        86_400..604_800 => (seconds / 86_400, "day"),
+        604_800..2_629_800 => (seconds / 604_800, "week"),
+        2_629_800..31_557_600 => (seconds / 2_629_800, "month"),
+        _ => (seconds / 31_557_600, "year"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// The clip length setting as the top bar says it: `30s`, `2 min`.
+pub fn clip_length(seconds: u32) -> String {
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// The video settings in a few words: `60 fps · 50 Mbps · H.265`.
+pub fn quality(capture: &Capture) -> String {
+    format!(
+        "{} fps \u{b7} {} Mbps \u{b7} {}",
+        capture.fps, capture.bitrate_mbps, capture.codec
+    )
+}
+
+/// What sound is recorded, in a few words.
+pub fn sound(audio: &Audio) -> &'static str {
+    match (audio.pc, audio.mic) {
+        (true, true) => "PC audio + mic",
+        (true, false) => "PC audio",
+        (false, true) => "Mic only",
+        (false, false) => "No sound",
+    }
+}
+
+/// The local calendar day a moment falls on.
+pub fn day_of(moment: SystemTime) -> Date {
+    jiff::Timestamp::try_from(moment)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(TimeZone::system())
+        .date()
+}
+
+/// The heading over a day's clips: `Today`, `Yesterday`, `Thursday, December 10`, and the
+/// year too once it is not this one.
+pub fn day(day: Date, today: Date) -> String {
+    if day == today {
+        "Today".to_owned()
+    } else if today.yesterday().is_ok_and(|yesterday| yesterday == day) {
+        "Yesterday".to_owned()
+    } else if day.year() == today.year() {
+        day.strftime("%A, %B %-d").to_string()
+    } else {
+        day.strftime("%B %-d, %Y").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::civil::date;
+    use replay_core::config::Codec;
+
+    use super::*;
+
+    #[test]
+    fn sizes_read_like_a_file_manager() {
+        assert_eq!(size(640_400), "640 KB");
+        assert_eq!(size(129_249_018), "129.2 MB");
+        assert_eq!(size(1_250_000_000), "1.25 GB");
+    }
+
+    #[test]
+    fn lengths_round_to_the_second() {
+        assert_eq!(length(Duration::from_millis(30_433)), "0:30");
+        assert_eq!(length(Duration::from_millis(29_600)), "0:30");
+        assert_eq!(length(Duration::from_secs(125)), "2:05");
+        assert_eq!(length(Duration::from_secs(3723)), "1:02:03");
+    }
+
+    #[test]
+    fn ages_use_the_largest_whole_unit() {
+        assert_eq!(age(Duration::from_secs(12)), "just now");
+        assert_eq!(age(Duration::from_secs(60)), "1 minute ago");
+        assert_eq!(age(Duration::from_secs(20 * 60 + 59)), "20 minutes ago");
+        assert_eq!(age(Duration::from_secs(3 * 3600)), "3 hours ago");
+        assert_eq!(age(Duration::from_secs(2 * 86_400)), "2 days ago");
+        assert_eq!(age(Duration::from_secs(15 * 86_400)), "2 weeks ago");
+        assert_eq!(age(Duration::from_secs(400 * 86_400)), "1 year ago");
+    }
+
+    #[test]
+    fn days_are_named_from_today() {
+        let today = date(2026, 12, 12);
+        assert_eq!(day(today, today), "Today");
+        assert_eq!(day(date(2026, 12, 11), today), "Yesterday");
+        assert_eq!(day(date(2026, 12, 3), today), "Thursday, December 3");
+        assert_eq!(day(date(2025, 12, 31), today), "December 31, 2025");
+    }
+
+    #[test]
+    fn settings_read_in_a_few_words() {
+        let capture = Capture::default();
+        assert_eq!(quality(&capture), "60 fps \u{b7} 50 Mbps \u{b7} H.265");
+        let capture = Capture {
+            codec: Codec::H264,
+            fps: 30,
+            ..capture
+        };
+        assert_eq!(quality(&capture), "30 fps \u{b7} 50 Mbps \u{b7} H.264");
+        assert_eq!(clip_length(30), "30s");
+        assert_eq!(clip_length(120), "2 min");
+        assert_eq!(clip_length(90), "90s");
+        assert_eq!(sound(&Audio::default()), "PC audio + mic");
+    }
+}

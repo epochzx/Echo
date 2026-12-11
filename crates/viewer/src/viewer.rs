@@ -1,0 +1,350 @@
+//! The window's root: the top bar, and under it the gallery or the settings.
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Context, Entity, SharedString, Subscription, Task, Window, WindowControlArea, div, prelude::*,
+    px,
+};
+use replay_core::control::Status;
+use replay_core::library::Library;
+
+use crate::gallery::Gallery;
+use crate::settings::{Saved, Settings, hotkey_cap};
+use crate::widgets::{button, icon};
+use crate::{format, link, theme};
+
+/// How often the recorder is asked how it is doing.
+const LOOK: Duration = Duration::from_secs(1);
+/// The library's folders are read again every this many looks.
+const LOOKS_PER_REFRESH: u32 = 3;
+/// A recorder started from here that has not appeared after this long did not start.
+const START_PATIENCE: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Clips,
+    Settings,
+}
+
+pub struct Viewer {
+    page: Page,
+    gallery: Entity<Gallery>,
+    settings: Entity<Settings>,
+    /// What the running recorder says about itself; `None` when none is running.
+    recorder: Option<Option<Status>>,
+    /// When a recorder was started from here and has not been seen running yet.
+    starting: Option<Instant>,
+    problem: Option<SharedString>,
+    _looking: Task<()>,
+    _saved: Subscription,
+}
+
+impl Viewer {
+    pub fn new(page: Page, cx: &mut Context<Self>) -> Self {
+        let settings = cx.new(Settings::new);
+        let library = Library::new(&settings.read(cx).saved().library_dir);
+        let gallery = cx.new(|cx| Gallery::new(library, cx));
+
+        let saved = cx.subscribe(&settings, |this: &mut Self, _, saved: &Saved, cx| {
+            let library = Library::new(&saved.0.library_dir);
+            this.gallery
+                .update(cx, |gallery, cx| gallery.set_library(library, cx));
+            cx.notify();
+        });
+        let looking = cx.spawn(async move |this, cx| {
+            let mut looks = 0u32;
+            loop {
+                cx.background_executor().timer(LOOK).await;
+                looks = looks.wrapping_add(1);
+                let refresh = looks.is_multiple_of(LOOKS_PER_REFRESH);
+                if this.update(cx, |this, cx| this.look(refresh, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            page,
+            gallery,
+            settings,
+            recorder: link::look(),
+            starting: None,
+            problem: None,
+            _looking: looking,
+            _saved: saved,
+        }
+    }
+
+    fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let seen = link::look();
+        if seen.is_some() {
+            self.starting = None;
+        } else if self
+            .starting
+            .is_some_and(|since| since.elapsed() > START_PATIENCE)
+        {
+            self.starting = None;
+            self.problem = Some(
+                format!(
+                    "The recorder did not start. It says why in {}",
+                    link::log_path().display()
+                )
+                .into(),
+            );
+            cx.notify();
+        }
+        if seen != self.recorder {
+            self.recorder = seen;
+            cx.notify();
+        }
+        if refresh && self.page == Page::Clips {
+            self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
+        }
+    }
+
+    fn start_recorder(&mut self, cx: &mut Context<Self>) {
+        self.problem = None;
+        match link::start() {
+            Ok(()) => self.starting = Some(Instant::now()),
+            Err(e) => self.problem = Some(format!("The recorder could not be started: {e}").into()),
+        }
+        cx.notify();
+    }
+
+    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            if page == Page::Clips {
+                self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// The top bar: what is being recorded and with which settings, at a glance, and the
+    /// window's own buttons. It is also the handle the window is dragged by.
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.recorder.is_some();
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        // What the recorder is using if it says; what the file says if not.
+        let config = status.map_or_else(
+            || self.settings.read(cx).saved().clone(),
+            |s| s.config.clone(),
+        );
+        let (state, detail): (&str, SharedString) = match (running, status) {
+            (true, Some(status)) => ("Recording", status.app.clone().into()),
+            (true, None) => ("Recording", "".into()),
+            (false, _) if self.starting.is_some() => ("Starting", "".into()),
+            (false, _) => ("Not recording", "".into()),
+        };
+        // The recorder's own words start with the size of the picture: "2560x1440 at ...".
+        let picture = status
+            .and_then(|status| status.recording.split_whitespace().next())
+            .filter(|size| size.contains('x'))
+            .map(str::to_owned);
+
+        div()
+            .window_control_area(WindowControlArea::Drag)
+            .h(px(theme::TOP_BAR_HEIGHT))
+            .w_full()
+            .flex()
+            .flex_none()
+            .items_center()
+            .bg(theme::panel())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .pl_4()
+                    .pr_3()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(8.)).rounded_full().bg(if running {
+                        theme::recording()
+                    } else {
+                        theme::faint()
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(14.))
+                                    .text_color(theme::muted())
+                                    .child(state),
+                            )
+                            .when(!detail.is_empty(), |block| {
+                                block.child(
+                                    div()
+                                        .max_w(px(260.))
+                                        .text_sm()
+                                        .line_height(px(16.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(detail),
+                                )
+                            }),
+                    ),
+            )
+            .child(if running {
+                button("recorder", "Stop", false)
+                    .occlude()
+                    .on_click(cx.listener(|_, _, _, _| {
+                        link::stop();
+                    }))
+            } else {
+                button("recorder", "Start", true)
+                    .occlude()
+                    .on_click(cx.listener(|this, _, _, cx| this.start_recorder(cx)))
+            })
+            .child(
+                div()
+                    .ml_5()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_5()
+                    .overflow_hidden()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(hotkey_cap(config.hotkeys.clip))
+                            .child(format!(
+                                "Clip {}",
+                                format::clip_length(config.capture.clip_seconds)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::muted())
+                            .child(match picture {
+                                Some(picture) => {
+                                    format!("{picture} \u{b7} {}", format::quality(&config.capture))
+                                }
+                                None => format::quality(&config.capture),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::muted())
+                            .child(format::sound(&config.audio)),
+                    ),
+            )
+            .child(self.tab("Clips", Page::Clips, cx))
+            .child(self.tab("Settings", Page::Settings, cx))
+            .child(div().w_3())
+            .child(caption_button(
+                "minimize",
+                "\u{e921}",
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(caption_button(
+                "maximize",
+                if window.is_maximized() {
+                    "\u{e923}"
+                } else {
+                    "\u{e922}"
+                },
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(caption_button(
+                "close",
+                "\u{e8bb}",
+                WindowControlArea::Close,
+                true,
+            ))
+    }
+
+    fn tab(&self, name: &'static str, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.page == page;
+        div()
+            .id(name)
+            .occlude()
+            .h_full()
+            .px_3()
+            .flex()
+            .flex_none()
+            .items_center()
+            .border_b_2()
+            .border_color(if shown {
+                theme::accent()
+            } else {
+                gpui::transparent_black().into()
+            })
+            .text_sm()
+            .text_color(if shown { theme::text() } else { theme::muted() })
+            .cursor_pointer()
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+            .child(name)
+    }
+}
+
+/// One of the window's own three buttons. Windows does the minimising, maximising and
+/// closing itself once it is told which part of the window each one is.
+fn caption_button(
+    id: &'static str,
+    glyph: &'static str,
+    area: WindowControlArea,
+    closes: bool,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .occlude()
+        .window_control_area(area)
+        .w(px(46.))
+        .h_full()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .hover(move |style| {
+            style.bg(if closes {
+                theme::close_hover()
+            } else {
+                theme::hover()
+            })
+        })
+        .child(icon(glyph))
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::background())
+            .text_color(theme::text())
+            .child(self.top_bar(window, cx))
+            .when_some(self.problem.clone(), |root, problem| {
+                root.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme::problem())
+                        .child(problem),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(match self.page {
+                Page::Clips => self.gallery.clone().into_any_element(),
+                Page::Settings => self.settings.clone().into_any_element(),
+            }))
+    }
+}
