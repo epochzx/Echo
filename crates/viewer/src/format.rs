@@ -31,6 +31,12 @@ pub fn length(length: Duration) -> String {
     }
 }
 
+/// A moment in a clip, to the tenth of a second: `0:03.2`, `1:02.0`.
+pub fn moment(seconds: f64) -> String {
+    let tenths = (seconds.max(0.) * 10.).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
 /// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
 pub fn age(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -146,6 +152,15 @@ mod tests {
         assert_eq!(length(Duration::from_millis(29_600)), "0:30");
         assert_eq!(length(Duration::from_secs(125)), "2:05");
         assert_eq!(length(Duration::from_secs(3723)), "1:02:03");
+    }
+
+    #[test]
+    fn moments_are_told_to_the_tenth_of_a_second() {
+        assert_eq!(moment(0.), "0:00.0");
+        assert_eq!(moment(3.24), "0:03.2");
+        assert_eq!(moment(59.96), "1:00.0");
+        assert_eq!(moment(62.), "1:02.0");
+        assert_eq!(moment(-1.), "0:00.0");
     }
 
     #[test]

@@ -13,10 +13,11 @@ use std::time::{Duration, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, ImageCache,
-    ImageCacheError, ImageCacheItem, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource, Rgba, SharedString, Stateful,
-    Task, Window, anchored, canvas, deferred, div, hash, img, list, point, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, ImageCache,
+    ImageCacheError, ImageCacheItem, ImageSource, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource, Rgba,
+    SharedString, Stateful, Task, Window, anchored, canvas, deferred, div, hash, img, list, point,
+    prelude::*, px,
 };
 use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
@@ -144,6 +145,11 @@ enum Picture {
     /// The clip would not give up a picture. Not asked for again.
     Missing,
 }
+
+/// A clip was clicked, to be played.
+pub struct Open(pub ClipFile);
+
+impl EventEmitter<Open> for Gallery {}
 
 /// The scrollbar being dragged: where the mouse went down and how far the list was
 /// scrolled then.
@@ -347,6 +353,20 @@ impl Gallery {
         // from the start without building every row.
         self.list
             .reset_with_uniform_height(self.rows.len(), self.row_height);
+    }
+
+    /// Drops what is remembered of a clip whose file was written again under the same
+    /// name: its length and its picture are read from the new file.
+    pub fn forget(&mut self, clip: &Path, cx: &mut Context<Self>) {
+        let picture = self.library.thumbnail_path(clip);
+        let _ = std::fs::remove_file(&picture);
+        self.pictures.remove(clip);
+        self.lengths.remove(clip);
+        self.cache
+            .update(cx, |cache, cx| cache.forget(&picture, cx));
+        self.read_lengths(cx);
+        self.refresh(cx);
+        cx.notify();
     }
 
     /// Reads how long each clip runs, for the clips not read yet.
@@ -625,7 +645,7 @@ impl Gallery {
         let age = SystemTime::now()
             .duration_since(clip.saved)
             .unwrap_or_default();
-        let path = clip.path.clone();
+        let opened = clip.clone();
         let for_menu = clip.path.clone();
         let for_button = clip.path.clone();
         let for_circle = clip.path.clone();
@@ -657,7 +677,7 @@ impl Gallery {
             .bg(theme::panel())
             .cursor_pointer()
             .hover(|style| style.border_color(theme::accent()))
-            .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(opened.clone()))))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1275,6 +1295,18 @@ impl PictureCache {
             order: VecDeque::with_capacity(most),
             pictures: HashMap::with_capacity(most),
         }
+    }
+
+    /// Lets go of the picture read from the file at `picture`, here and in GPUI's own
+    /// store, so the file is read again the next time it is shown.
+    fn forget(&mut self, picture: &Path, cx: &mut Context<Self>) {
+        let resource = Resource::Path(picture.into());
+        let key = hash(&resource);
+        self.order.retain(|kept| *kept != key);
+        if let Some(Some(Ok(image))) = self.pictures.remove(&key).map(|old| old.get()) {
+            cx.drop_image(image, None);
+        }
+        ImageSource::Resource(resource).remove_asset(cx);
     }
 }
 

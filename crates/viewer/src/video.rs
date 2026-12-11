@@ -1,0 +1,268 @@
+//! Plays a clip inside the window. GPUI has no video element on Windows, so Windows' own
+//! media engine does the playing, and draws into a small window of ours laid over the part
+//! of the viewer kept for the picture. The engine decodes on the GPU and paints its frames
+//! itself; nothing of the picture passes through this program.
+
+use std::cell::Cell;
+use std::path::Path;
+
+use futures::channel::mpsc::UnboundedSender;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Media::MediaFoundation::{
+    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
+    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
+    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
+    MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION, MFCreateAttributes, MFSTARTUP_FULL, MFShutdown,
+    MFStartup,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WM_NCHITTEST, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_VISIBLE,
+};
+use windows::core::{BSTR, Interface, Result, implement, w};
+
+/// What the engine says has happened. It says so on a thread of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Happened {
+    /// The clip's length and size are known.
+    Loaded,
+    /// The first picture is ready to show.
+    Ready,
+    Playing,
+    Paused,
+    /// Play reached the end of the clip.
+    Ended,
+    /// Play moved on.
+    Moved,
+    /// A seek landed.
+    Sought,
+    Failed,
+}
+
+pub struct Video {
+    engine: IMFMediaEngine,
+    window: HWND,
+    /// Where the window was last put: left, top, width, height.
+    placed: Cell<(i32, i32, i32, i32)>,
+    closed: Cell<bool>,
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Notify(UnboundedSender<Happened>);
+
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
+        let event = event as i32;
+        let happened = [
+            (MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, Happened::Loaded),
+            (MF_MEDIA_ENGINE_EVENT_LOADEDDATA, Happened::Ready),
+            (MF_MEDIA_ENGINE_EVENT_PLAYING, Happened::Playing),
+            (MF_MEDIA_ENGINE_EVENT_PAUSE, Happened::Paused),
+            (MF_MEDIA_ENGINE_EVENT_ENDED, Happened::Ended),
+            (MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, Happened::Moved),
+            (MF_MEDIA_ENGINE_EVENT_SEEKED, Happened::Sought),
+            (MF_MEDIA_ENGINE_EVENT_ERROR, Happened::Failed),
+        ]
+        .into_iter()
+        .find(|(code, _)| code.0 == event);
+        if let Some((_, happened)) = happened {
+            let _ = self.0.unbounded_send(happened);
+        }
+        Ok(())
+    }
+}
+
+impl Video {
+    /// Opens `clip`, paused at its start, in a window inside `parent`. What happens to it
+    /// from then on is sent to `events`. The window has no size until it is placed.
+    pub fn open(
+        parent: HWND,
+        clip: &Path,
+        muted: bool,
+        events: UnboundedSender<Happened>,
+    ) -> Result<Self> {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+            let window = match picture_window(parent) {
+                Ok(window) => window,
+                Err(e) => {
+                    let _ = MFShutdown();
+                    return Err(e);
+                }
+            };
+            let engine = (|| {
+                let mut attributes = None;
+                MFCreateAttributes(&mut attributes, 2)?;
+                let attributes =
+                    attributes.expect("MFCreateAttributes succeeded without attributes");
+                let notify: IMFMediaEngineNotify = Notify(events).into();
+                attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+                attributes.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window.0 as u64)?;
+                let factory: IMFMediaEngineClassFactory =
+                    CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+                let engine = factory.CreateInstance(0, &attributes)?;
+                // Before the clip is given, so not one sample of it is heard.
+                engine.SetMuted(muted)?;
+                engine.SetSource(&BSTR::from(clip.to_string_lossy().as_ref()))?;
+                engine.Load()?;
+                Ok(engine)
+            })();
+            match engine {
+                Ok(engine) => Ok(Self {
+                    engine,
+                    window,
+                    placed: Cell::new((0, 0, 0, 0)),
+                    closed: Cell::new(false),
+                }),
+                Err(e) => {
+                    let _ = DestroyWindow(window);
+                    let _ = MFShutdown();
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Puts the picture at this place in the parent window, in the screen's own pixels.
+    pub fn place(&self, left: i32, top: i32, width: i32, height: i32) {
+        let place = (left, top, width.max(0), height.max(0));
+        if self.placed.replace(place) != place {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.window,
+                    None,
+                    place.0,
+                    place.1,
+                    place.2,
+                    place.3,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                // The engine does not notice its window changing size: told nothing, it
+                // goes on painting at the size the window had when the clip was opened.
+                if let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() {
+                    let whole = RECT {
+                        left: 0,
+                        top: 0,
+                        right: place.2,
+                        bottom: place.3,
+                    };
+                    let _ = engine.UpdateVideoStream(None, Some(&whole), None);
+                }
+            }
+        }
+    }
+
+    pub fn play(&self) {
+        unsafe {
+            let _ = self.engine.Play();
+        }
+    }
+
+    pub fn pause(&self) {
+        unsafe {
+            let _ = self.engine.Pause();
+        }
+    }
+
+    /// Moves to `seconds` from the start of the clip.
+    pub fn seek(&self, seconds: f64) {
+        unsafe {
+            let _ = self.engine.SetCurrentTime(seconds.max(0.));
+        }
+    }
+
+    /// How far into the clip it is, in seconds.
+    pub fn position(&self) -> f64 {
+        unsafe { self.engine.GetCurrentTime() }
+    }
+
+    /// How long the clip is, in seconds, once that is known.
+    pub fn length(&self) -> Option<f64> {
+        let length = unsafe { self.engine.GetDuration() };
+        (length.is_finite() && length > 0.).then_some(length)
+    }
+
+    /// The picture's width and height, once known.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let (mut width, mut height) = (0, 0);
+        unsafe {
+            self.engine
+                .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                .ok()?;
+        }
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    /// What went wrong, as the engine numbers it, after `Happened::Failed`.
+    pub fn error(&self) -> Option<u16> {
+        unsafe { self.engine.GetError().ok().map(|e| e.GetErrorCode()) }
+    }
+}
+
+impl Video {
+    /// Stops for good, takes the picture off the screen and lets go of the clip's file, so
+    /// it can be replaced or deleted. Nothing else does anything after this.
+    pub fn close(&self) {
+        if !self.closed.replace(true) {
+            unsafe {
+                let _ = self.engine.Shutdown();
+                let _ = DestroyWindow(self.window);
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The window the engine paints in, inside `parent`, with no size yet. It paints nothing
+/// of its own: the viewer draws the black around and under it.
+unsafe fn picture_window(parent: HWND) -> Result<HWND> {
+    unsafe extern "system" fn handle(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // The mouse passes through to the viewer under it, which is what takes clicks.
+        if message == WM_NCHITTEST {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    unsafe {
+        let program = GetModuleHandleW(None)?;
+        let class = w!("ReplayPicture");
+        // Registering a second time fails harmlessly: the class is already there.
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(handle),
+            hInstance: program.into(),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            None,
+            Some(program.into()),
+            None,
+        )
+    }
+}

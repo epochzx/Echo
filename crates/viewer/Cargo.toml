@@ -11,13 +11,21 @@ gpui = "0.3.0"
 gpui_platform = "0.3.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 jiff = "0.2.46"
+# How GPUI hands over its window, for the picture to be put inside it.
+raw-window-handle = "0.6.2"
+# Named by the code the `implement` macro writes. The same crate `windows` is built on.
+windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }

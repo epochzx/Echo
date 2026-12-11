@@ -1,0 +1,808 @@
+//! One clip, played in the window, over the bar that trims it: two handles for where the
+//! clip should start and end, and the place play has reached between them.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Rgba, SharedString, Task, Window, canvas, div, prelude::*, px,
+    relative,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use replay_core::library::{ClipFile, Library};
+use windows::Win32::Foundation::HWND;
+
+use crate::video::{Happened, Video};
+use crate::widgets::{button, icon, icon_by_words};
+use crate::{format, theme, trim};
+
+/// Height of the trim bar, and width of each of its two handles.
+const BAR: f32 = 46.;
+const GRIP: f32 = 10.;
+/// A press this close to a handle takes hold of it.
+const REACH: f32 = 4.;
+/// The two handles are never closer together than this many seconds.
+const SHORTEST: f64 = 0.5;
+/// Handles this close to the clip's ends count as not moved.
+const UNMOVED: f64 = 0.05;
+/// A seek the engine has not answered after this long is taken as done.
+const SEEK_PATIENCE: Duration = Duration::from_secs(1);
+
+/// Windows' icons for play, pause and back.
+const PLAY: &str = "\u{e768}";
+const PAUSE: &str = "\u{e769}";
+const BACK: &str = "\u{e72b}";
+
+/// What the player tells the window.
+pub enum Event {
+    /// The player was left.
+    Closed,
+    /// The clip at this path was written: a new one, or one cut down under its old name.
+    Changed(PathBuf),
+}
+
+/// What on the trim bar the mouse has hold of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grip {
+    Start,
+    End,
+    Playhead,
+}
+
+pub struct Player {
+    clip: ClipFile,
+    library: Library,
+    video: Option<Rc<Video>>,
+    /// Whether the clip starts playing as soon as it is ready.
+    plays_when_ready: bool,
+    /// The clip's length in seconds; nothing until the engine has read it.
+    length: f64,
+    /// Where the trimmed clip starts and ends, in seconds from the start of this one.
+    start: f64,
+    end: f64,
+    /// Where play is, or is on its way to.
+    at: f64,
+    playing: bool,
+    /// When the seek still in flight was asked for. The engine takes one at a time.
+    seeking: Option<Instant>,
+    /// The place to seek to once the one in flight lands.
+    wanted: Option<f64>,
+    holding: Option<Grip>,
+    /// Where the trim bar's track is on the window.
+    track: Rc<Cell<Bounds<Pixels>>>,
+    saving: bool,
+    note: Option<SharedString>,
+    problem: Option<SharedString>,
+    keys: FocusHandle,
+    _events: Task<()>,
+}
+
+impl EventEmitter<Event> for Player {}
+
+impl Player {
+    pub fn new(
+        clip: ClipFile,
+        library: Library,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // A window opened to be looked at plays only if asked to.
+        let looked_at = std::env::var_os("REPLAY_SHOW").is_some();
+        let mut player = Self {
+            clip,
+            library,
+            video: None,
+            plays_when_ready: !looked_at || crate::shown("playing"),
+            length: 0.,
+            start: 0.,
+            end: 0.,
+            at: 0.,
+            playing: false,
+            seeking: None,
+            wanted: None,
+            holding: None,
+            track: Default::default(),
+            saving: false,
+            note: None,
+            problem: None,
+            keys: cx.focus_handle(),
+            _events: Task::ready(()),
+        };
+        player.open(window, cx);
+        window.focus(&player.keys, cx);
+        player
+    }
+
+    /// Opens the clip's file afresh, paused at its start with the handles at its ends.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.video = None;
+        (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
+        (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
+
+        let (events, mut happened) = mpsc::unbounded::<Happened>();
+        self._events = cx.spawn(async move |this, cx| {
+            while let Some(happened) = happened.next().await {
+                if this
+                    .update(cx, |this: &mut Self, cx| this.happened(happened, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        // A window opened to be looked at makes no sound.
+        let muted = std::env::var_os("REPLAY_SHOW").is_some();
+        let opened = parent(window)
+            .ok_or_else(|| "the window has no handle".to_owned())
+            .and_then(|parent| {
+                Video::open(parent, &self.clip.path, muted, events).map_err(|e| e.to_string())
+            });
+        match opened {
+            Ok(video) => self.video = Some(Rc::new(video)),
+            Err(e) => {
+                self.problem
+                    .get_or_insert_with(|| format!("The clip could not be opened: {e}").into());
+            }
+        }
+    }
+
+    fn happened(&mut self, happened: Happened, cx: &mut Context<Self>) {
+        let Some(video) = self.video.clone() else {
+            return;
+        };
+        match happened {
+            Happened::Loaded => {
+                if let Some(length) = video.length() {
+                    self.length = length;
+                    self.end = length;
+                    // `REPLAY_SHOW=trimmed` opens with the handles moved in, for a look.
+                    if crate::shown("trimmed") {
+                        self.start = length * 0.25;
+                        self.end = length * 0.75;
+                        self.seek(self.start);
+                    }
+                }
+            }
+            Happened::Ready => {
+                if std::mem::take(&mut self.plays_when_ready) {
+                    video.play();
+                    self.playing = true;
+                }
+            }
+            Happened::Playing => self.playing = true,
+            Happened::Paused => self.playing = false,
+            Happened::Ended => {
+                self.playing = false;
+                self.at = self.length;
+            }
+            Happened::Moved => {}
+            Happened::Sought => {
+                self.seeking = None;
+                if let Some(wanted) = self.wanted.take() {
+                    self.seek(wanted);
+                }
+            }
+            Happened::Failed => {
+                self.playing = false;
+                self.problem = Some(
+                    format!(
+                        "The clip could not be played (error {}).",
+                        video.error().unwrap_or(0)
+                    )
+                    .into(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Moves to `seconds` into the clip. The engine is asked for one place at a time, and
+    /// for the latest one wanted when that lands, so dragging never queues up seeks.
+    fn seek(&mut self, seconds: f64) {
+        let seconds = seconds.clamp(0., self.length);
+        self.at = seconds;
+        let Some(video) = &self.video else {
+            return;
+        };
+        if self.seek_in_flight() {
+            self.wanted = Some(seconds);
+        } else {
+            // Short of the very end, which would count as playing the clip out.
+            video.seek(seconds.min((self.length - UNMOVED).max(0.)));
+            self.seeking = Some(Instant::now());
+        }
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(video) = self.video.clone() else {
+            return;
+        };
+        if self.length <= 0. {
+            return;
+        }
+        if self.playing {
+            video.pause();
+            self.playing = false;
+        } else {
+            // Play runs between the handles: from anywhere else it starts at the first.
+            if self.at < self.start - UNMOVED || self.at >= self.end - UNMOVED {
+                self.seek(self.start);
+            }
+            video.play();
+            self.playing = true;
+        }
+        cx.notify();
+    }
+
+    /// Follows play while it runs, and stops it at the end handle.
+    fn follow(&mut self) {
+        let Some(video) = &self.video else {
+            return;
+        };
+        if !self.playing || self.seek_in_flight() || self.holding.is_some() {
+            return;
+        }
+        self.at = video.position();
+        if self.at >= self.end {
+            video.pause();
+            self.playing = false;
+            // Play runs a few frames on before it hears the pause: back to the handle.
+            self.seek(self.end);
+        }
+    }
+
+    fn seek_in_flight(&self) -> bool {
+        self.seeking
+            .is_some_and(|since| since.elapsed() < SEEK_PATIENCE)
+    }
+
+    fn trimmed(&self) -> bool {
+        self.length > 0. && (self.start > UNMOVED || self.end < self.length - UNMOVED)
+    }
+
+    fn take_hold(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.length <= 0. || self.saving {
+            return;
+        }
+        let track = self.track.get();
+        let width = f32::from(track.size.width);
+        let x = f32::from(event.position.x - track.origin.x);
+        let grip = grip_at(
+            x,
+            (self.start / self.length) as f32 * width,
+            (self.end / self.length) as f32 * width,
+        );
+        if self.playing
+            && let Some(video) = &self.video
+        {
+            video.pause();
+            self.playing = false;
+        }
+        self.holding = Some(grip);
+        // A press between the handles moves play there at once; a press on a handle moves
+        // nothing until it is dragged.
+        if grip == Grip::Playhead {
+            self.drag_to(event.position.x, cx);
+        }
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(grip) = self.holding else {
+            return;
+        };
+        let track = self.track.get();
+        let along = f32::from(x - track.origin.x) / f32::from(track.size.width).max(1.);
+        let time = f64::from(along.clamp(0., 1.)) * self.length;
+        match grip {
+            Grip::Start => {
+                self.start = time.min(self.end - SHORTEST).max(0.);
+                self.seek(self.start);
+            }
+            Grip::End => {
+                self.end = time.max(self.start + SHORTEST).min(self.length);
+                self.seek(self.end);
+            }
+            Grip::Playhead => self.seek(time),
+        }
+        self.note = None;
+        cx.notify();
+    }
+
+    /// Writes the part between the handles: over the clip itself, or as a new clip.
+    fn save(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || !self.trimmed() {
+            return;
+        }
+        let start = Duration::from_secs_f64(self.start);
+        let end = Duration::from_secs_f64(self.end);
+        if let Some(video) = &self.video {
+            video.pause();
+            // The clip cannot be replaced while it is held open to play.
+            if over {
+                video.close();
+            }
+        }
+        if over {
+            self.video = None;
+        }
+        self.playing = false;
+        self.saving = true;
+        self.note = None;
+        self.problem = None;
+        let clip = self.clip.clone();
+        let library = self.library.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let written = cx
+                .background_spawn(async move {
+                    if over {
+                        trim::save_over(&clip.path, start, end).map(|_| clip.path)
+                    } else {
+                        trim::save_copy(&clip.path, &library, &clip.game, start, end)
+                    }
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.saved(over, written, window, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn saved(
+        &mut self,
+        over: bool,
+        written: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        match written {
+            Ok(clip) => {
+                self.note = Some(if over { "Saved" } else { "Saved a copy" }.into());
+                cx.emit(Event::Changed(clip));
+            }
+            Err(e) => self.problem = Some(format!("The clip was not saved: {e}").into()),
+        }
+        if over {
+            if let Ok(file) = std::fs::metadata(&self.clip.path) {
+                self.clip.size = file.len();
+            }
+            self.open(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name: SharedString = self
+            .clip
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+            .into();
+        div()
+            .h(px(52.))
+            .px_4()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("back")
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::raised())
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Closed)))
+                    .child(icon_by_words(BACK).text_size(px(12.)))
+                    .child("Clips"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(SharedString::from(self.clip.game.clone())),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme::muted())
+                    .child(name),
+            )
+    }
+
+    fn picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let video = self.video.clone();
+        div()
+            .id("picture")
+            .flex_1()
+            .min_h_0()
+            .mx_4()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .bg(gpui::black())
+            .text_sm()
+            .text_color(theme::muted())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+            .when(self.saving && self.video.is_none(), |space| {
+                space.child("Saving\u{2026}")
+            })
+            // The picture itself is a window of the engine's, laid over this space and
+            // sized to the picture's own shape. This only says where.
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if let Some(video) = &video
+                            && let Some(size) = video.size()
+                        {
+                            let (left, top, width, height) =
+                                fitted(bounds, size, window.scale_factor());
+                            video.place(left, top, width, height);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
+    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = self.length > 0. && !self.saving;
+        let can_save = ready && self.trimmed();
+        let times = format!(
+            "{} / {}",
+            format::moment(self.at),
+            format::moment(self.length)
+        );
+        let kept = self.trimmed().then(|| {
+            format!(
+                "Keeping {} to {} \u{b7} {}",
+                format::moment(self.start),
+                format::moment(self.end),
+                format::moment(self.end - self.start)
+            )
+        });
+        let said = self.problem.clone().or_else(|| self.note.clone());
+        let failed = self.problem.is_some();
+        div()
+            .h(px(52.))
+            .px_4()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("play")
+                    .size(px(32.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::raised())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+                    .child(icon(if self.playing { PAUSE } else { PLAY }).text_size(px(13.))),
+            )
+            .child(div().flex_none().text_sm().child(times))
+            .when_some(kept, |row, kept| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .child(kept),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if failed {
+                        theme::problem()
+                    } else {
+                        theme::muted()
+                    })
+                    .children(said),
+            )
+            .child(
+                button("save-copy", "Save copy", false)
+                    .when(!can_save, |button| button.opacity(0.4).cursor_default())
+                    .when(can_save, |button| {
+                        button.on_click(cx.listener(|this, _, window, cx| {
+                            this.save(false, window, cx);
+                        }))
+                    }),
+            )
+            .child(
+                button("save", "Save", true)
+                    .when(!can_save, |button| button.opacity(0.4).cursor_default())
+                    .when(can_save, |button| {
+                        button.on_click(cx.listener(|this, _, window, cx| {
+                            this.save(true, window, cx);
+                        }))
+                    }),
+            )
+    }
+
+    /// The times along the top of the trim bar, and under them the bar: the part kept lit
+    /// between its two handles, the rest dimmed, and a line where play is.
+    fn trim_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let length = self.length.max(f64::MIN_POSITIVE);
+        let along = |seconds: f64| relative((seconds / length).clamp(0., 1.) as f32);
+        let tint = |a| Rgba {
+            a,
+            ..theme::accent()
+        };
+        let place = self.track.clone();
+        div()
+            .px_4()
+            .pb_4()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .child(div().relative().mx(px(GRIP)).h(px(16.)).children(
+                ticks(self.length).into_iter().map(|tick| {
+                    div()
+                        .absolute()
+                        .left(along(tick))
+                        .h_full()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(theme::border())
+                        .text_xs()
+                        .line_height(relative(1.))
+                        .text_color(theme::faint())
+                        .child(format::length(Duration::from_secs_f64(tick)))
+                }),
+            ))
+            .child(
+                div()
+                    .id("trim")
+                    .h(px(BAR))
+                    .rounded_md()
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.take_hold(event, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .mx(px(GRIP))
+                            .h_full()
+                            .child(
+                                canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                                    .absolute()
+                                    .size_full(),
+                            )
+                            // The part kept.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(along(self.start))
+                                    .w(along(self.end - self.start))
+                                    .h_full()
+                                    .bg(tint(0.22))
+                                    .border_t_2()
+                                    .border_b_2()
+                                    .border_color(theme::accent()),
+                            )
+                            // Its two handles, outside it at either end.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(along(self.start))
+                                    .ml(px(-GRIP))
+                                    .w(px(GRIP))
+                                    .h_full()
+                                    .rounded_l_md()
+                                    .bg(theme::accent())
+                                    .cursor_col_resize(),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(along(self.end))
+                                    .w(px(GRIP))
+                                    .h_full()
+                                    .rounded_r_md()
+                                    .bg(theme::accent())
+                                    .cursor_col_resize(),
+                            )
+                            // Where play is.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(along(self.at))
+                                    .ml(px(-1.))
+                                    .w(px(2.))
+                                    .h_full()
+                                    .bg(theme::text()),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// The viewer's own window, as Windows knows it.
+fn parent(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
+        _ => None,
+    }
+}
+
+/// The largest box of the picture's shape inside `space`, in the middle of it, as left,
+/// top, width and height in the screen's own pixels.
+fn fitted(space: Bounds<Pixels>, picture: (u32, u32), scale: f32) -> (i32, i32, i32, i32) {
+    let (left, top) = (
+        f32::from(space.origin.x) * scale,
+        f32::from(space.origin.y) * scale,
+    );
+    let (wide, high) = (
+        f32::from(space.size.width) * scale,
+        f32::from(space.size.height) * scale,
+    );
+    let shape = picture.0 as f32 / picture.1.max(1) as f32;
+    let (width, height) = if wide / high.max(1.) > shape {
+        (high * shape, high)
+    } else {
+        (wide, wide / shape)
+    };
+    (
+        (left + (wide - width) / 2.).round() as i32,
+        (top + (high - height) / 2.).round() as i32,
+        width.round() as i32,
+        height.round() as i32,
+    )
+}
+
+/// What a press at `x` along the track takes hold of, with the handles' inner edges at
+/// `start` and `end`. Each handle lies outside the part kept; a press anywhere else moves
+/// play.
+fn grip_at(x: f32, start: f32, end: f32) -> Grip {
+    let on_start = x >= start - GRIP - REACH && x <= start + REACH;
+    let on_end = x >= end - REACH && x <= end + GRIP + REACH;
+    match (on_start, on_end) {
+        // With the handles together, the nearer one.
+        (true, true) if (x - start).abs() <= (x - end).abs() => Grip::Start,
+        (true, true) | (false, true) => Grip::End,
+        (true, false) => Grip::Start,
+        (false, false) => Grip::Playhead,
+    }
+}
+
+/// The times marked along a bar for a clip of `length` seconds: at most ten or so, at a
+/// round number of seconds apart, none so near the end that its label would run off.
+fn ticks(length: f64) -> Vec<f64> {
+    const STEPS: [f64; 10] = [1., 2., 5., 10., 15., 30., 60., 120., 300., 600.];
+    if length <= 0. {
+        return Vec::new();
+    }
+    let step = STEPS
+        .into_iter()
+        .find(|step| length / step <= 10.)
+        .unwrap_or(1800.);
+    (0..)
+        .map(|tick| f64::from(tick) * step)
+        .take_while(|tick| *tick <= length - step * 0.4 || *tick == 0.)
+        .collect()
+}
+
+impl Render for Player {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow();
+        if self.playing {
+            // Drawn again every frame while it plays, so the line moves with it.
+            window.request_animation_frame();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.keys)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "space" => this.toggle(cx),
+                    "escape" => cx.emit(Event::Closed),
+                    _ => {}
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.holding.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_to(event.position.x, cx);
+                    } else {
+                        // Let go somewhere the window did not see.
+                        this.holding = None;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.holding = None),
+            )
+            .child(self.header(cx))
+            .child(self.picture(cx))
+            .child(self.controls(cx))
+            .child(self.trim_bar(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, size};
+
+    #[test]
+    fn the_picture_fits_inside_its_space_and_keeps_its_shape() {
+        let space = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+        // Wider than the space: full width, bars above and below.
+        assert_eq!(fitted(space, (1600, 900), 1.), (10, 95, 800, 450));
+        // Taller than the space: full height, bars at the sides.
+        assert_eq!(fitted(space, (600, 900), 1.), (210, 20, 400, 600));
+        // On a display scaled to 150% every number is in its pixels.
+        assert_eq!(fitted(space, (1600, 900), 1.5), (15, 143, 1200, 675));
+    }
+
+    #[test]
+    fn a_press_takes_the_handle_it_is_on_or_moves_play() {
+        // Handles' inner edges at 100 and 300: the start handle lies left of 100, the end
+        // handle right of 300.
+        assert_eq!(grip_at(95., 100., 300.), Grip::Start);
+        assert_eq!(grip_at(87., 100., 300.), Grip::Start);
+        assert_eq!(grip_at(305., 100., 300.), Grip::End);
+        assert_eq!(grip_at(200., 100., 300.), Grip::Playhead);
+        assert_eq!(grip_at(40., 100., 300.), Grip::Playhead);
+        assert_eq!(grip_at(360., 100., 300.), Grip::Playhead);
+        // Close together, the nearer handle is the one taken.
+        assert_eq!(grip_at(101., 100., 104.), Grip::Start);
+        assert_eq!(grip_at(103.5, 100., 104.), Grip::End);
+    }
+
+    #[test]
+    fn the_bar_is_marked_at_round_times() {
+        assert_eq!(ticks(4.), vec![0., 1., 2., 3.]);
+        assert_eq!(ticks(30.3), vec![0., 5., 10., 15., 20., 25.]);
+        assert_eq!(ticks(120.), vec![0., 15., 30., 45., 60., 75., 90., 105.]);
+        assert_eq!(ticks(0.3), vec![0.]);
+        assert!(ticks(0.).is_empty());
+    }
+}

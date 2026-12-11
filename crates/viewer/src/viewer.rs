@@ -1,4 +1,5 @@
-//! The window's root: the top bar, and under it the gallery or the settings.
+//! The window's root: the top bar, and under it the gallery, a clip being played, or the
+//! settings.
 
 use std::time::{Duration, Instant};
 
@@ -7,12 +8,13 @@ use gpui::{
     px,
 };
 use replay_core::control::Status;
-use replay_core::library::Library;
+use replay_core::library::{ClipFile, Library};
 
-use crate::gallery::Gallery;
+use crate::gallery::{Gallery, Open};
+use crate::player::Player;
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
-use crate::{format, link, theme};
+use crate::{format, link, player, theme};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
@@ -31,6 +33,8 @@ pub struct Viewer {
     page: Page,
     gallery: Entity<Gallery>,
     settings: Entity<Settings>,
+    /// The clip being played, which takes the gallery's place while it is.
+    player: Option<Entity<Player>>,
     /// What the running recorder says about itself; `None` when none is running.
     recorder: Option<Option<Status>>,
     /// When a recorder was started from here and has not been seen running yet.
@@ -38,14 +42,27 @@ pub struct Viewer {
     problem: Option<SharedString>,
     _looking: Task<()>,
     _saved: Subscription,
+    _opened: Subscription,
+    _player: Option<Subscription>,
 }
 
 impl Viewer {
-    pub fn new(page: Page, cx: &mut Context<Self>) -> Self {
+    pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = cx.new(Settings::new);
         let library = Library::new(&settings.read(cx).saved().library_dir);
+        // `REPLAY_SHOW=player` opens on the newest clip, for a look without a click.
+        let played = ["player", "playing", "trimmed"]
+            .into_iter()
+            .any(crate::shown)
+            .then(|| library.clips().into_iter().next())
+            .flatten();
         let gallery = cx.new(|cx| Gallery::new(library, cx));
 
+        let opened = cx.subscribe_in(
+            &gallery,
+            window,
+            |this: &mut Self, _, open: &Open, window, cx| this.play(open.0.clone(), window, cx),
+        );
         let saved = cx.subscribe(&settings, |this: &mut Self, _, saved: &Saved, cx| {
             let library = Library::new(&saved.0.library_dir);
             this.gallery
@@ -67,12 +84,18 @@ impl Viewer {
             page,
             gallery,
             settings,
+            player: None,
             recorder: link::look(),
             starting: None,
             problem: None,
             _looking: looking,
             _saved: saved,
+            _opened: opened,
+            _player: None,
         };
+        if let Some(clip) = played {
+            viewer.play(clip, window, cx);
+        }
         // The recorder is started with the window if it is not already running: it is what
         // watches for games, so there is nothing to press to start it.
         if viewer.recorder.is_none() {
@@ -113,8 +136,31 @@ impl Viewer {
         }
     }
 
+    /// Plays `clip` where the gallery was.
+    fn play(&mut self, clip: ClipFile, window: &mut Window, cx: &mut Context<Self>) {
+        let library = Library::new(&self.settings.read(cx).saved().library_dir);
+        let player = cx.new(|cx| Player::new(clip, library, window, cx));
+        self._player = Some(cx.subscribe(
+            &player,
+            |this: &mut Self, _, event: &player::Event, cx| match event {
+                player::Event::Closed => this.show(Page::Clips, cx),
+                player::Event::Changed(clip) => {
+                    this.gallery
+                        .update(cx, |gallery, cx| gallery.forget(clip, cx));
+                }
+            },
+        ));
+        self.player = Some(player);
+        self.page = Page::Clips;
+        cx.notify();
+    }
+
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
-        if self.page != page {
+        // Either tab leaves a clip being played: the picture is a window of its own over
+        // this one, and goes with its player.
+        let left = self.player.take().is_some();
+        self._player = None;
+        if self.page != page || left {
             self.page = page;
             if page == Page::Clips {
                 self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
@@ -367,9 +413,15 @@ impl Render for Viewer {
                         .child(problem),
                 )
             })
-            .child(div().flex_1().min_h_0().child(match self.page {
-                Page::Clips => self.gallery.clone().into_any_element(),
-                Page::Settings => self.settings.clone().into_any_element(),
-            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(match (self.page, &self.player) {
+                        (Page::Clips, Some(player)) => player.clone().into_any_element(),
+                        (Page::Clips, None) => self.gallery.clone().into_any_element(),
+                        (Page::Settings, _) => self.settings.clone().into_any_element(),
+                    }),
+            )
     }
 }

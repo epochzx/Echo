@@ -9,9 +9,12 @@ mod files;
 mod format;
 mod gallery;
 mod link;
+mod player;
 mod settings;
 mod theme;
 mod thumbnails;
+mod trim;
+mod video;
 mod viewer;
 mod widgets;
 
@@ -24,11 +27,12 @@ const USAGE: &str = "usage: replay-viewer [settings]
        settings   open on the settings";
 
 /// Whether the window was asked to open with `what` already showing: `REPLAY_SHOW=monitors`
-/// drops the monitor list down, `REPLAY_SHOW=menu` opens the first clip's menu. For looking
-/// at what otherwise takes a click to see. With `REPLAY_SHOW` set to anything the window
-/// opens without taking the keyboard.
+/// drops the monitor list down, `REPLAY_SHOW=menu` opens the first clip's menu, and
+/// `REPLAY_SHOW=trimmed,playing` asks for two things. For looking at what otherwise takes
+/// a click to see. With `REPLAY_SHOW` set to anything the window opens without taking the
+/// keyboard, and a clip played in it makes no sound.
 fn shown(what: &str) -> bool {
-    std::env::var("REPLAY_SHOW").is_ok_and(|show| show == what)
+    std::env::var("REPLAY_SHOW").is_ok_and(|show| show.split(',').any(|shown| shown == what))
 }
 
 fn main() {
@@ -62,7 +66,7 @@ fn main() {
                 app_id: Some("Replay".to_owned()),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| Viewer::new(page, cx)),
+            move |window, cx| cx.new(|cx| Viewer::new(page, window, cx)),
         )
         .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| {
