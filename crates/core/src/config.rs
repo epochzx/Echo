@@ -40,6 +40,9 @@ pub struct Hotkeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
+    /// The picture's height in lines: 1080 or 1440. The width follows the display's shape.
+    /// A display with fewer lines than this is recorded at its own size, never enlarged.
+    pub height: u32,
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: Codec,
@@ -87,6 +90,7 @@ impl Default for Hotkeys {
 impl Default for Capture {
     fn default() -> Self {
         Self {
+            height: 1440,
             fps: 60,
             bitrate_mbps: 50,
             codec: Codec::H265,
@@ -146,6 +150,7 @@ impl Config {
                 ))
             }
         };
+        within("capture.height", self.capture.height, 360..=4320)?;
         within("capture.fps", self.capture.fps, 1..=240)?;
         within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
         within("capture.clip_seconds", self.capture.clip_seconds, 5..=600)?;
@@ -169,6 +174,18 @@ impl Capture {
     /// Memory the replay buffer needs for the picture at these settings, in megabytes.
     pub fn buffer_megabytes(&self) -> u32 {
         self.bitrate_mbps * self.clip_seconds / 8
+    }
+
+    /// The size of the recorded picture for a display of this size: scaled down to
+    /// `height` lines in the display's shape, or the display's own size when it has no
+    /// more lines than that. Both numbers are even, which the encoder needs.
+    pub fn picture_size(&self, display_width: u32, display_height: u32) -> (u32, u32) {
+        if display_height <= self.height || display_height == 0 {
+            return (display_width & !1, display_height & !1);
+        }
+        let width = u64::from(display_width) * u64::from(self.height) / u64::from(display_height);
+        // To the nearest even number.
+        (((width + 1) & !1) as u32, self.height & !1)
     }
 }
 
@@ -270,6 +287,21 @@ mod tests {
         assert!(Config::parse("[capture]\nbitrate_mbps = 301\n").is_err());
         assert!(Config::parse("[audio]\nmic_volume = 201\n").is_err());
         assert!(Config::parse("[audio]\nmic_volume = 0\n").is_ok());
+    }
+
+    #[test]
+    fn the_picture_is_scaled_down_and_never_up() {
+        let at = |height| Capture {
+            height,
+            ..Capture::default()
+        };
+        assert_eq!(at(1440).picture_size(2560, 1440), (2560, 1440));
+        assert_eq!(at(1080).picture_size(2560, 1440), (1920, 1080));
+        assert_eq!(at(1080).picture_size(3440, 1440), (2580, 1080));
+        assert_eq!(at(1440).picture_size(1920, 1080), (1920, 1080));
+        assert_eq!(at(1080).picture_size(1366, 768), (1366, 768));
+        assert_eq!(at(1080).picture_size(1921, 1201), (1728, 1080));
+        assert!(Config::parse("[capture]\nheight = 100\n").is_err());
     }
 
     #[test]

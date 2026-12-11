@@ -36,7 +36,9 @@ pub struct Converter {
 }
 
 impl Converter {
-    pub fn new(gpu: &Gpu, width: u32, height: u32, fps: u32) -> Result<Self> {
+    /// `from` is the size of the captured picture and `to` the size the encoder takes. Where
+    /// they differ the video processor scales as it converts, in the same pass.
+    pub fn new(gpu: &Gpu, from: (u32, u32), to: (u32, u32), fps: u32) -> Result<Self> {
         unsafe {
             let device: ID3D11VideoDevice = gpu.device.cast()?;
             let context: ID3D11VideoContext = gpu.context.cast()?;
@@ -48,11 +50,11 @@ impl Converter {
                 device.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     InputFrameRate: rate,
-                    InputWidth: width,
-                    InputHeight: height,
+                    InputWidth: from.0,
+                    InputHeight: from.1,
                     OutputFrameRate: rate,
-                    OutputWidth: width,
-                    OutputHeight: height,
+                    OutputWidth: to.0,
+                    OutputHeight: to.1,
                     Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
                 })?;
             let processor = device.CreateVideoProcessor(&enumerator, 0)?;

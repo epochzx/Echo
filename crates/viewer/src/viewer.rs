@@ -231,7 +231,11 @@ impl Viewer {
                                 Some(picture) => {
                                     format!("{picture} \u{b7} {}", format::quality(&config.capture))
                                 }
-                                None => format::quality(&config.capture),
+                                None => format!(
+                                    "{}p \u{b7} {}",
+                                    config.capture.height,
+                                    format::quality(&config.capture)
+                                ),
                             }),
                     )
                     .child(

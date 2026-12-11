@@ -16,6 +16,8 @@ use crate::widgets::{button, choice, idle_button, key_cap, toggle};
 use crate::{format, link, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
+/// Lines in the picture.
+const RESOLUTIONS: [u32; 2] = [1080, 1440];
 /// The frame rates and codecs the recorder has been run with.
 const FRAME_RATES: [u32; 2] = [30, 60];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
@@ -254,6 +256,32 @@ impl Settings {
         )
     }
 
+    fn resolution_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.capture.height;
+        let mut heights = RESOLUTIONS.to_vec();
+        if !heights.contains(&current) {
+            heights.push(current);
+            heights.sort_unstable();
+        }
+        row(
+            "Resolution",
+            "Lines in the picture. A display with fewer is recorded at its own size.",
+            div()
+                .flex()
+                .gap_2()
+                .children(heights.into_iter().map(|height| {
+                    choice(
+                        ("height", height as usize),
+                        format!("{height}p"),
+                        height == current,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change(cx, |draft| draft.capture.height = height);
+                    }))
+                })),
+        )
+    }
+
     fn frame_rate_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.fps;
         let mut rates = FRAME_RATES.to_vec();
@@ -482,6 +510,7 @@ impl Render for Settings {
                         )
                         .child(
                             section("Video")
+                                .child(self.resolution_row(cx))
                                 .child(self.frame_rate_row(cx))
                                 .child(self.quality_row(cx))
                                 .child(self.codec_row(cx))

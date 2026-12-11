@@ -81,10 +81,11 @@ impl Recorder {
         let gpu = Gpu::new()?;
         let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
         let source = Source::monitor(monitor)?;
+        // The display is captured whole and scaled, if at all, on its way to the encoder.
+        let (width, height) = capture.picture_size(source.width, source.height);
         let settings = EncoderSettings {
-            // The encoder's NV12 format needs even dimensions.
-            width: source.width & !1,
-            height: source.height & !1,
+            width,
+            height,
             fps: capture.fps,
             bitrate: capture.bitrate_mbps * 1_000_000,
             codec: capture.codec,
@@ -111,7 +112,12 @@ impl Recorder {
 
         let feed = Arc::new(Mutex::new(Agile(Feed {
             encoder: Arc::clone(&encoder),
-            converter: Converter::new(&gpu, settings.width, settings.height, settings.fps)?,
+            converter: Converter::new(
+                &gpu,
+                (source.width, source.height),
+                (settings.width, settings.height),
+                settings.fps,
+            )?,
             interval,
             next: 0,
             origin,
