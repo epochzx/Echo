@@ -63,8 +63,6 @@ pub struct Gallery {
 
 struct Day {
     label: SharedString,
-    /// The games clipped that day, in the order their clips appear.
-    games: SharedString,
     clips: usize,
 }
 
@@ -284,19 +282,11 @@ impl Gallery {
             .px(px(EDGE))
             .flex()
             .items_center()
-            .gap_3()
             .child(
                 div()
                     .flex_none()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(day.label.clone()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme::muted())
-                    .truncate()
-                    .child(day.games.clone()),
             )
     }
 
@@ -471,24 +461,34 @@ impl Gallery {
                             },
                         )),
                     )
-                    .child(
-                        menu_item("show", FOLDER, "Open File Location").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.menu = None;
-                                this.problem = files::show_in_folder(&to_show)
-                                    .err()
-                                    .map(|e| format!("Explorer could not be opened: {e}").into());
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(menu_item("delete", DELETE, "Delete").on_click(
+                    .child(menu_item("show", FOLDER, "Open File Location").on_click(
+                        cx.listener(move |this, _, _, cx| this.show_in_folder(to_show.clone(), cx)),
+                    ))
+                    .child(dangerous_menu_item("delete", DELETE, "Delete").on_click(
                         cx.listener(move |this, _, _, cx| this.delete(to_delete.clone(), cx)),
                     )),
             ),
         )
         .with_priority(1)
         .into_any_element()
+    }
+
+    /// Opens Explorer on a clip's folder with the clip selected.
+    fn show_in_folder(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let shown = cx
+                .background_spawn(async move { files::show_in_folder(&clip) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.problem = shown
+                    .err()
+                    .map(|e| format!("Explorer could not be opened: {e}").into());
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Sends a clip to the Recycle Bin and takes it off the screen.
@@ -601,6 +601,28 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
         .child(icon(glyph).text_size(px(14.)).text_color(theme::muted()))
+        .child(label)
+}
+
+/// A line of a clip's menu that destroys something: red, icon and words.
+fn dangerous_menu_item(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .text_color(theme::problem())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon(glyph).text_size(px(14.)))
         .child(label)
 }
 
@@ -732,23 +754,17 @@ fn card_width(width: f32, columns: usize) -> f32 {
 
 /// Groups clips, already newest first, by the local day they were saved.
 fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
-    let mut days: Vec<(Date, Vec<&str>, usize)> = Vec::new();
+    let mut days: Vec<(Date, usize)> = Vec::new();
     for clip in clips {
         let day = format::day_of(clip.saved);
         match days.last_mut() {
-            Some((last, games, count)) if *last == day => {
-                if !games.contains(&clip.game.as_str()) {
-                    games.push(&clip.game);
-                }
-                *count += 1;
-            }
-            _ => days.push((day, vec![&clip.game], 1)),
+            Some((last, count)) if *last == day => *count += 1,
+            _ => days.push((day, 1)),
         }
     }
     days.into_iter()
-        .map(|(day, games, clips)| Day {
+        .map(|(day, clips)| Day {
             label: format::day(day, today).into(),
-            games: games.join(", ").into(),
             clips,
         })
         .collect()
@@ -873,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn clips_group_by_day_and_name_their_games_once() {
+    fn clips_group_by_day() {
         let at = |seconds_ago: u64, game: &str| ClipFile {
             path: PathBuf::from(format!("{game}{seconds_ago}.mp4")),
             game: game.to_owned(),
@@ -891,10 +907,9 @@ mod tests {
         // The first three may straddle midnight; together they are still three clips.
         assert_eq!(days.iter().map(|day| day.clips).sum::<usize>(), 4);
         assert_eq!(days.last().unwrap().clips, 1);
-        assert_eq!(days.last().unwrap().games.as_ref(), "Gamma");
         if days.len() == 2 {
             assert_eq!(days[0].label.as_ref(), "Today");
-            assert_eq!(days[0].games.as_ref(), "Alpha, Beta");
+            assert_eq!(days[0].clips, 3);
         }
     }
 }

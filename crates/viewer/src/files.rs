@@ -3,23 +3,41 @@
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    SHFILEOPSTRUCTW, SHFileOperationW,
+    ILCreateFromPathW, ILFree, SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems,
 };
 use windows::core::PCWSTR;
 
-/// Opens the file's folder in Explorer with the file picked out.
+/// A path as Windows takes it: UTF-16 with a zero at the end.
+fn wide(file: &Path) -> Vec<u16> {
+    file.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Opens the file's folder in Explorer with the file selected. Where that folder is open
+/// already, its window comes forward and the file is selected there. To be called off the
+/// main thread: it sets COM up for the thread it is on, and Explorer may take a moment.
 pub fn show_in_folder(file: &Path) -> io::Result<()> {
-    Command::new("explorer.exe")
-        // Explorer wants the quotes around the path alone, after the comma.
-        .raw_arg(format!("/select,\"{}\"", file.display()))
-        .spawn()
-        .map(|_| ())
+    let path = wide(file);
+    unsafe {
+        let ours = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let item = ILCreateFromPathW(PCWSTR(path.as_ptr()));
+        let shown = if item.is_null() {
+            Err(io::Error::new(io::ErrorKind::NotFound, "no such file"))
+        } else {
+            // With nothing listed to select, the item itself is selected in its folder.
+            let shown = SHOpenFolderAndSelectItems(item, None, 0).map_err(io::Error::other);
+            ILFree(Some(item));
+            shown
+        };
+        if ours {
+            CoUninitialize();
+        }
+        shown
+    }
 }
 
 /// Sends a file to the Recycle Bin, where it can be put back from. It is never deleted
@@ -37,8 +55,8 @@ pub fn recycle(file: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
     }
     // A list of paths, each ended by a zero and the list by another.
-    let mut from: Vec<u16> = file.as_os_str().encode_wide().collect();
-    from.extend([0, 0]);
+    let mut from = wide(file);
+    from.push(0);
     let flags =
         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
     let mut delete = SHFILEOPSTRUCTW {
@@ -78,6 +96,15 @@ mod tests {
             recycle(&missing).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    /// Opens an Explorer window on the folder of the file named by `REPLAY_TEST_SHOW`:
+    /// `cargo test -p replay-viewer explorer -- --ignored`.
+    #[test]
+    #[ignore = "opens an Explorer window"]
+    fn explorer_opens_with_the_file_selected() {
+        let file = std::env::var_os("REPLAY_TEST_SHOW").expect("REPLAY_TEST_SHOW names a file");
+        show_in_folder(Path::new(&file)).unwrap();
     }
 
     /// Leaves `replay-recycle-test.txt` in the Recycle Bin:
