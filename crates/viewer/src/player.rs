@@ -158,6 +158,7 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
+                video.play_first_sound_track();
                 if let Some(length) = video.length() {
                     self.length = length;
                     self.end = length;

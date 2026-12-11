@@ -17,8 +17,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION, MFCreateAttributes, MFSTARTUP_FULL, MFShutdown,
     MFStartup,
 };
+use windows::Win32::Media::MediaFoundation::{MF_MT_MAJOR_TYPE, MFMediaType_Audio};
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW, SWP_NOACTIVATE,
     SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WM_NCHITTEST, WNDCLASSW, WS_CHILD,
@@ -196,6 +199,59 @@ impl Video {
                 .ok()?;
         }
         (width > 0 && height > 0).then_some((width, height))
+    }
+
+    /// Each of the clip's tracks, in the file's order: whether it is sound, and whether it
+    /// is switched on.
+    pub fn tracks(&self) -> Vec<(bool, bool)> {
+        let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() else {
+            return Vec::new();
+        };
+        unsafe {
+            (0..engine.GetNumberOfStreams().unwrap_or(0))
+                .map(|track| {
+                    let mut kind = engine
+                        .GetStreamAttribute(track, &MF_MT_MAJOR_TYPE)
+                        .unwrap_or_default();
+                    let held = &kind.Anonymous.Anonymous;
+                    let sound = held.vt == VT_CLSID
+                        && !held.Anonymous.puuid.is_null()
+                        && *held.Anonymous.puuid == MFMediaType_Audio;
+                    let _ = PropVariantClear(&mut kind);
+                    let on = engine
+                        .GetStreamSelection(track)
+                        .is_ok_and(|on| on.as_bool());
+                    (sound, on)
+                })
+                .collect()
+        }
+    }
+
+    /// Switches on the first sound track alone, once the clip is loaded. ⚠️ Left to itself
+    /// the engine does not go by which track the file marks to play: of three alike it
+    /// took the last, which in a clip of ours is the microphone by itself.
+    pub fn play_first_sound_track(&self) {
+        let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() else {
+            return;
+        };
+        let (mut first, mut changed) = (true, false);
+        for (track, (sound, on)) in self.tracks().into_iter().enumerate() {
+            if !sound {
+                continue;
+            }
+            if on != first {
+                unsafe {
+                    let _ = engine.SetStreamSelection(track as u32, first);
+                }
+                changed = true;
+            }
+            first = false;
+        }
+        if changed {
+            unsafe {
+                let _ = engine.ApplyStreamSelections();
+            }
+        }
     }
 
     /// What went wrong, as the engine numbers it, after `Happened::Failed`.
