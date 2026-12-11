@@ -1,7 +1,9 @@
 //! The window: the clip gallery and the settings. It runs only while it is open, and the
 //! recorder runs without it.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// No console window comes up with the viewer. What it prints is seen only when its output
+// is sent somewhere: `replay-viewer 2> viewer.log`.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod format;
 mod gallery;
