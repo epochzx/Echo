@@ -8,7 +8,8 @@
 //! More than one game can be open. Each stays known until its process ends, and the one
 //! being played is the one whose window was last in front. One picked in the viewer is
 //! played instead, whichever is in front, until another is picked or it ends. With the
-//! settings saying not to switch games, the one being played stays so until it ends.
+//! settings saying not to switch games, the one being played stays so until it ends, or
+//! has no window left when another comes to the front.
 //!
 //! A game the settings exclude is no game at all: it is never the game played and never
 //! among the open ones, like any other program that is not a game.
@@ -248,10 +249,14 @@ impl Open {
     /// Notes that the game `seen` has `window`, of this size, in front. The game in front
     /// is the game being played, unless one was picked, or the one played is held: then
     /// only another program of the same title takes over, which is a game's launcher
-    /// giving way to the game.
+    /// giving way to the game. One held with no window left holds nothing: its process may
+    /// never end, and every game after it would go unplayed.
     fn front(&mut self, seen: &Seen, window: isize, size: (i32, i32)) {
         let stays = self.picked.is_some()
-            || (self.held && self.game().is_some_and(|played| played.title != seen.title));
+            || (self.held
+                && self
+                    .game()
+                    .is_some_and(|played| played.window.is_some() && played.title != seen.title));
         match self
             .games
             .iter()
@@ -332,7 +337,8 @@ impl Open {
     }
 
     /// With games let go of: a pick ends with the game picked, and when the game played
-    /// has gone the one last in front of those left is played.
+    /// has gone the one last in front of those left is played, one with a window to
+    /// record before one without.
     fn settle(&mut self) {
         if self
             .picked
@@ -341,7 +347,13 @@ impl Open {
             self.picked = None;
         }
         if self.game().is_none() {
-            self.playing = self.games.last().map(|game| game.process);
+            self.playing = self
+                .games
+                .iter()
+                .rev()
+                .find(|game| game.window.is_some())
+                .or(self.games.last())
+                .map(|game| game.process);
         }
     }
 }
@@ -449,6 +461,41 @@ mod tests {
         open.held = false;
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         assert_eq!(played(&open), Some("Alpha"));
+    }
+
+    #[test]
+    fn a_game_held_with_no_window_gives_way() {
+        let mut open = Open {
+            held: true,
+            ..Open::default()
+        };
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        // Its window goes and its process stays, which may be for good. With nothing else
+        // open it is still the game played.
+        open.tidy(|_| true, |_, _| false);
+        assert_eq!(played(&open), Some("Alpha"));
+        assert_eq!(open.game().unwrap().window, None);
+        // It holds nothing: a game that comes to the front is played, and held in its turn.
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        assert_eq!(played(&open), Some("Beta"));
+        open.front(&seen(3, "Gamma"), 30, WHOLE);
+        assert_eq!(played(&open), Some("Beta"));
+    }
+
+    #[test]
+    fn a_game_with_a_window_is_played_before_one_without() {
+        let mut open = Open::default();
+        open.front(&seen(3, "Gamma"), 30, WHOLE);
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        // The one played ends. The one last in front before it has no window and is still
+        // running: the one that has a window is played.
+        open.tidy(|game| game.process == 1, |_, process| process == 3);
+        assert_eq!(played(&open), Some("Gamma"));
+        // With only the one without a window left, that one is.
+        open.tidy(|game| game.process == 1, |_, _| false);
+        assert_eq!(played(&open), Some("Alpha"));
+        assert_eq!(open.games.len(), 1);
     }
 
     #[test]

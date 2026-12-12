@@ -156,8 +156,9 @@ fn as_its_folder_spells_it(title: String, folder: &str) -> String {
 }
 
 /// Programs whose window can fill the display without being a game, by file name, lower
-/// case: browsers and players showing a video full screen, and Discord showing a stream.
-const FULL_SCREEN_BUT_NOT_GAMES: [&str; 15] = [
+/// case: browsers and players showing a video full screen, Discord showing a stream, and
+/// Windows' own lock and sign-in screens, whose processes never end.
+const FULL_SCREEN_BUT_NOT_GAMES: [&str; 17] = [
     "chrome",
     "msedge",
     "firefox",
@@ -173,6 +174,8 @@ const FULL_SCREEN_BUT_NOT_GAMES: [&str; 15] = [
     "discord",
     "discordptb",
     "discordcanary",
+    "lockapp",
+    "logonui",
 ];
 
 /// Whether a program filling the display counts as a game. True for all but the few
@@ -325,6 +328,7 @@ mod tests {
         assert!(!a_game_when_full_screen("chrome"));
         assert!(!a_game_when_full_screen("Explorer"));
         assert!(!a_game_when_full_screen("Discord"));
+        assert!(!a_game_when_full_screen("LockApp"));
         assert!(a_game_when_full_screen("RobloxPlayerBeta"));
     }
 

@@ -321,9 +321,18 @@ struct Target {
     process: Option<u32>,
 }
 
+/// The game played, as far as what is recorded goes. In Hybrid a game with no window to
+/// record is no game: the whole display is recorded, as with none open, so there is
+/// always something to clip, and a session's file that was the game's ends as it does
+/// when the game closes. Its process may go on for good after its window has gone.
+fn recorded(game: Option<&Game>, target: ClipTarget) -> Option<&Game> {
+    game.filter(|game| target != ClipTarget::Hybrid || game.window.is_some())
+}
+
 impl Target {
     /// What the settings say to record with this game, or no game, being played.
     fn wanted(game: Option<&Game>, target: ClipTarget) -> Option<Self> {
+        let game = recorded(game, target);
         let whole_display =
             target == ClipTarget::Desktop || (target == ClipTarget::Hybrid && game.is_none());
         if whole_display {
@@ -412,7 +421,7 @@ impl Session {
         anew: bool,
     ) -> windows::core::Result<bool> {
         let aimed = self.aim(watch, config, anew);
-        let game = watch.game().map(|game| game.process);
+        let game = recorded(watch.game(), config.capture.target).map(|game| game.process);
         let left_open = self.whole.game.is_some_and(|left| watch.is_open(left));
         if self.whole.played(game, config.recording.auto, left_open)
             && let Some((recorder, _)) = &mut self.running
@@ -815,10 +824,51 @@ mod tests {
     }
 
     #[test]
-    fn a_game_between_windows_is_not_recorded() {
+    fn a_game_with_no_window_is_not_recorded() {
         let game = Game::for_test(7, "Wardogs", None);
+        // Game only: nothing, until it shows another window.
         assert_eq!(Target::wanted(Some(&game), ClipTarget::Game), None);
-        assert_eq!(Target::wanted(Some(&game), ClipTarget::Hybrid), None);
+        assert_eq!(recorded(Some(&game), ClipTarget::Game), Some(&game));
+        // Hybrid: the whole display, exactly as with no game open, and it is no game for a
+        // session's file either.
+        assert_eq!(
+            Target::wanted(Some(&game), ClipTarget::Hybrid),
+            Target::wanted(None, ClipTarget::Hybrid)
+        );
+        assert_eq!(recorded(Some(&game), ClipTarget::Hybrid), None);
+        // Entire screen: the display under the game's name, as with a window.
+        let screen = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
+        assert_eq!(
+            (screen.title.as_str(), screen.process),
+            ("Wardogs", Some(7))
+        );
+        // With a window it is the game in Hybrid too.
+        let shown = Game::for_test(7, "Wardogs", Some(99));
+        assert_eq!(recorded(Some(&shown), ClipTarget::Hybrid), Some(&shown));
+    }
+
+    #[test]
+    fn in_hybrid_a_session_file_ends_when_its_game_has_no_window() {
+        let shown = Game::for_test(7, "Wardogs", Some(99));
+        let gone = Game::for_test(7, "Wardogs", None);
+        let process = |game: &Game, target| recorded(Some(game), target).map(|game| game.process);
+        let mut whole = Whole::default();
+        whole.played(process(&shown, ClipTarget::Hybrid), false, false);
+        whole.pressed(false);
+        assert!(whole.wanted);
+        // Its window goes while its process stays: the display recorded in its place is
+        // not written to the game's file, or to one of its own.
+        assert!(whole.played(process(&gone, ClipTarget::Hybrid), false, true));
+        assert!(!whole.wanted);
+        // The record key then records the display, as with no game open.
+        whole.pressed(false);
+        assert!(whole.wanted && whole.game.is_none());
+        // Game only keeps the game through it: its file starts again with its next window.
+        let mut whole = Whole::default();
+        whole.played(process(&shown, ClipTarget::Game), false, false);
+        whole.pressed(false);
+        assert!(!whole.played(process(&gone, ClipTarget::Game), false, true));
+        assert!(whole.wanted);
     }
 
     #[test]
