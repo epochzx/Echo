@@ -5,12 +5,21 @@ nothing is injected, attached, elevated or sent to any process, so it is safe to
 beside a game with kernel anti-cheat. Method and limits: docs/benchmarks.md.
 
   .\bench.ps1 -Label medal -PathPattern '*\AppData\Local\Medal\*' -UiPattern '^Medal$' -Context bf6
+  .\bench.ps1 -Label shadowplay -PathPattern '*\NVIDIA Corporation\*' -ExcludePattern '*\NVIDIA Broadcast\*' -NamePattern '^nvcontainer$'
+
+Every list parameter also takes one comma-separated string, which is what arrives from
+`pwsh -File` (`pwsh bench.ps1 ...` typed at a prompt).
 #>
 param(
     # Names the run; results land in <OutDir>\<Label>-<yyyyMMdd-HHmm>\.
     [Parameter(Mandatory)][string]$Label,
-    # Wildcard on executable paths. Matching processes and all their descendants are measured.
-    [Parameter(Mandatory)][string]$PathPattern,
+    # Wildcards on executable paths. Matching processes and all their descendants are measured.
+    [string[]]$PathPattern = @(),
+    # Regexes on process name, matched whether or not the path can be read: a service's path
+    # cannot be without elevation, its counters can. Matches and their descendants are measured.
+    [string[]]$NamePattern = @(),
+    # Wildcards on executable paths never measured, even under a pattern above or as a descendant.
+    [string[]]$ExcludePattern = @(),
     # Regex on process name. Matches form the "ui" group, everything else "recorder".
     [string]$UiPattern = '',
     # Process names (no .exe) recorded as load context, e.g. the game being captured.
@@ -21,6 +30,16 @@ param(
     [hashtable]$Conditions = @{},
     [string]$OutDir = (Join-Path $PSScriptRoot 'results')
 )
+
+function Split-List([string[]]$items) {
+    @($items | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$PathPattern = @(Split-List $PathPattern)
+$NamePattern = @(Split-List $NamePattern)
+$ExcludePattern = @(Split-List $ExcludePattern)
+$Context = @(Split-List $Context)
+if (-not ($PathPattern.Count + $NamePattern.Count)) { throw 'give -PathPattern or -NamePattern' }
+foreach ($r in @($NamePattern) + @($UiPattern | Where-Object { $_ })) { $null = [regex]::new($r) }
 
 # Get-Counter re-expands every wildcard on each call (half a minute and most of a core for
 # these sets), so the counters are read through one PDH query held open for the whole run.
@@ -128,6 +147,11 @@ function Get-Val($dict, $inst) {
     if ($dict.TryGetValue($inst, [ref]$v)) { $v } else { 0.0 }
 }
 
+function Test-Like($path, $patterns) {
+    foreach ($w in $patterns) { if ($path -like $w) { return $true } }
+    $false
+}
+
 function Update-Targets {
     $parentOf.Clear()
     if ($lastParent) {
@@ -138,17 +162,20 @@ function Update-Targets {
     }
     $found = @{}
     $live = @{}
+    $excluded = @{}
     foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
         $live[$p.Id] = $p
         $path = $null
         try { $path = $p.Path } catch {}
-        if ($path -and $path -like $PathPattern) { $found[$p.Id] = $p }
+        if ($path -and (Test-Like $path $ExcludePattern)) { $excluded[$p.Id] = $true; continue }
+        if (($path -and (Test-Like $path $PathPattern)) -or
+            ($NamePattern | Where-Object { $p.ProcessName -match $_ })) { $found[$p.Id] = $p }
     }
     # Descendants living outside the path (a system webview, a helper) belong to the app too.
     do {
         $added = $false
         foreach ($id in @($parentOf.Keys)) {
-            if ($found.ContainsKey($id) -or -not $live.ContainsKey($id)) { continue }
+            if ($found.ContainsKey($id) -or $excluded.ContainsKey($id) -or -not $live.ContainsKey($id)) { continue }
             $parent = $found[$parentOf[$id]]
             if (-not $parent) { continue }
             try {
@@ -421,6 +448,7 @@ $summary = [ordered]@{
         os = "$($osInfo.Caption) $($osInfo.Version)"
     }
     conditions = $Conditions
+    measured   = [ordered]@{ paths = $PathPattern; names = $NamePattern; excluded = $ExcludePattern; ui = $UiPattern }
     cpu_check  = $check
     stats      = $stats
     processes  = @($processes)
@@ -439,6 +467,14 @@ $md = [System.Collections.Generic.List[string]]::new()
 $md.Add("# $Label benchmark, $($started.ToString('yyyy-MM-dd HH:mm'))")
 $md.Add('')
 $md.Add("$($rows.Count) samples over $([int]$sw.Elapsed.TotalSeconds) s. $($summary.machine.cpu) ($logical logical), $($summary.machine.ram_gb) GB, $($summary.machine.gpu) (driver $($summary.machine.gpu_driver)), $($summary.machine.os).")
+$md.Add('')
+$sel = @()
+if ($PathPattern.Count) { $sel += 'paths like ' + (($PathPattern | ForEach-Object { "``$_``" }) -join ', ') }
+if ($NamePattern.Count) { $sel += 'names matching ' + (($NamePattern | ForEach-Object { "``$_``" }) -join ', ') }
+$line = "Measured: processes with $($sel -join ' or '), and their descendants"
+if ($ExcludePattern.Count) { $line += ', except paths like ' + (($ExcludePattern | ForEach-Object { "``$_``" }) -join ', ') }
+if ($UiPattern) { $line += "; UI is names matching ``$UiPattern``" }
+$md.Add("$line.")
 if ($Conditions.Count) {
     $md.Add('')
     $md.Add('## Conditions')
