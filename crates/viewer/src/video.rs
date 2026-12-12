@@ -83,10 +83,12 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 impl Video {
     /// Opens `clip`, paused at its start, in a window inside `parent`. What happens to it
     /// from then on is sent to `events`. The window has no size until it is placed.
+    /// `volume` is how loud it plays, from 0 to 1.
     pub fn open(
         parent: HWND,
         clip: &Path,
         muted: bool,
+        volume: f64,
         events: UnboundedSender<Happened>,
     ) -> Result<Self> {
         unsafe {
@@ -111,6 +113,7 @@ impl Video {
                 let engine = factory.CreateInstance(0, &attributes)?;
                 // Before the clip is given, so not one sample of it is heard.
                 engine.SetMuted(muted)?;
+                engine.SetVolume(volume.clamp(0., 1.))?;
                 engine.SetSource(&BSTR::from(clip.to_string_lossy().as_ref()))?;
                 engine.Load()?;
                 Ok(engine)
@@ -272,6 +275,14 @@ impl Video {
         }
     }
 
+    /// Plays this loud from here on, from 0 to 1. Unlike a change of sound track it can
+    /// be asked while the clip stands still: moves made after it are kept.
+    pub fn volume(&self, volume: f64) {
+        unsafe {
+            let _ = self.engine.SetVolume(volume.clamp(0., 1.));
+        }
+    }
+
     /// What went wrong, as the engine numbers it, after `Happened::Failed`.
     pub fn error(&self) -> Option<u16> {
         unsafe { self.engine.GetError().ok().map(|e| e.GetErrorCode()) }
@@ -365,7 +376,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let (events, mut happened) = mpsc::unbounded();
-        let video = Video::open(HWND_MESSAGE, &clip, true, events).unwrap();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 1., events).unwrap();
         // Everything the engine reports in the next while, and whether `wanted` was in it.
         let mut wait = |wanted: Option<Happened>, at_most: Duration| {
             let (since, mut seen) = (Instant::now(), Vec::new());
@@ -524,6 +535,125 @@ mod tests {
         video.close();
     }
 
+    /// Changes how loud a clip plays and prints what the engine does about it: whether
+    /// the level given with the clip is the one it loads with, whether a change of sound
+    /// track leaves it alone, and whether a move made after a change is kept, playing
+    /// and standing still. `REPLAY_TEST_CLIP=<silent clip with three sound tracks> cargo
+    /// test -p replay-viewer changing_the_volume -- --ignored --nocapture`. Nothing shows
+    /// and nothing is heard: the engine is muted throughout, and the clip is silent.
+    #[test]
+    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    fn changing_the_volume_moves_nothing_and_outlasts_a_change_of_track() {
+        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (events, mut happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 0.25, events).unwrap();
+        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
+            let (since, mut seen) = (Instant::now(), Vec::new());
+            while since.elapsed() < at_most {
+                match happened.try_recv() {
+                    Ok(event) => {
+                        seen.push(event);
+                        if Some(event) == wanted {
+                            break;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            seen
+        };
+        let level = |video: &Video| unsafe { video.engine.GetVolume() };
+        let muted = |video: &Video| unsafe { video.engine.GetMuted().as_bool() };
+        let settle = Duration::from_millis(500);
+        let a_while = Duration::from_millis(1500);
+
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        println!("given 0.25 with the clip: loaded at {}", level(&video));
+        assert_eq!(level(&video), 0.25);
+        video.play_sound_track(0);
+        println!("after the first track is picked: {}", level(&video));
+        assert_eq!(level(&video), 0.25);
+
+        // Standing still, before the clip has played: a change, then a move.
+        video.volume(0.5);
+        video.seek(2.0);
+        let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
+        let at = video.position();
+        println!("not played yet, set to 0.5, moved to 2.0 s: at {at:.3} s; {reported:?}");
+        assert_eq!(level(&video), 0.5);
+        assert!((at - 2.0).abs() < 0.1);
+
+        // Playing: a change leaves play where it was, and reports nothing of it.
+        video.play();
+        wait(None, Duration::from_secs(1));
+        let before = video.position();
+        video.volume(0.8);
+        let reported = wait(None, a_while);
+        let after = video.position();
+        println!(
+            "playing, set to 0.8: {:.3} s in 1.5 s; {reported:?}",
+            after - before
+        );
+        assert_eq!(level(&video), 0.8);
+        assert!(after - before > 1.0 && after - before < 2.0);
+        assert!(!reported.contains(&Happened::Loaded));
+        assert!(!reported.contains(&Happened::Failed));
+
+        // A change of sound track leaves the level, and the mute, as they were.
+        for track in [1, 2, 0] {
+            video.play_sound_track(track);
+            wait(None, settle);
+            println!(
+                "track {track}: level {}, muted {}",
+                level(&video),
+                muted(&video)
+            );
+            assert_eq!(level(&video), 0.8);
+            assert!(muted(&video));
+        }
+
+        // Many changes one after another, as a drag makes them, then a move.
+        for step in 0..=20 {
+            video.volume(f64::from(step) / 20.);
+        }
+        video.seek(6.0);
+        wait(None, a_while);
+        let at = video.position();
+        println!("playing, dragged to 1.0, moved to 6.0 s: at {at:.3} s after 1.5 s");
+        assert_eq!(level(&video), 1.);
+        assert!(at > 7.0 && at < 7.8);
+
+        // ⚠️ What a change of track does not allow: standing still, a change and then a
+        // move. The move has to land.
+        video.pause();
+        wait(None, settle);
+        let before = video.position();
+        video.volume(0.);
+        video.volume(0.3);
+        let reported = wait(None, settle);
+        let after = video.position();
+        println!("paused, set to 0 and to 0.3: {before:.3} s, then {after:.3} s; {reported:?}");
+        assert!((after - before).abs() < 0.05);
+        video.seek(8.0);
+        let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
+        wait(None, settle);
+        let at = video.position();
+        println!("paused, changed, moved to 8.0 s: at {at:.3} s; {reported:?}");
+        assert_eq!(level(&video), 0.3);
+        assert!((at - 8.0).abs() < 0.1);
+        video.seek(3.0);
+        video.play();
+        wait(None, a_while);
+        let at = video.position();
+        println!("then moved to 3.0 s and played: at {at:.3} s after 1.5 s");
+        assert!(at > 4.0 && at < 4.8);
+        video.close();
+    }
+
     /// Moves play while a clip plays the way the player does it: a pause, the move, and
     /// play again at once, without waiting for the engine to answer any of them.
     /// `REPLAY_TEST_CLIP=<silent clip of ten seconds or more> cargo test -p replay-viewer
@@ -536,7 +666,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let (events, mut happened) = mpsc::unbounded();
-        let video = Video::open(HWND_MESSAGE, &clip, true, events).unwrap();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 1., events).unwrap();
         // Everything the engine reports until `wanted`, or in the time given.
         let mut wait = |wanted: Option<Happened>, at_most: Duration| {
             let (since, mut seen) = (Instant::now(), Vec::new());

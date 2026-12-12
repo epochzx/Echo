@@ -21,6 +21,7 @@ use replay_core::mp4::Muted;
 use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
+use crate::volume::{self, Volume};
 use crate::widgets::{ClipAction, button, clip_menu, dots, icon, icon_by_words};
 use crate::{files, filmstrip, format, theme, trim};
 
@@ -176,6 +177,14 @@ pub struct Player {
     menu: bool,
     /// Where the button that opens the menu is on the window.
     menu_button: Rc<Cell<Bounds<Pixels>>>,
+    /// How loud the clip plays here. No part of the clip: its file is never told.
+    volume: Volume,
+    /// The mouse is over the volume's icon or its slider, which shows the slider.
+    over_volume: bool,
+    /// The mouse has hold of the volume's slider.
+    sliding: bool,
+    /// Where the volume's slider is on the window.
+    slider: Rc<Cell<Bounds<Pixels>>>,
     problem: Option<SharedString>,
     keys: FocusHandle,
     _events: Task<()>,
@@ -225,6 +234,12 @@ impl Player {
             // `REPLAY_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
+            // As the last clip left it, or the last opening of the window.
+            volume: volume::now(),
+            // `REPLAY_SHOW=player,volume` opens with the slider showing, for a look.
+            over_volume: crate::shown("volume"),
+            sliding: false,
+            slider: Default::default(),
             problem: None,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
@@ -294,7 +309,8 @@ impl Player {
         let opened = own_window(window)
             .ok_or_else(|| "the window has no handle".to_owned())
             .and_then(|parent| {
-                Video::open(parent, &self.clip.path, muted, events).map_err(|e| e.to_string())
+                Video::open(parent, &self.clip.path, muted, self.volume.heard(), events)
+                    .map_err(|e| e.to_string())
             });
         match opened {
             Ok(video) => {
@@ -449,6 +465,53 @@ impl Player {
             }
         }
         cx.notify();
+    }
+
+    /// Plays this loud from here on, this clip and the ones after it. The engine's own
+    /// mute is left to which of the clip's sounds play: a volume muted is a level of
+    /// nothing, which no change of track undoes.
+    fn turn(&mut self, volume: Volume, cx: &mut Context<Self>) {
+        if volume == self.volume {
+            return;
+        }
+        self.volume = volume;
+        volume::set(volume);
+        if let Some(video) = &self.video {
+            video.volume(volume.heard());
+        }
+        cx.notify();
+    }
+
+    /// Mutes the clip with the volume's icon, or lets it be heard again.
+    fn mute(&mut self, cx: &mut Context<Self>) {
+        self.turn(self.volume.clicked(), cx);
+        self.keep_volume(cx);
+    }
+
+    /// Takes the volume's slider to where the mouse is along it.
+    fn slide_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let along = volume::fraction_at(f32::from(x - self.slider.get().origin.x));
+        self.turn(self.volume.slid(along), cx);
+    }
+
+    /// Lets go of the volume's slider, if the mouse had hold of it.
+    fn stop_sliding(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.sliding) {
+            self.keep_volume(cx);
+            cx.notify();
+        }
+    }
+
+    /// Writes the volume down for the next opening of the window: once when the slider
+    /// is let go, not along the way.
+    fn keep_volume(&self, cx: &mut Context<Self>) {
+        let volume = self.volume;
+        cx.background_spawn(async move {
+            if let Err(e) = volume::keep(volume, &volume::file()) {
+                eprintln!("the volume was not kept: {e}");
+            }
+        })
+        .detach();
     }
 
     /// Starts making the pictures shown along the trim bar of a clip `length` seconds
@@ -1004,6 +1067,95 @@ impl Player {
             .child(label)
     }
 
+    /// The volume: an icon that mutes, and beside it, while the mouse is over either or
+    /// has hold of it, a slider. One box holds both with nothing between them, so the
+    /// mouse stays over it on the way from the icon to the slider.
+    fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let along = self.volume.along();
+        let place = self.slider.clone();
+        div()
+            .id("volume")
+            .h(px(30.))
+            .flex()
+            .flex_none()
+            .items_center()
+            // ⚠️ Hover is heard here and not on the icon: a box with a click of its own
+            // counts as not hovered while it is pressed.
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.over_volume = *over;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("volume-icon")
+                    .size(px(30.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .text_color(if self.volume.sounds() {
+                        theme::text()
+                    } else {
+                        theme::faint()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.mute(cx)))
+                    .child(icon(self.volume.glyph()).text_size(px(16.))),
+            )
+            .when(self.over_volume || self.sliding, |control| {
+                control.child(
+                    div()
+                        .id("volume-slider")
+                        .relative()
+                        .ml_1()
+                        .mr_2()
+                        .w(px(volume::SLIDER))
+                        .h_full()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                this.sliding = true;
+                                this.slide_to(event.position.x, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                                .absolute()
+                                .size_full(),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme::hover())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(along * volume::SLIDER))
+                                        .rounded_full()
+                                        .bg(theme::text()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(along * (volume::SLIDER - volume::KNOB)))
+                                .size(px(volume::KNOB))
+                                .rounded_full()
+                                .bg(theme::text()),
+                        ),
+                )
+            })
+    }
+
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.length > 0. && !self.busy();
         let can_save = ready && self.trimmed();
@@ -1054,6 +1206,9 @@ impl Player {
                         .child(self.sound_switch(Source::Mic, cx)),
                 )
             })
+            // After the two switches, so that the slider coming and going moves nothing
+            // but the room left over.
+            .child(self.volume_control(cx))
             .child(
                 div()
                     .flex_1()
@@ -1447,6 +1602,14 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.sliding {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.slide_to(event.position.x, cx);
+                    } else {
+                        // Let go somewhere the window did not see.
+                        this.stop_sliding(cx);
+                    }
+                }
                 if this.holding.is_some() {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.drag_to(event.position.x, cx);
@@ -1458,7 +1621,10 @@ impl Render for Player {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.let_go(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.stop_sliding(cx);
+                    this.let_go(cx);
+                }),
             )
             .child(self.header(cx))
             .child(self.picture(cx))

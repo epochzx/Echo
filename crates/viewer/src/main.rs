@@ -19,6 +19,7 @@ mod thumbnails;
 mod trim;
 mod video;
 mod viewer;
+mod volume;
 mod web;
 mod widgets;
 
