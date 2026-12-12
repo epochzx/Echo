@@ -819,6 +819,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mic = self.draft.audio.mic;
         let auto = self.draft.recording.auto;
+        let switch = self.draft.recording.switch;
         let sounds = self.draft.sounds;
         // A list that is down before its button has ever been drawn has nowhere to hang
         // from yet: drawn again next frame, it has.
@@ -915,6 +916,19 @@ impl Render for Settings {
                                             |this, _, _, cx| {
                                                 this.change(cx, |draft| {
                                                     draft.recording.auto = !draft.recording.auto;
+                                                });
+                                            },
+                                        )),
+                                    ))
+                                    .child(row(
+                                        "Automatically switch recorded game",
+                                        "Switch recording if you open a new game. When off, this \
+                                         will keep recording the original game",
+                                        toggle("switch-game", switch).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.change(cx, |draft| {
+                                                    draft.recording.switch =
+                                                        !draft.recording.switch;
                                                 });
                                             },
                                         )),

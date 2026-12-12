@@ -21,11 +21,23 @@ pub struct Config {
 }
 
 /// Recording a whole session to one file, beside the clips cut from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recording {
     /// Start recording a game's session when the game starts being played.
     pub auto: bool,
+    /// Another game that is opened, or brought to the front, becomes the game recorded.
+    /// Off, the game recorded stays the one it is until that game ends.
+    pub switch: bool,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self {
+            auto: false,
+            switch: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +398,10 @@ mod tests {
         assert_eq!(set.hotkeys.record.to_string(), "Ctrl+F8");
         assert_eq!(set.hotkeys.clip, config.hotkeys.clip);
         assert!(Config::parse("[recording]\nautomatic = true\n").is_err());
+        // Another game opened is the one recorded, unless the file says to stay.
+        assert!(config.recording.switch && old.recording.switch && set.recording.switch);
+        let stays = Config::parse("[recording]\nswitch = false\n").unwrap();
+        assert!(!stays.recording.switch && !stays.recording.auto);
         // The same key for both is not an error: a file that has it must still read.
         assert!(Config::parse("[hotkeys]\nclip = \"F8\"\nrecord = \"F8\"\n").is_ok());
     }

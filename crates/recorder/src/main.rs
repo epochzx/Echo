@@ -117,6 +117,7 @@ fn record() -> Result<(), Box<dyn Error>> {
 
     announce(&config, &library);
     let mut watch = Watch::new();
+    watch.hold(!config.recording.switch);
     watch.look();
     let mut session = Session::default();
     if let Err(e) = session.follow(&watch, &config, &library, false) {
@@ -195,6 +196,7 @@ fn record() -> Result<(), Box<dyn Error>> {
                 let anew = changed.capture != config.capture || changed.audio != config.audio;
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
+                watch.hold(!config.recording.switch);
                 // A recording under way starts over with the new settings before the old
                 // one stops, so settings that cannot be recorded with leave it running.
                 if let Err(e) = session.follow(&watch, &config, &library, anew) {
@@ -273,6 +275,9 @@ fn announce(config: &Config, library: &Library) {
         ),
         None => println!("no record key: it is set to the clip key"),
     }
+    if !config.recording.switch {
+        println!("the game recorded stays the same one until it ends, whichever is in front");
+    }
     println!(
         "{}",
         match config.capture.target {
@@ -340,13 +345,16 @@ struct Whole {
 impl Whole {
     /// Told which game is being played now. True if that is another game than before, or
     /// no game where there was one: a file under way was that one's, and ends. A game that
-    /// starts being played is recorded whole when `auto` says every game is.
+    /// starts being played is recorded whole when `auto` says every game is, and when it
+    /// takes over from a game that was being: the recording switches games with the
+    /// recorder, into a file of the new game's own.
     fn played(&mut self, game: Option<u32>, auto: bool) -> bool {
         if game == self.game {
             return false;
         }
+        let carried = self.wanted && self.game.is_some();
         self.game = game;
-        self.wanted = auto && game.is_some();
+        self.wanted = game.is_some() && (auto || carried);
         true
     }
 
@@ -699,9 +707,21 @@ mod tests {
         assert!(!whole.wanted);
         assert!(!whole.played(Some(8), true));
         assert!(!whole.wanted);
-        // Another game being played is another session: the key's file ends with the last.
+        // Another game being played is another session, in a file of its own: the
+        // recording goes over to it, and ends when no game is played.
         whole.pressed(false);
         assert!(whole.played(Some(9), false));
+        assert!(whole.wanted);
+        assert!(whole.played(None, false));
+        assert!(!whole.wanted);
+        // One that was not being recorded leaves the next unrecorded too, and a recording
+        // of no game (the whole display, by the key) is not taken into a game.
+        assert!(whole.played(Some(10), false));
+        assert!(whole.played(Some(11), false));
+        assert!(!whole.wanted);
+        whole.played(None, false);
+        whole.pressed(false);
+        assert!(whole.played(Some(12), false));
         assert!(!whole.wanted);
     }
 

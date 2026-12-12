@@ -7,7 +7,8 @@
 //!
 //! More than one game can be open. Each stays known until its process ends, and the one
 //! being played is the one whose window was last in front. One picked in the viewer is
-//! played instead, whichever is in front, until another is picked or it ends.
+//! played instead, whichever is in front, until another is picked or it ends. With the
+//! settings saying not to switch games, the one being played stays so until it ends.
 
 use std::cell::OnceCell;
 use std::path::PathBuf;
@@ -40,6 +41,9 @@ struct Open {
     /// The process of the one picked in the viewer, which is played whichever is in front
     /// for as long as it is open.
     picked: Option<u32>,
+    /// The game played stays the one it is when another comes to the front, until it
+    /// ends: the Automatically switch recorded game setting, off.
+    held: bool,
 }
 
 struct Seen {
@@ -110,6 +114,12 @@ impl Watch {
     /// that changed which game is played.
     pub fn play(&mut self, process: u32) -> bool {
         self.open.play(process)
+    }
+
+    /// Whether the game played stays the one it is when another comes to the front, as
+    /// the settings say. Letting go takes effect at the next look.
+    pub fn hold(&mut self, held: bool) {
+        self.open.held = held;
     }
 
     /// Looks at what is in front now. True if the game being played changed (one started,
@@ -205,8 +215,12 @@ impl Open {
     }
 
     /// Notes that the game `seen` has `window`, of this size, in front. The game in front
-    /// is the game being played, unless one was picked.
+    /// is the game being played, unless one was picked, or the one played is held: then
+    /// only another program of the same title takes over, which is a game's launcher
+    /// giving way to the game.
     fn front(&mut self, seen: &Seen, window: isize, size: (i32, i32)) {
+        let stays = self.picked.is_some()
+            || (self.held && self.game().is_some_and(|played| played.title != seen.title));
         match self
             .games
             .iter()
@@ -239,7 +253,7 @@ impl Open {
                 file: seen.file.clone(),
             }),
         }
-        if self.picked.is_none() {
+        if !stays {
             self.playing = Some(seen.process);
         }
     }
@@ -358,6 +372,48 @@ mod tests {
         assert_eq!(played(&open), Some("Alpha"));
         open.front(&seen(3, "Gamma"), 30, WHOLE);
         assert_eq!(played(&open), Some("Gamma"));
+    }
+
+    #[test]
+    fn a_game_held_is_played_until_it_ends() {
+        let mut open = Open {
+            held: true,
+            ..Open::default()
+        };
+        // The first game is played, and stays so through others opening and coming to
+        // the front, which are still kept and followed.
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        open.front(&seen(3, "Gamma"), 30, WHOLE);
+        open.front(&seen(2, "Beta"), 21, WHOLE);
+        assert_eq!(played(&open), Some("Alpha"));
+        assert_eq!(open.games.len(), 3);
+        assert_eq!(open.games[2].window, Some(21));
+        // A pick in the viewer is still taken.
+        assert!(open.play(3));
+        assert_eq!(played(&open), Some("Gamma"));
+        // It ends: the one last in front is played, and held in its turn.
+        open.tidy(|_| false, |_, process| process != 3);
+        assert_eq!(played(&open), Some("Beta"));
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        assert_eq!(played(&open), Some("Beta"));
+        // Let go of, the game in front is the game played again.
+        open.held = false;
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        assert_eq!(played(&open), Some("Alpha"));
+    }
+
+    #[test]
+    fn a_launcher_held_gives_way_to_its_game() {
+        let mut open = Open {
+            held: true,
+            ..Open::default()
+        };
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        open.front(&seen(2, "Alpha"), 20, WHOLE);
+        assert_eq!(open.game().map(|game| game.process), Some(2));
+        open.front(&seen(3, "Beta"), 30, WHOLE);
+        assert_eq!(open.game().map(|game| game.process), Some(2));
     }
 
     #[test]
