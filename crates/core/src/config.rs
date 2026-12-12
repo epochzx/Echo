@@ -16,6 +16,7 @@ pub struct Config {
     pub capture: Capture,
     pub audio: Audio,
     pub hotkeys: Hotkeys,
+    pub sounds: Sounds,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +116,18 @@ pub enum Codec {
     H265,
 }
 
+/// The sounds the recorder plays to say what it has just done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sounds {
+    /// A clip was written to its file.
+    pub clip_saved: bool,
+    pub recording_started: bool,
+    pub recording_ended: bool,
+    /// How loud they are, in percent. At 0 none is played.
+    pub volume: u32,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -122,6 +135,7 @@ impl Default for Config {
             capture: Capture::default(),
             audio: Audio::default(),
             hotkeys: Hotkeys::default(),
+            sounds: Sounds::default(),
         }
     }
 }
@@ -157,6 +171,17 @@ impl Default for Capture {
             clip_seconds: 30,
             target: ClipTarget::Game,
             monitor: 0,
+        }
+    }
+}
+
+impl Default for Sounds {
+    fn default() -> Self {
+        Self {
+            clip_saved: true,
+            recording_started: true,
+            recording_ended: true,
+            volume: 50,
         }
     }
 }
@@ -216,7 +241,8 @@ impl Config {
         within("capture.fps", self.capture.fps, 1..=240)?;
         within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
         within("capture.clip_seconds", self.capture.clip_seconds, 5..=600)?;
-        within("audio.mic_volume", self.audio.mic_volume, 0..=200)
+        within("audio.mic_volume", self.audio.mic_volume, 0..=200)?;
+        within("sounds.volume", self.sounds.volume, 0..=100)
     }
 
     /// Writes the settings file, creating its folder. The file is replaced in one step, so
@@ -432,6 +458,28 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap(), config);
         assert!(!path.with_extension("toml.new").exists());
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn every_sound_is_on_until_turned_off() {
+        let sounds = Config::default().sounds;
+        assert!(sounds.clip_saved && sounds.recording_started && sounds.recording_ended);
+        assert_eq!(sounds.volume, 50);
+        // A file written before there were any still reads.
+        assert_eq!(
+            Config::parse("[audio]\nmic = false\n").unwrap().sounds,
+            sounds
+        );
+        let quiet = Config::parse("[sounds]\nrecording_ended = false\nvolume = 20\n").unwrap();
+        assert!(quiet.sounds.clip_saved && !quiet.sounds.recording_ended);
+        assert_eq!(quiet.sounds.volume, 20);
+        assert_eq!(
+            Config::parse("[sounds]\nvolume = 101\n")
+                .unwrap_err()
+                .to_string(),
+            "sounds.volume is 101; it must be from 0 to 100"
+        );
+        assert!(Config::parse("[sounds]\nclip = true\n").is_err());
     }
 
     #[test]

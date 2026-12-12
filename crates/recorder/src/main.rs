@@ -9,6 +9,7 @@ mod clock;
 mod com;
 mod control;
 mod convert;
+mod cues;
 mod encoder;
 mod foreground;
 mod gpu;
@@ -41,6 +42,7 @@ use windows::core::BOOL;
 
 use crate::clock::SECOND;
 use crate::control::Control;
+use crate::cues::Cue;
 use crate::recorder::{Clip, Recorder};
 use crate::tray::Tray;
 use crate::watch::{Game, Watch};
@@ -106,6 +108,7 @@ fn record() -> Result<(), Box<dyn Error>> {
     STOP.store(control.stop.0 as isize, Ordering::Release);
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
     let tray = Tray::show(control.stop);
+    cues::set(&config.sounds);
 
     announce(&config, &library);
     let mut watch = Watch::new();
@@ -174,6 +177,7 @@ fn record() -> Result<(), Box<dyn Error>> {
                 keys::rebind(config.hotkeys.clip);
                 library = Library::new(&config.library_dir);
                 announce(&config, &library);
+                cues::set(&config.sounds);
                 control.publish(&session.status(&watch, &config));
             }
             // Another of the open games was picked in the viewer.
@@ -427,7 +431,11 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
             com::enter_apartment();
             for (path, clip) in receiver {
                 match save(&path, &clip) {
-                    Ok(line) => println!("{line}"),
+                    Ok(line) => {
+                        println!("{line}");
+                        // Heard once the file is there, not when the key is pressed.
+                        cues::play(Cue::ClipSaved);
+                    }
                     Err(e) => eprintln!("clip not saved to {}: {e}", path.display()),
                 }
             }
