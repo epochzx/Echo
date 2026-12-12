@@ -52,12 +52,12 @@ const WINDOWS: u64 = 6;
 /// How much of the picture is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
-    /// No difference to be seen beside the clip as it was.
+    /// The most of the picture kept of the three: "Best quality" in the box.
     #[default]
     Same,
-    /// A difference only looked for is found.
+    /// Less of it kept, for a smaller file.
     Smaller,
-    /// The smallest that still looks good played at its own size.
+    /// The least of it kept, for the smallest.
     Smallest,
 }
 
@@ -66,7 +66,7 @@ pub const QUALITIES: [Quality; 3] = [Quality::Same, Quality::Smaller, Quality::S
 impl Quality {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Same => "Same quality",
+            Self::Same => "Best quality",
             Self::Smaller => "Reduced quality (smaller)",
             Self::Smallest => "Worst quality (smallest)",
         }
@@ -617,21 +617,21 @@ fn level_word(with: Encoder) -> &'static str {
 
 /// The level each quality is for each encoder: lower keeps more. The H.265 ones are
 /// measured on real clips against the clip as it was (`measures_the_levels`; the numbers
-/// are in `docs/viewer.md`, Compressing): Same is the highest level whose worst frames
-/// still score within a few points of the clip's own, and each step after it is about
-/// half the size again. ⚠️ The H.264 ones are not measured: no clip here is H.264, and
+/// are in `docs/viewer.md`, Compressing): the best is the level the user compressed
+/// clips at by hand and was content with, and each step after it is about two thirds
+/// the size again. ⚠️ The H.264 ones are not measured: no clip here is H.264, and
 /// they are the H.265 ones, or x264's usual equals of them. ⚠️ Nor are AMD's and Intel's:
 /// they are NVIDIA's, on scales that run the same way.
 fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     match (with, kind, quality) {
-        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "24",
-        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smaller) => "28",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "27",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smaller) => "30",
         (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smallest) => "33",
-        (Encoder::Processor, Picture::H265, Quality::Same) => "20",
-        (Encoder::Processor, Picture::H265, Quality::Smaller) => "24",
+        (Encoder::Processor, Picture::H265, Quality::Same) => "22",
+        (Encoder::Processor, Picture::H265, Quality::Smaller) => "26",
         (Encoder::Processor, Picture::H265, Quality::Smallest) => "29",
-        (Encoder::Processor, Picture::H264, Quality::Same) => "18",
-        (Encoder::Processor, Picture::H264, Quality::Smaller) => "22",
+        (Encoder::Processor, Picture::H264, Quality::Same) => "20",
+        (Encoder::Processor, Picture::H264, Quality::Smaller) => "24",
         (Encoder::Processor, Picture::H264, Quality::Smallest) => "27",
     }
 }

@@ -133,7 +133,7 @@ impl Viewer {
             compressing: None,
             boxed: false,
             compressing_from: None,
-            // The same quality, in the clip's place: what compressing is for.
+            // The best quality, in the clip's place: what compressing is for.
             chosen: (Quality::default(), true),
             recorder: link::look(),
             starting: None,
