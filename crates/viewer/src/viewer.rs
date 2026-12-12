@@ -638,9 +638,8 @@ impl Viewer {
 
     /// Keeps the picture of a clip being played out of the way of what the window shows
     /// where it is: the picture is a window of its own, which would lie over it. It is
-    /// taken off for the list of open games, which hangs over it, and under a box
-    /// (Compress, Save audio) gives way to a still of its frame, which the box's shade
-    /// dims (`Player::boxed`).
+    /// taken off for the list of open games, which hangs over it, and has a hole cut in
+    /// it for a box (Compress, Save audio), so the clip still shows round the box.
     fn cover(&self, cx: &mut Context<Self>) {
         let switching = self.switching;
         let boxed = (self.boxed && self.compressing.is_some()) || self.saving_audio.is_some();
