@@ -1,0 +1,211 @@
+//! How long the window took to open: when each step was reached, counted from when
+//! Windows made the viewer's process, as one line a start in
+//! `%APPDATA%\Replay\opening.log`. A viewer the tray icon started says when it was asked
+//! for too, which is before there was a process to count from.
+//!
+//! It is how opening is measured without anyone opening a window to measure it: the user
+//! opens the viewer as they would, and the line says where the time went.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use replay_core::config::Config;
+use replay_core::control::{AskedAt, VIEWER_ASKED};
+use windows::Win32::Foundation::{FILETIME, HWND};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+/// The openings the log keeps: the newest.
+const KEPT: usize = 50;
+/// How long after the window is first shown the line is written.
+const LATER_STEPS: Duration = Duration::from_millis(1500);
+/// Microseconds from 1601, where Windows counts from, to 1970.
+const TO_1970: u64 = 11_644_473_600_000_000;
+
+/// The steps reached so far, each with when ([`now`]).
+static STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Notes that a step of opening has been reached.
+pub fn reached(step: &'static str) {
+    if let Ok(mut steps) = STEPS.lock() {
+        steps.push((step, now()));
+    }
+}
+
+/// Now, in microseconds since 1970: the clock the recorder says when it was asked by.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
+/// When Windows made this process, on the same clock.
+fn made() -> Option<u64> {
+    let mut made = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [ended, kernel, user] = &mut unused;
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut made, ended, kernel, user).ok()? };
+    // A hundred nanoseconds at a time.
+    let ticks = u64::from(made.dwHighDateTime) << 32 | u64::from(made.dwLowDateTime);
+    (ticks / 10).checked_sub(TO_1970)
+}
+
+/// Whether `window` is the one in front of the others.
+pub fn in_front(window: HWND) -> bool {
+    unsafe { GetForegroundWindow() == window }
+}
+
+/// Where the log is: beside the settings file.
+fn log_path() -> PathBuf {
+    Config::path().with_file_name("opening.log")
+}
+
+/// Writes this opening's line, off the thread that calls it and a moment later, so the
+/// steps that come after the window is first shown (the clips being listed) are in it.
+/// `in_front` is whether the window was in front when it was first shown, and `recorder`
+/// whether one was running when the viewer started.
+pub fn write(in_front: bool, recorder: bool) {
+    let Some(made) = made() else {
+        return;
+    };
+    let asked = std::env::var(VIEWER_ASKED)
+        .ok()
+        .and_then(|asked| AskedAt::read(&asked));
+    let when = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string();
+    let _ = std::thread::Builder::new()
+        .name("opening".into())
+        .spawn(move || {
+            std::thread::sleep(LATER_STEPS);
+            let steps = STEPS.lock().map(|steps| steps.clone()).unwrap_or_default();
+            let line = line(&when, asked, made, &steps, in_front, recorder);
+            if let Err(e) = keep(&log_path(), &line) {
+                eprintln!("how long opening took was not written: {e}");
+            }
+        });
+}
+
+/// One opening as a line: when, who asked, then each step in milliseconds from when the
+/// process was made. What the tray icon timed comes before that and reads as negative.
+fn line(
+    when: &str,
+    asked: Option<AskedAt>,
+    made: u64,
+    steps: &[(&str, u64)],
+    in_front: bool,
+    recorder: bool,
+) -> String {
+    let from_made = |at: u64| (at as i64 - made as i64) / 1000;
+    let mut parts = vec![when.to_owned()];
+    parts.push(match asked {
+        Some(asked) => {
+            let pressed = asked
+                .pressed
+                .map(|pressed| format!("pressed {}, ", from_made(pressed)))
+                .unwrap_or_default();
+            format!(
+                "tray: {pressed}chosen {}, started {}",
+                from_made(asked.chosen),
+                from_made(asked.started)
+            )
+        }
+        None => "not from the tray".to_owned(),
+    });
+    parts.push(
+        steps
+            .iter()
+            .map(|(step, at)| format!("{step} {}", from_made(*at)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    parts.push(if in_front { "in front" } else { "not in front" }.to_owned());
+    parts.push(
+        if recorder {
+            "recorder running"
+        } else {
+            "no recorder"
+        }
+        .to_owned(),
+    );
+    parts.join(" | ")
+}
+
+/// Adds a line to the log, keeping the newest [`KEPT`].
+fn keep(log: &Path, line: &str) -> std::io::Result<()> {
+    let before = fs::read_to_string(log).unwrap_or_default();
+    let mut lines: Vec<&str> = before.lines().collect();
+    lines.push(line);
+    let from = lines.len().saturating_sub(KEPT);
+    if let Some(folder) = log.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::write(log, lines[from..].join("\n") + "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MADE: u64 = 1_781_000_000_000_000;
+
+    #[test]
+    fn an_opening_from_the_tray_is_counted_from_the_press() {
+        let asked = AskedAt {
+            pressed: Some(MADE - 2_140_000),
+            chosen: MADE - 2_050_000,
+            started: MADE - 2_049_000,
+        };
+        let steps = [("main", MADE + 21_400), ("frame", MADE + 262_900)];
+        assert_eq!(
+            line("2026-12-12 21:04:07", Some(asked), MADE, &steps, true, true),
+            "2026-12-12 21:04:07 | tray: pressed -2140, chosen -2050, started -2049 | \
+             main 21, frame 262 | in front | recorder running"
+        );
+    }
+
+    #[test]
+    fn an_opening_from_elsewhere_says_so() {
+        let from_the_menu = AskedAt {
+            pressed: None,
+            chosen: MADE - 30_000,
+            started: MADE - 29_000,
+        };
+        let steps = [("main", MADE + 20_000)];
+        assert_eq!(
+            line("then", Some(from_the_menu), MADE, &steps, false, false),
+            "then | tray: chosen -30, started -29 | main 20 | not in front | no recorder"
+        );
+        assert_eq!(
+            line("then", None, MADE, &steps, true, false),
+            "then | not from the tray | main 20 | in front | no recorder"
+        );
+    }
+
+    #[test]
+    fn this_process_was_made_before_now() {
+        let made = made().expect("when the process was made");
+        let now = now();
+        assert!(made <= now, "{made} after {now}");
+        // And not long before: the two clocks count from the same year.
+        assert!(now - made < 3_600_000_000, "{made} long before {now}");
+    }
+
+    #[test]
+    fn the_log_keeps_the_newest_openings() {
+        let log = std::env::temp_dir().join(format!("replay-opening-{}.log", std::process::id()));
+        let _ = fs::remove_file(&log);
+        for opening in 0..KEPT + 3 {
+            keep(&log, &format!("opening {opening}")).unwrap();
+        }
+        let kept = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = kept.lines().collect();
+        assert_eq!(lines.len(), KEPT);
+        assert_eq!(lines.first(), Some(&"opening 3"));
+        assert_eq!(
+            lines.last().copied(),
+            Some(format!("opening {}", KEPT + 2).as_str())
+        );
+        fs::remove_file(&log).unwrap();
+    }
+}

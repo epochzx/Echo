@@ -12,6 +12,7 @@ mod format;
 mod gallery;
 mod link;
 mod logo;
+mod opening;
 mod player;
 mod settings;
 mod theme;
@@ -43,6 +44,7 @@ fn shown(what: &str) -> bool {
 }
 
 fn main() {
+    opening::reached("main");
     let mut page = Page::Clips;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
@@ -67,7 +69,12 @@ fn main() {
         };
         Some(asked)
     };
+    // How long opening takes is written down for the user's own openings alone.
+    let timed = !looked_at;
+    let recorder = link::look().is_some();
+    opening::reached("claimed");
     application().run(move |cx: &mut App| {
+        opening::reached("running");
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let opening = cx.open_window(
             WindowOptions {
@@ -83,7 +90,12 @@ fn main() {
                 app_id: Some("Replay".to_owned()),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| Viewer::new(page, window, cx)),
+            move |window, cx| {
+                opening::reached("window");
+                let viewer = cx.new(|cx| Viewer::new(page, window, cx));
+                opening::reached("built");
+                viewer
+            },
         );
         cx.spawn(async move |cx| {
             let window = match opening.await {
@@ -93,6 +105,17 @@ fn main() {
                     return;
                 }
             };
+            opening::reached("drawn");
+            if timed {
+                // The frame after the first is when the first has been shown.
+                let _ = window.update(cx, |_, window, _| {
+                    window.on_next_frame(move |window, _| {
+                        opening::reached("frame");
+                        let in_front = player::own_window(window).is_some_and(opening::in_front);
+                        opening::write(in_front, recorder);
+                    });
+                });
+            }
             let Some(mut asked) = asked else {
                 return;
             };

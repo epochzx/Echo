@@ -254,6 +254,7 @@ impl Gallery {
         self.today = today;
         self.all = all;
         if first_look {
+            crate::opening::reached("clips");
             self.show_as_asked();
         }
         self.apply();

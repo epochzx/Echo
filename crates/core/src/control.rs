@@ -44,6 +44,45 @@ pub const VIEWER: &str = "Local\\Replay.Viewer";
 /// to close.
 pub const VIEWER_SHOW: &str = "Local\\Replay.Viewer.Show";
 pub const VIEWER_CLOSE: &str = "Local\\Replay.Viewer.Close";
+/// Set in the environment of a viewer the tray icon starts: an [`AskedAt`], which the
+/// viewer writes into its note of how long opening took.
+pub const VIEWER_ASKED: &str = "REPLAY_ASKED";
+
+/// When a viewer the tray icon starts was asked for, each time in microseconds since 1970.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskedAt {
+    /// When the mouse button went down on the icon. None for a choice from its menu, or
+    /// with the keyboard.
+    pub pressed: Option<u64>,
+    /// When the recorder heard that the viewer is wanted.
+    pub chosen: u64,
+    /// When the recorder asked Windows to start the viewer.
+    pub started: u64,
+}
+
+impl AskedAt {
+    /// As it is written in the viewer's environment: the three times with commas between,
+    /// 0 for a press there was none of.
+    pub fn written(&self) -> String {
+        format!(
+            "{},{},{}",
+            self.pressed.unwrap_or(0),
+            self.chosen,
+            self.started
+        )
+    }
+
+    /// Reads what [`AskedAt::written`] wrote. `None` for anything else.
+    pub fn read(text: &str) -> Option<Self> {
+        let mut times = text.split(',').map(|time| time.parse::<u64>().ok());
+        let (pressed, chosen, started) = (times.next()??, times.next()??, times.next()??);
+        times.next().is_none().then_some(Self {
+            pressed: (pressed != 0).then_some(pressed),
+            chosen,
+            started,
+        })
+    }
+}
 
 /// The file name, without `.exe`, of each program that is part of this app.
 pub const RECORDER_EXE: &str = "replay-recorder";
@@ -185,6 +224,25 @@ mod tests {
             ],
         };
         assert!(status.encode().is_some());
+    }
+
+    #[test]
+    fn when_a_viewer_was_asked_for_reads_back_as_written() {
+        let clicked = AskedAt {
+            pressed: Some(1_781_000_000_000_000),
+            chosen: 1_781_000_000_090_000,
+            started: 1_781_000_000_091_000,
+        };
+        assert_eq!(AskedAt::read(&clicked.written()), Some(clicked));
+        let from_the_menu = AskedAt {
+            pressed: None,
+            ..clicked
+        };
+        assert_eq!(from_the_menu.written().split(',').next(), Some("0"));
+        assert_eq!(AskedAt::read(&from_the_menu.written()), Some(from_the_menu));
+        for rubbish in ["", "1,2", "1,2,3,4", "1,two,3", "-1,2,3"] {
+            assert_eq!(AskedAt::read(rubbish), None, "{rubbish}");
+        }
     }
 
     #[test]
