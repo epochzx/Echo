@@ -856,8 +856,8 @@ impl Settings {
         }
         row(
             "Excluded games",
-            "Never detected as games. Hybrid and Entire screen still capture your screen \
-             while one is open",
+            "Never detects these as games. They will still appear in Entire screen clips or \
+             recordings",
             self.list(List::Exclude, "Add a game".to_owned(), lines, cx),
         )
     }
