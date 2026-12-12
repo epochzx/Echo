@@ -272,8 +272,8 @@ pub fn compress(
     })
 }
 
-/// About how big the clip at `clip` would come out at `quality`: a few seconds from its
-/// middle are compressed the way the whole would be, and the rest is reckoned from them.
+/// About how big the clip at `clip` would come out at `quality`: a few seconds spread
+/// along it are compressed the way the whole would be, and the rest is reckoned from them.
 /// `None` where that cannot be done. Nothing of the clip is changed.
 pub fn estimate(clip: &Path, quality: Quality, stop: &Stop) -> Option<u64> {
     let program = program()?;

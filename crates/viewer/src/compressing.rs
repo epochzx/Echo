@@ -6,6 +6,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::stream::FuturesUnordered;
 use gpui::{
     Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
     SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
@@ -88,7 +89,7 @@ pub struct Compressing {
     /// The keyboard is the box's while it is up: no key reaches what lies under it.
     keys: FocusHandle,
     _work: Task<()>,
-    _reckoned: Vec<Task<()>>,
+    _reckoned: Task<()>,
     _released: Subscription,
 }
 
@@ -129,7 +130,7 @@ impl Compressing {
             reckoning: Default::default(),
             keys,
             _work: Task::ready(()),
-            _reckoned: Vec::new(),
+            _reckoned: Task::ready(()),
             // The window closed with the work under way, or with a sample being made.
             _released: cx.on_release(|this: &mut Self, _| {
                 this.stop.stop();
@@ -140,8 +141,10 @@ impl Compressing {
         asked
     }
 
-    /// Reckons what each quality would bring the clip to, all three together: a sample
-    /// of the clip compressed, a few seconds' work each. Not while a game is being
+    /// Reckons what each quality would bring the clip to: a sample of the clip
+    /// compressed, a few seconds' work each. The quality picked goes first and alone,
+    /// then the others together, each shown as it lands: samples made at once share the
+    /// graphics card's encoder and all land late together. Not while a game is being
     /// played, which the graphics card is then left to: the box says no size to come
     /// until the game is closed.
     fn reckon(&mut self, cx: &mut Context<Self>) {
@@ -150,22 +153,42 @@ impl Compressing {
         }
         self.guesses = [Guess::Reckoning; 3];
         self.reckoning = Default::default();
-        self._reckoned = (0..QUALITIES.len())
-            .map(|at| {
-                let (path, stop) = (self.clip.path.clone(), self.reckoning[at].clone());
-                let guess =
-                    cx.background_spawn(
-                        async move { compress::estimate(&path, QUALITIES[at], &stop) },
-                    );
-                cx.spawn(async move |this, cx| {
-                    let guess = guess.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.guesses[at] = guess.map_or(Guess::Unknown, Guess::About);
-                        cx.notify();
-                    });
-                })
-            })
-            .collect();
+        let (first, rest) = reckoned_in_turn(self.quality);
+        let first_guess = self.sample(first, cx);
+        self._reckoned = cx.spawn(async move |this, cx| {
+            let guess = first_guess.await;
+            let Ok(rest) = this.update(cx, |this, cx| {
+                this.reckoned(first, guess, cx);
+                rest.map(|at| (at, this.sample(at, cx)))
+            }) else {
+                return;
+            };
+            let mut landing: FuturesUnordered<_> = rest
+                .into_iter()
+                .map(|(at, guess)| async move { (at, guess.await) })
+                .collect();
+            while let Some((at, guess)) = landing.next().await {
+                if this
+                    .update(cx, |this, cx| this.reckoned(at, guess, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Compresses a sample for the quality at `at` in `QUALITIES`, off the window's
+    /// thread.
+    fn sample(&self, at: usize, cx: &mut Context<Self>) -> Task<Option<u64>> {
+        let (path, stop) = (self.clip.path.clone(), self.reckoning[at].clone());
+        cx.background_spawn(async move { compress::estimate(&path, QUALITIES[at], &stop) })
+    }
+
+    /// What the quality at `at` in `QUALITIES` was reckoned to bring the clip to.
+    fn reckoned(&mut self, at: usize, guess: Option<u64>, cx: &mut Context<Self>) {
+        self.guesses[at] = guess.map_or(Guess::Unknown, Guess::About);
+        cx.notify();
     }
 
     /// What is picked: the next box opens on it.
@@ -515,6 +538,17 @@ impl Compressing {
     }
 }
 
+/// The order the qualities are reckoned in, as places in `QUALITIES`: the one picked
+/// first, then the other two together.
+fn reckoned_in_turn(picked: Quality) -> (usize, [usize; 2]) {
+    let first = QUALITIES
+        .iter()
+        .position(|quality| *quality == picked)
+        .unwrap_or(0);
+    let mut rest = (0..QUALITIES.len()).filter(|at| *at != first);
+    (first, [rest.next().unwrap_or(0), rest.next().unwrap_or(0)])
+}
+
 /// A size written large, with a word under it saying which size it is.
 fn figure(size: String, colour: Rgba, under: &'static str) -> gpui::Div {
     div()
@@ -653,6 +687,13 @@ impl Render for Compressing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_quality_picked_is_reckoned_first_and_the_others_after() {
+        assert_eq!(reckoned_in_turn(Quality::Same), (0, [1, 2]));
+        assert_eq!(reckoned_in_turn(Quality::Smaller), (1, [0, 2]));
+        assert_eq!(reckoned_in_turn(Quality::Smallest), (2, [0, 1]));
+    }
 
     #[test]
     fn the_bar_never_says_it_is_done_before_it_is() {
