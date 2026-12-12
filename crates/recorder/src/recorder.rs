@@ -445,6 +445,10 @@ mod tests {
     windows_core::link!("kernel32.dll" "system" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut MemoryCounters, size: u32) -> BOOL);
 
     /// What this process holds: private bytes and GPU memory in MB, and open handles.
+    ///
+    /// The GPU memory is Direct3D's own count. The `GPU Process Memory` counter is no use
+    /// here: it goes up by a picture each time capture starts and stays up, with nothing
+    /// held (`docs/benchmarks.md`).
     fn held(adapter: &IDXGIAdapter3) -> (f64, f64, u32) {
         const MB: f64 = 1024.0 * 1024.0;
         unsafe {
