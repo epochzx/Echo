@@ -129,7 +129,8 @@ pub fn write(in_front: bool, recorder: bool) {
 
 /// One opening as a line: when, who asked, then each step in milliseconds from when the
 /// process was made. What the tray icon timed comes before that and reads as negative, as
-/// does the last key or mouse button or move before a viewer started some other way.
+/// does the last key or mouse button or move before the program's first line: the click
+/// that asked for the viewer, so how long it was until the recorder or Explorer acted.
 fn line(
     when: &str,
     asked: Option<AskedAt>,
@@ -141,22 +142,28 @@ fn line(
 ) -> String {
     let from_made = |at: u64| (at as i64 - made as i64) / 1000;
     let mut parts = vec![when.to_owned()];
-    parts.push(match (asked, input) {
-        (Some(asked), _) => {
-            let before = |what: &str, at: Option<u64>| {
-                at.map(|at| format!("{what} {}, ", from_made(at)))
-                    .unwrap_or_default()
-            };
-            format!(
-                "tray: {}{}chosen {}, started {}",
-                before("hovered", asked.hovered),
-                before("pressed", asked.pressed),
-                from_made(asked.chosen),
-                from_made(asked.started)
-            )
-        }
-        (None, Some(input)) => format!("not from the tray: last input {}", from_made(input)),
-        (None, None) => "not from the tray".to_owned(),
+    let before = |what: &str, at: Option<u64>| {
+        at.map(|at| format!("{what} {}, ", from_made(at)))
+            .unwrap_or_default()
+    };
+    let input = input
+        .map(|input| format!("last input {}", from_made(input)))
+        .unwrap_or_default();
+    parts.push(match asked {
+        Some(asked) => format!(
+            "tray: {}{}{}chosen {}, started {}",
+            before("hovered", asked.hovered),
+            if input.is_empty() {
+                String::new()
+            } else {
+                format!("{input}, ")
+            },
+            before("pressed", asked.pressed),
+            from_made(asked.chosen),
+            from_made(asked.started)
+        ),
+        None if input.is_empty() => "not from the tray".to_owned(),
+        None => format!("not from the tray: {input}"),
     });
     parts.push(
         steps
@@ -204,8 +211,8 @@ mod tests {
             started: MADE - 2_049_000,
         };
         let steps = [("main", MADE + 21_400), ("frame", MADE + 262_900)];
-        // The last input is not told of a viewer the tray started: the click is.
-        let input = Some(MADE - 2_055_000);
+        // The click itself, before the recorder was told of it.
+        let input = Some(MADE - 2_145_000);
         assert_eq!(
             line(
                 "2026-12-12 21:04:07",
@@ -216,8 +223,8 @@ mod tests {
                 true,
                 true
             ),
-            "2026-12-12 21:04:07 | tray: hovered -2900, pressed -2140, chosen -2050, \
-             started -2049 | main 21, frame 262 | in front | recorder running"
+            "2026-12-12 21:04:07 | tray: hovered -2900, last input -2145, pressed -2140, \
+             chosen -2050, started -2049 | main 21, frame 262 | in front | recorder running"
         );
     }
 
