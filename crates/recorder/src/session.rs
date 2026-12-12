@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 use echo_core::library::unfinished;
 use echo_core::mp4::{self, Bookmark};
 use echo_core::tracks;
+use echo_core::writer::{add_copied, mp4_writer};
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample, IMFSinkWriter};
 use windows::core::Result;
 
 use crate::aac::FRAME_TIME;
 use crate::buffer::{Frame, Tap};
-use crate::clip::{mp4_writer, stamped};
+use crate::clip::stamped;
 use crate::clock::SECOND;
 use crate::com::{Agile, enter_apartment};
 
@@ -341,12 +342,7 @@ impl Writer {
             let picture = (self.picture)()?;
             let mut indexes = Vec::with_capacity(1 + self.sound.len());
             for stream in std::iter::once(&picture).chain(self.sound.iter().map(|sound| &sound.0)) {
-                unsafe {
-                    let index = writer.AddStream(stream)?;
-                    // Input type equal to the stream type means "already encoded, copy it".
-                    writer.SetInputMediaType(index, stream, None)?;
-                    indexes.push(index);
-                }
+                indexes.push(add_copied(&writer, stream)?);
             }
             unsafe { writer.BeginWriting()? };
             Ok((writer, indexes))
@@ -389,9 +385,7 @@ impl Writer {
 
         let partial = self.partial();
         // The file is whole and plays either way, so neither failure here is a failed save.
-        if let Err(e) = tracks::play_first_sound_track_only(&partial) {
-            eprintln!("every sound track is marked to play at once: {e}");
-        }
+        tracks::settle(&partial);
         let length = reach[PICTURE] - start;
         let bookmarks: Vec<Bookmark> = self
             .bookmarks

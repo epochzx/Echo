@@ -13,13 +13,12 @@ use std::time::Duration;
 use echo_core::library::{ClipTime, Library, unfinished};
 use echo_core::mp4::{Bookmark, Muted};
 use echo_core::tracks;
+use echo_core::writer::{add_copied, mp4_writer};
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
-    MF_MT_MAJOR_TYPE, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ANY_STREAM,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
-    MFCreateAttributes, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown,
-    MFStartup, MFTranscodeContainerType_MPEG4,
+    IMFMediaType, IMFSample, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER, MF_MT_MAJOR_TYPE,
+    MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_VERSION, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL,
+    MFSampleExtension_CleanPoint, MFSampleExtension_DecodeTimestamp, MFShutdown, MFStartup,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -64,10 +63,7 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     let cut = cut.inspect_err(|_| {
         let _ = fs::remove_file(into);
     })?;
-    // The clip is whole and plays either way, so a failure here is not a failed cut.
-    if let Err(e) = tracks::play_first_sound_track_only(into) {
-        eprintln!("every sound track is marked to play at once: {e}");
-    }
+    tracks::settle(into);
     // What the gallery shows a cut clip by.
     if let Err(e) = echo_core::mp4::mark_trimmed(into) {
         eprintln!("the clip is not marked as trimmed: {e}");
@@ -250,17 +246,14 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
         let from = keyframe_before(&reader, picture as u32, start)?;
         seek(&reader, from)?;
 
-        let writer = writer(into)?;
+        let writer = mp4_writer(into)?;
         // The reader lists a file's tracks last first, and the writer lays the sound tracks
         // down in the order they are added. Added as listed, a cut's sound came out the
         // other way round: the microphone first, which is then the one that plays. So
         // they are added in the file's order.
         let mut outputs = vec![0; tracks.len()];
         for (track, kind) in tracks.iter().enumerate().rev() {
-            let output = writer.AddStream(kind)?;
-            // Input type equal to the stream type means "already encoded, copy it".
-            writer.SetInputMediaType(output, kind, None)?;
-            outputs[track] = output;
+            outputs[track] = add_copied(&writer, kind)?;
         }
         writer.BeginWriting()?;
 
@@ -320,19 +313,6 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
             start: time(from),
             length: time(length),
         })
-    }
-}
-
-/// A writer of MP4 at `path`, whatever the path ends in.
-unsafe fn writer(path: &Path) -> windows::core::Result<IMFSinkWriter> {
-    unsafe {
-        let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 2)?;
-        let attributes = attributes.expect("MFCreateAttributes succeeded without attributes");
-        attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        // Throttling paces writes for live capture; these frames already exist.
-        attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attributes)
     }
 }
 

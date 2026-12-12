@@ -4,14 +4,13 @@
 use std::path::Path;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFSinkWriter, MF_SINK_WRITER_DISABLE_THROTTLING,
-    MF_TRANSCODE_CONTAINERTYPE, MFCreateAttributes, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
+    IMFMediaType, IMFSample, MFCreateSample, MFSampleExtension_CleanPoint,
 };
-use windows::core::{HSTRING, Result};
+use windows::core::Result;
 
 use echo_core::library::unfinished;
 use echo_core::tracks;
+use echo_core::writer::{add_copied, mp4_writer};
 
 use crate::buffer::Frame;
 use crate::com::Agile;
@@ -23,22 +22,6 @@ pub struct Stream<'a> {
     pub frames: &'a [Frame<Agile<IMFSample>>],
     /// How long the final frame lasts, which no later frame can tell us.
     pub last_duration: i64,
-}
-
-/// A writer of an MP4 at `path`, whatever the file is called, for frames that are already
-/// compressed. Streams are added to it, then `BeginWriting`.
-pub fn mp4_writer(path: &Path) -> Result<IMFSinkWriter> {
-    unsafe {
-        let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 2)?;
-        let attributes = attributes.expect("MFCreateAttributes succeeded without attributes");
-        // The extension is not .mp4 while writing, so the container is named outright.
-        attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        // Throttling holds a writer back to the pace of a live source; these frames
-        // already exist, or arrive at their own pace.
-        attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attributes)
-    }
 }
 
 /// A sample for a file, made from a buffered frame: at `time` in the file, lasting
@@ -85,10 +68,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
         let writer = mp4_writer(&partial)?;
         let mut indexes = Vec::with_capacity(streams.len());
         for stream in streams {
-            let index = writer.AddStream(stream.media)?;
-            // Input type equal to the stream type means "already encoded, copy it".
-            writer.SetInputMediaType(index, stream.media, None)?;
-            indexes.push(index);
+            indexes.push(add_copied(&writer, stream.media)?);
         }
         writer.BeginWriting()?;
 
@@ -108,10 +88,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
     }
-    // The clip is whole and plays either way, so a failure here is not a failed save.
-    if let Err(e) = tracks::play_first_sound_track_only(&partial) {
-        eprintln!("every sound track is marked to play at once: {e}");
-    }
+    tracks::settle(&partial);
     std::fs::rename(&partial, path).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
         windows::core::Error::from(e)

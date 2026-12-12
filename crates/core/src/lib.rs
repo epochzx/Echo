@@ -11,3 +11,4 @@ pub mod library;
 pub mod mp4;
 pub mod sound;
 pub mod tracks;
+pub mod writer;

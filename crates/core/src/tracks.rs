@@ -8,6 +8,14 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
+/// As `play_first_sound_track_only`, of a file just written: it is whole and plays
+/// either way, so a failure is said and is not a failure of whatever wrote the file.
+pub fn settle(path: &Path) {
+    if let Err(e) = play_first_sound_track_only(path) {
+        eprintln!("every sound track is marked to play at once: {e}");
+    }
+}
+
 /// Marks every sound track after the first as off by default.
 pub fn play_first_sound_track_only(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;

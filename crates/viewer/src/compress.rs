@@ -776,9 +776,7 @@ pub fn worth_it(was: u64, is: u64) -> bool {
 fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>) {
     // Read now, not when the work began: the player may have written a mute meanwhile.
     let about = mp4::about(clip);
-    if let Err(e) = tracks::play_first_sound_track_only(made) {
-        eprintln!("every sound track is marked to play at once: {e}");
-    }
+    tracks::settle(made);
     if about.trimmed
         && let Err(e) = mp4::mark_trimmed(made)
     {
