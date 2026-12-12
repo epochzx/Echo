@@ -346,13 +346,14 @@ impl Whole {
     /// Told which game is being played now. True if that is another game than before, or
     /// no game where there was one: a file under way was that one's, and ends. A game that
     /// starts being played is recorded whole when `auto` says every game is, and when it
-    /// takes over from a game that was being: the recording switches games with the
-    /// recorder, into a file of the new game's own.
-    fn played(&mut self, game: Option<u32>, auto: bool) -> bool {
+    /// takes over from a game that was being and is still open (`left_open`): the
+    /// recording switches games with the recorder, into a file of the new game's own. A
+    /// game that closed took its recording with it.
+    fn played(&mut self, game: Option<u32>, auto: bool, left_open: bool) -> bool {
         if game == self.game {
             return false;
         }
-        let carried = self.wanted && self.game.is_some();
+        let carried = self.wanted && self.game.is_some() && left_open;
         self.game = game;
         self.wanted = game.is_some() && (auto || carried);
         true
@@ -388,7 +389,8 @@ impl Session {
     ) -> windows::core::Result<bool> {
         let aimed = self.aim(watch, config, anew);
         let game = watch.game().map(|game| game.process);
-        if self.whole.played(game, config.recording.auto)
+        let left_open = self.whole.game.is_some_and(|left| watch.is_open(left));
+        if self.whole.played(game, config.recording.auto, left_open)
             && let Some((recorder, _)) = &mut self.running
         {
             // The recording may be the same one, with another game or none in it now
@@ -679,49 +681,64 @@ mod tests {
     fn every_game_is_recorded_whole_only_when_the_settings_say_so() {
         let mut whole = Whole::default();
         // No game yet, then one: recorded from when it starts being played.
-        assert!(!whole.played(None, true));
-        assert!(whole.played(Some(7), true));
+        assert!(!whole.played(None, true, false));
+        assert!(whole.played(Some(7), true, false));
         assert!(whole.wanted);
         // The same game a second later changes nothing, whatever the setting is now.
-        assert!(!whole.played(Some(7), false));
+        assert!(!whole.played(Some(7), false, true));
         assert!(whole.wanted);
         // It closes: its file ends, and nothing is recorded with no game.
-        assert!(whole.played(None, true));
+        assert!(whole.played(None, true, false));
         assert!(!whole.wanted);
         // With the setting off a game is not recorded until the key is pressed.
-        assert!(whole.played(Some(8), false));
+        assert!(whole.played(Some(8), false, false));
         assert!(!whole.wanted);
     }
 
     #[test]
     fn the_record_key_starts_a_file_and_ends_it() {
         let mut whole = Whole::default();
-        whole.played(Some(7), false);
+        whole.played(Some(7), false, false);
         whole.pressed(false);
         assert!(whole.wanted);
         whole.pressed(true);
         assert!(!whole.wanted);
         // A game recorded by the setting is stopped by the key, and stays stopped.
-        whole.played(Some(8), true);
+        whole.played(Some(8), true, true);
         whole.pressed(true);
         assert!(!whole.wanted);
-        assert!(!whole.played(Some(8), true));
+        assert!(!whole.played(Some(8), true, true));
         assert!(!whole.wanted);
-        // Another game being played is another session, in a file of its own: the
-        // recording goes over to it, and ends when no game is played.
+    }
+
+    #[test]
+    fn a_recording_goes_over_to_a_game_that_takes_over() {
+        let mut whole = Whole::default();
+        whole.played(Some(7), false, false);
         whole.pressed(false);
-        assert!(whole.played(Some(9), false));
+        // Another game takes over from the one recorded, which is still open: it is
+        // another session, in a file of its own, and the recording goes over to it.
+        assert!(whole.played(Some(8), false, true));
         assert!(whole.wanted);
-        assert!(whole.played(None, false));
+        // The game recorded closes with another still open, which is then the game
+        // played: the recording has ended with its game.
+        assert!(whole.played(Some(9), false, false));
         assert!(!whole.wanted);
-        // One that was not being recorded leaves the next unrecorded too, and a recording
-        // of no game (the whole display, by the key) is not taken into a game.
-        assert!(whole.played(Some(10), false));
-        assert!(whole.played(Some(11), false));
-        assert!(!whole.wanted);
-        whole.played(None, false);
+        // Unless every game is recorded, as any that starts being played is.
         whole.pressed(false);
-        assert!(whole.played(Some(12), false));
+        assert!(whole.played(Some(10), true, false));
+        assert!(whole.wanted);
+        // It ends when no game is played, whatever is still open.
+        assert!(whole.played(None, true, true));
+        assert!(!whole.wanted);
+        // A game that was not being recorded leaves the next unrecorded too, and a
+        // recording of no game (the whole display, by the key) is not taken into a game.
+        assert!(whole.played(Some(11), false, false));
+        assert!(whole.played(Some(12), false, true));
+        assert!(!whole.wanted);
+        whole.played(None, false, true);
+        whole.pressed(false);
+        assert!(whole.played(Some(13), false, false));
         assert!(!whole.wanted);
     }
 

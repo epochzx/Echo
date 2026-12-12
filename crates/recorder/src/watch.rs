@@ -104,6 +104,11 @@ impl Watch {
         self.open.game()
     }
 
+    /// Whether the game with this process is still open, played or not.
+    pub fn is_open(&self, process: u32) -> bool {
+        self.open.games.iter().any(|game| game.process == process)
+    }
+
     /// The open games as the viewer offers them, `most` at most: see [`Open::listed`].
     pub fn listed(&self, most: usize) -> Vec<&Game> {
         self.open.listed(most)
