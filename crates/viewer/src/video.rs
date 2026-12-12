@@ -8,6 +8,9 @@ use std::path::Path;
 
 use futures::channel::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+};
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
     IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
@@ -52,6 +55,9 @@ pub struct Video {
     window: HWND,
     /// Where the window was last put: left, top, width, height.
     placed: Cell<(i32, i32, i32, i32)>,
+    /// The part of the parent window the picture is left out of, if any: left, top,
+    /// right, bottom.
+    hole: Cell<Option<(i32, i32, i32, i32)>>,
     closed: Cell<bool>,
 }
 
@@ -123,6 +129,7 @@ impl Video {
                     engine,
                     window,
                     placed: Cell::new((0, 0, 0, 0)),
+                    hole: Cell::new(None),
                     closed: Cell::new(false),
                 }),
                 Err(e) => {
@@ -168,6 +175,40 @@ impl Video {
                     };
                     let _ = engine.UpdateVideoStream(None, Some(&whole), None);
                 }
+            }
+            // A hole is kept where it is in the parent, wherever the picture has moved.
+            if self.hole.get().is_some() {
+                self.shape();
+            }
+        }
+    }
+
+    /// Leaves the picture out of one part of the parent window (left, top, right and
+    /// bottom, in the screen's own pixels), so that what the viewer draws there shows
+    /// through: a menu that hangs over the picture. `None` makes the picture whole again.
+    /// The picture goes on showing everywhere else.
+    pub fn cut(&self, hole: Option<(i32, i32, i32, i32)>) {
+        if self.hole.replace(hole) != hole {
+            self.shape();
+        }
+    }
+
+    /// Gives the picture's window its shape: all of it, or all but the hole.
+    fn shape(&self) {
+        let placed = self.placed.get();
+        let hole = self.hole.get().and_then(|hole| hole_in(placed, hole));
+        unsafe {
+            let Some((left, top, right, bottom)) = hole else {
+                let _ = SetWindowRgn(self.window, None, true);
+                return;
+            };
+            let shape = CreateRectRgn(0, 0, placed.2, placed.3);
+            let out = CreateRectRgn(left, top, right, bottom);
+            CombineRgn(Some(shape), Some(shape), Some(out), RGN_DIFF);
+            let _ = DeleteObject(out.into());
+            // Windows keeps a shape it has taken; one it refused is still ours.
+            if SetWindowRgn(self.window, Some(shape), true) == 0 {
+                let _ = DeleteObject(shape.into());
             }
         }
     }
@@ -309,6 +350,24 @@ impl Drop for Video {
     }
 }
 
+/// The part of a picture that a hole in its parent window takes out of it, as left, top,
+/// right and bottom from the picture's own corner. `placed` is the picture's left, top,
+/// width and height in the parent, `hole` the hole's left, top, right and bottom there.
+/// `None` where the hole misses the picture.
+fn hole_in(
+    placed: (i32, i32, i32, i32),
+    hole: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (left, top, width, height) = placed;
+    let cut = (
+        (hole.0 - left).max(0),
+        (hole.1 - top).max(0),
+        (hole.2 - left).min(width),
+        (hole.3 - top).min(height),
+    );
+    (cut.0 < cut.2 && cut.1 < cut.3).then_some(cut)
+}
+
 /// The window the engine paints in, inside `parent`, with no size yet. It paints nothing
 /// of its own: the viewer draws the black around and under it.
 unsafe fn picture_window(parent: HWND) -> Result<HWND> {
@@ -362,6 +421,27 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 
     use super::*;
+
+    #[test]
+    fn a_hole_is_cut_where_it_lies_over_the_picture() {
+        // The picture at 100, 50 in the window, 800 wide and 450 high.
+        let placed = (100, 50, 800, 450);
+        // Wholly inside it.
+        assert_eq!(
+            hole_in(placed, (300, 100, 500, 200)),
+            Some((200, 50, 400, 150))
+        );
+        // Hanging over its top right corner: only what lies on the picture.
+        assert_eq!(
+            hole_in(placed, (700, 20, 950, 130)),
+            Some((600, 0, 800, 80))
+        );
+        // Beside it, above it, or touching its edge: nothing to cut.
+        assert_eq!(hole_in(placed, (910, 100, 990, 200)), None);
+        assert_eq!(hole_in(placed, (300, 0, 500, 50)), None);
+        // A picture not yet placed has no size.
+        assert_eq!(hole_in((0, 0, 0, 0), (300, 100, 500, 200)), None);
+    }
 
     /// Changes which sound track plays while a clip plays, and prints what the engine
     /// does about it: where play is, what it reports and which tracks are on.

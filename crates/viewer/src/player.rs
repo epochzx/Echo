@@ -173,7 +173,7 @@ pub struct Player {
     deleting: bool,
     /// The picture is off the window, for something of the window's own to show there.
     covered: bool,
-    /// The clip's menu is open, which takes the picture off the window too.
+    /// The clip's menu is open, and shows through a hole cut in the picture.
     menu: bool,
     /// Where the button that opens the menu is on the window.
     menu_button: Rc<Cell<Bounds<Pixels>>>,
@@ -314,7 +314,7 @@ impl Player {
             });
         match opened {
             Ok(video) => {
-                if self.covered || self.menu {
+                if self.covered {
                     video.show(false);
                 }
                 self.video = Some(Rc::new(video));
@@ -614,20 +614,21 @@ impl Player {
         self.show_picture();
     }
 
-    /// Has the picture on the window unless something of the window's own shows where it
-    /// is: a list of the top bar's, or the clip's menu.
+    /// Has the picture on the window unless a list of the top bar's shows where it is.
     fn show_picture(&self) {
         if let Some(video) = &self.video {
-            video.show(!(self.covered || self.menu));
+            video.show(!self.covered);
         }
     }
 
     /// Opens the clip's menu, or closes it. ⚠️ It hangs over the picture, which is a
-    /// window of its own over anything drawn here, so the picture is off the window while
-    /// the menu is open. The clip goes on playing.
+    /// window of its own over anything drawn here: while the menu is open the picture has
+    /// a hole the menu's size cut in it (`menu_list`), and is made whole again here.
     fn show_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         self.menu = open;
-        self.show_picture();
+        if !open && let Some(video) = &self.video {
+            video.cut(None);
+        }
         cx.notify();
     }
 
@@ -975,23 +976,45 @@ impl Player {
     fn menu_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = self.menu_button.get();
         let button_place = self.menu_button.clone();
+        let video = self.video.clone();
         deferred(
             anchored()
                 .anchor(Anchor::TopRight)
                 .position(point(button.right(), button.bottom() + px(4.)))
                 .snap_to_window()
                 .child(
-                    clip_menu(cx.listener(|this, action: &ClipAction, window, cx| {
-                        this.asked(*action, window, cx);
-                    }))
-                    .on_mouse_down_out(cx.listener(
-                        move |this, event: &MouseDownEvent, _, cx| {
-                            // A press on the button closes the menu itself.
-                            if !button_place.get().contains(&event.position) {
-                                this.show_menu(false, cx);
-                            }
-                        },
-                    )),
+                    // A box the menu's own size, with nothing round it to measure past.
+                    div()
+                        .relative()
+                        .child(
+                            clip_menu(cx.listener(|this, action: &ClipAction, window, cx| {
+                                this.asked(*action, window, cx);
+                            }))
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    // A press on the button closes the menu itself.
+                                    if !button_place.get().contains(&event.position) {
+                                        this.show_menu(false, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        // The picture is a window over this one, so the menu shows only
+                        // through a hole cut in it: where the menu has come to lie.
+                        .child(
+                            canvas(
+                                move |bounds, window, _| {
+                                    if let Some(video) = &video {
+                                        video.cut(Some(in_pixels(bounds, window.scale_factor())));
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
                 ),
         )
         .with_priority(1)
@@ -1488,6 +1511,17 @@ pub fn own_window(window: &Window) -> Option<HWND> {
     }
 }
 
+/// A box drawn in the window as left, top, right and bottom in the screen's own pixels,
+/// taking in every pixel the box touches.
+fn in_pixels(space: Bounds<Pixels>, scale: f32) -> (i32, i32, i32, i32) {
+    (
+        (f32::from(space.left()) * scale).floor() as i32,
+        (f32::from(space.top()) * scale).floor() as i32,
+        (f32::from(space.right()) * scale).ceil() as i32,
+        (f32::from(space.bottom()) * scale).ceil() as i32,
+    )
+}
+
 /// The largest box of the picture's shape inside `space`, in the middle of it, as left,
 /// top, width and height in the screen's own pixels.
 fn fitted(space: Bounds<Pixels>, picture: (u32, u32), scale: f32) -> (i32, i32, i32, i32) {
@@ -1650,6 +1684,14 @@ mod tests {
     }
 
     #[test]
+    fn a_box_in_the_screens_pixels_takes_in_every_pixel_it_touches() {
+        let space = Bounds::new(point(px(10.), px(20.)), size(px(210.), px(106.)));
+        assert_eq!(in_pixels(space, 1.), (10, 20, 220, 126));
+        // At 125% its edges fall inside pixels: 12.5 to 275, 25 to 157.5.
+        assert_eq!(in_pixels(space, 1.25), (12, 25, 275, 158));
+    }
+
+    #[test]
     fn a_press_takes_the_handle_it_is_on_or_moves_play() {
         // Handles' inner edges at 100 and 300: the start handle lies left of 100, the end
         // handle right of 300.
@@ -1682,13 +1724,16 @@ mod tests {
 
     #[test]
     fn a_file_is_free_once_nothing_holds_it_open() {
-        let file = std::env::temp_dir().join("replay-free-test.txt");
+        // Named for this run: two runs at once would hold each other's file.
+        let file =
+            std::env::temp_dir().join(format!("replay-free-test-{}.txt", std::process::id()));
         std::fs::write(&file, "a test file from Replay, safe to delete").unwrap();
-        let wait = Duration::from_millis(1);
+        let wait = Duration::from_millis(5);
         let held = std::fs::File::open(&file).unwrap();
         assert!(!free(&file, 3, wait));
         drop(held);
-        assert!(free(&file, 3, wait));
+        // Given a second: a virus scanner may be reading a file this new.
+        assert!(free(&file, 200, wait));
         std::fs::remove_file(&file).unwrap();
         // One that is not there is not waited for.
         assert!(!free(&file, 1000, Duration::from_secs(1)));
