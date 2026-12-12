@@ -29,8 +29,9 @@ const UPGRADES: &[Upgrade] = &[];
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The layout the file is written in ([`LAYOUT`]), so that a newer Echo can bring an
-    /// older file up to date. Not a setting. A file without it is layout 1.
-    #[serde(default = "first_layout")]
+    /// older file up to date. Not a setting. A file without it is layout 1, and layout 1
+    /// is written without it: a recorder from before there was a version rejects the key.
+    #[serde(default = "first_layout", skip_serializing_if = "is_first_layout")]
     pub version: u32,
     /// Root of the clip library. See [`crate::library::Library`] for what goes under it.
     pub library_dir: PathBuf,
@@ -557,6 +558,10 @@ fn first_layout() -> u32 {
     1
 }
 
+fn is_first_layout(layout: &u32) -> bool {
+    *layout == first_layout()
+}
+
 fn home_dir() -> PathBuf {
     env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -568,9 +573,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_saved_file_says_its_layout() {
-        let text = toml::to_string(&Config::default()).unwrap();
-        assert!(text.starts_with(&format!("version = {LAYOUT}\n")), "{text}");
+    fn a_saved_file_says_its_layout_from_the_second() {
+        let saved = |version| {
+            toml::to_string(&Config {
+                version,
+                ..Config::default()
+            })
+            .unwrap()
+        };
+        assert!(!saved(1).contains("version"), "{}", saved(1));
+        assert!(saved(2).starts_with("version = 2\n"), "{}", saved(2));
         assert_eq!(Config::parse("").unwrap().version, LAYOUT);
     }
 
