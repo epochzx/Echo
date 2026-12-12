@@ -33,8 +33,8 @@ fn threads() -> usize {
     (at_once / 2).clamp(1, MOST_THREADS)
 }
 
-/// Stops the pictures being made, and lets go of the clip's file, when dropped. The one
-/// being made at that moment is finished first.
+/// Stops the pictures being made, and lets go of the clip's file, when dropped. Each
+/// thread finishes the one it is making at that moment first.
 pub struct Making(Arc<AtomicBool>);
 
 impl Drop for Making {

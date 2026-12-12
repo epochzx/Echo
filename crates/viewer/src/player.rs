@@ -678,6 +678,8 @@ impl Player {
         let length = self.length.max(f64::MIN_POSITIVE);
         let along = |seconds: f64| relative((seconds / length).clamp(0., 1.) as f32);
         let dimmed = || div().absolute().h_full().bg(gpui::black().opacity(0.62));
+        let (from, to) = kept(self.start, self.end, self.length);
+        let (from, to, across) = (relative(from), relative(to), relative(to - from));
         let place = self.track.clone();
         div().px_4().pb_4().flex_none().child(
             div()
@@ -727,14 +729,14 @@ impl Player {
                                 )
                                 .child(self.pictures())
                                 // What is cut off at either end.
-                                .child(dimmed().left_0().w(along(self.start)))
-                                .child(dimmed().left(along(self.end)).right_0())
+                                .child(dimmed().left_0().w(from))
+                                .child(dimmed().left(to).right_0())
                                 // The part kept.
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(along(self.start))
-                                        .w(along(self.end - self.start))
+                                        .left(from)
+                                        .w(across)
                                         .h_full()
                                         .border_t_2()
                                         .border_b_2()
@@ -744,7 +746,7 @@ impl Player {
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(along(self.start))
+                                        .left(from)
                                         .ml(px(-GRIP))
                                         .w(px(GRIP))
                                         .h_full()
@@ -755,7 +757,7 @@ impl Player {
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(along(self.end))
+                                        .left(to)
                                         .w(px(GRIP))
                                         .h_full()
                                         .rounded_r_md()
@@ -847,6 +849,17 @@ fn grip_at(x: f32, start: f32, end: f32) -> Grip {
     }
 }
 
+/// Where along the bar the part kept starts and ends, each from 0 to 1. A clip whose
+/// length is not known yet is shown whole: its pictures come before the engine has
+/// loaded it, and must not come in dimmed.
+fn kept(start: f64, end: f64, length: f64) -> (f32, f32) {
+    if length <= 0. {
+        return (0., 1.);
+    }
+    let along = |seconds: f64| (seconds / length).clamp(0., 1.) as f32;
+    (along(start), along(end))
+}
+
 /// The times marked along a bar for a clip of `length` seconds: at most ten or so, at a
 /// round number of seconds apart, none so near the end that its label would run off.
 fn ticks(length: f64) -> Vec<f64> {
@@ -933,6 +946,14 @@ mod tests {
         // Close together, the nearer handle is the one taken.
         assert_eq!(grip_at(101., 100., 104.), Grip::Start);
         assert_eq!(grip_at(103.5, 100., 104.), Grip::End);
+    }
+
+    #[test]
+    fn a_clip_not_loaded_yet_is_shown_whole() {
+        assert_eq!(kept(0., 0., 0.), (0., 1.));
+        assert_eq!(kept(0., 30., 30.), (0., 1.));
+        assert_eq!(kept(7.5, 22.5, 30.), (0.25, 0.75));
+        assert_eq!(kept(-1., 40., 30.), (0., 1.));
     }
 
     #[test]
