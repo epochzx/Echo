@@ -19,6 +19,7 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     pub sounds: Sounds,
     pub system: System,
+    pub games: Games,
 }
 
 /// How the app starts and ends. Whether Windows starts it as the user signs in is not
@@ -177,6 +178,15 @@ pub struct Sounds {
     pub volume: u32,
 }
 
+/// Which programs the recorder does not take for games.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Games {
+    /// The games that are never the game played, each by its title or by its program's
+    /// file name without `.exe`. See [`crate::games::excluded`].
+    pub excluded: Vec<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -187,6 +197,7 @@ impl Default for Config {
             hotkeys: Hotkeys::default(),
             sounds: Sounds::default(),
             system: System::default(),
+            games: Games::default(),
         }
     }
 }
@@ -580,6 +591,24 @@ mod tests {
         assert!(text.contains("[system]"), "{text}");
         // Starting with Windows is not the file's to say.
         assert!(Config::parse("[system]\nstartup = true\n").is_err());
+    }
+
+    #[test]
+    fn no_game_is_excluded_until_one_is_named() {
+        assert!(Config::default().games.excluded.is_empty());
+        // A file written before games could be excluded still reads.
+        let old = Config::parse("[audio]\nmic = false\n").unwrap();
+        assert!(old.games.excluded.is_empty());
+        let named =
+            Config::parse("[games]\nexcluded = [\"Mini Metro\", \"Call of Duty: Black Ops 7\"]\n")
+                .unwrap();
+        assert_eq!(
+            named.games.excluded,
+            ["Mini Metro", "Call of Duty: Black Ops 7"]
+        );
+        let text = toml::to_string(&named).unwrap();
+        assert_eq!(Config::parse(&text).unwrap(), named);
+        assert!(Config::parse("[games]\nexclude = []\n").is_err());
     }
 
     #[test]

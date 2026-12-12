@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, Games};
 
 /// A mutex the one running recorder holds for as long as it lives.
 pub const INSTANCE: &str = "Local\\Replay.Recorder";
@@ -82,6 +82,8 @@ pub struct Status {
     #[serde(default)]
     pub art: String,
     /// The settings in use. They differ from the file's until the recorder reloads.
+    /// ⚠️ Without the games excluded ([`Status::settings`]): a list of any length would
+    /// not fit the note's memory.
     pub config: Config,
     /// The games that are open, the one being played first: what [`SWITCH`] can choose
     /// between. One for each title, and only those with a window to record.
@@ -97,6 +99,15 @@ pub struct OpenGame {
 }
 
 impl Status {
+    /// The settings as the note carries them: all but the list of games excluded, which
+    /// has no end and which nothing reads from the note.
+    pub fn settings(config: &Config) -> Config {
+        Config {
+            games: Games::default(),
+            ..config.clone()
+        }
+    }
+
     /// The text kept in shared memory. `None` if it would not fit.
     pub fn encode(&self) -> Option<Vec<u8>> {
         let text = toml::to_string(self).ok()?.into_bytes();
@@ -185,6 +196,17 @@ mod tests {
             ],
         };
         assert!(status.encode().is_some());
+    }
+
+    #[test]
+    fn the_note_leaves_out_the_games_excluded() {
+        let mut config = Config::default();
+        config.capture.fps = 30;
+        config.games.excluded = vec!["x".repeat(500); 100];
+        let carried = Status::settings(&config);
+        assert!(carried.games.excluded.is_empty());
+        assert_eq!(carried.capture, config.capture);
+        assert_eq!(carried.library_dir, config.library_dir);
     }
 
     #[test]

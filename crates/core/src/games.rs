@@ -8,6 +8,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::library::folder_name;
+
 /// The games Steam has installed, by the folder each lives in.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SteamGames {
@@ -203,6 +205,23 @@ pub fn in_a_games_folder(program: &Path) -> bool {
     let program = comparable(program);
     GAME_FOLDERS.iter().any(|folder| program.contains(folder))
         && !NOT_GAMES.iter().any(|folder| program.contains(folder))
+}
+
+/// Whether the settings exclude a program: one of `excluded` names it, by its title or by
+/// its file name without `.exe`. Names are compared as the folders clips are filed in and
+/// with capitals ignored, so a game is excluded by its title ("Call of Duty: Black Ops 7")
+/// and by the name of its folder of clips ("Call of Duty Black Ops 7") alike.
+pub fn excluded(excluded: &[String], title: &str, file: &str) -> bool {
+    let file = file.to_lowercase();
+    excluded
+        .iter()
+        .any(|name| same(name, title) || name.to_lowercase() == file)
+}
+
+/// Whether two names are one game's: the same once each is spelled as its folder of clips
+/// is, with capitals ignored.
+pub fn same(one: &str, other: &str) -> bool {
+    folder_name(one).to_lowercase() == folder_name(other).to_lowercase()
 }
 
 /// A path in the one spelling two paths to the same place share: lower case, backslashes,
@@ -453,6 +472,24 @@ mod tests {
         ] {
             assert!(!in_a_games_folder(Path::new(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_game_is_excluded_by_its_title_its_folder_or_its_file() {
+        let list = [
+            "Mini Metro".to_owned(),
+            "Call of Duty Black Ops 7".to_owned(),
+            "robloxplayerbeta".to_owned(),
+        ];
+        assert!(excluded(&list, "Mini Metro", "MiniMetro"));
+        assert!(excluded(&list, "mini metro", "MiniMetro"));
+        // Named as its folder of clips is, which has lost what Windows forbids in a name.
+        assert!(excluded(&list, "Call of Duty: Black Ops 7", "cod"));
+        // Named by its program's file.
+        assert!(excluded(&list, "Roblox", "RobloxPlayerBeta"));
+        assert!(!excluded(&list, "Battlefield 6", "bf6"));
+        assert!(!excluded(&list, "Mini Metro 2", "MiniMetro2"));
+        assert!(!excluded(&[], "Mini Metro", "MiniMetro"));
     }
 
     #[test]

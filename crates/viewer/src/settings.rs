@@ -12,7 +12,9 @@ use gpui::{
 };
 use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
 use replay_core::displays::{self, Display};
+use replay_core::games;
 use replay_core::hotkey::Hotkey;
+use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
 
 use crate::widgets::{button, choice, icon, key_cap, toggle};
@@ -87,6 +89,8 @@ enum List {
     Monitor,
     Output,
     Input,
+    /// Not a setting picked but the games that can be added to those excluded.
+    Exclude,
 }
 
 /// One line of such a list: how it reads, whether it is the one picked, and what picking
@@ -116,17 +120,21 @@ pub struct Settings {
     /// last opened: the ones that play, and the ones that record.
     outputs: Devices,
     inputs: Devices,
+    /// The games that can be excluded, as last read: the ones open now, the one played
+    /// first, and the ones with a folder of clips.
+    games: (Vec<String>, Vec<String>),
     /// The list that is dropped down.
     listing: Option<List>,
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
-    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 3],
+    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 4],
     /// Whether Windows starts the viewer as the user signs in, as Windows' own list of
     /// what it starts had it when the settings were last shown. Not in the settings file.
     startup: bool,
     /// Why the last change was not saved.
     problem: Option<SharedString>,
     _devices: Task<()>,
+    _games: Task<()>,
 }
 
 /// The settings file was written.
@@ -153,6 +161,7 @@ impl Settings {
             displays: displays::connected(),
             outputs: Devices::default(),
             inputs: Devices::default(),
+            games: Default::default(),
             // `REPLAY_SHOW=monitors` opens with that list already down, for a look.
             listing: [
                 ("monitors", List::Monitor),
@@ -165,9 +174,28 @@ impl Settings {
             startup: system::starts_with_windows(),
             problem: None,
             _devices: Task::ready(()),
+            _games: Task::ready(()),
         };
         settings.read_devices(cx);
+        settings.read_games(cx);
         settings
+    }
+
+    /// Finds the games that can be excluded, off the window's thread: the clip folder's
+    /// disk may be asleep. The list shows what it knew until the answer comes.
+    fn read_games(&mut self, cx: &mut Context<Self>) {
+        let library = Library::new(&self.draft.library_dir);
+        self._games = cx.spawn(async move |this, cx| {
+            let known = cx
+                .background_spawn(async move { (open_games(), library.games()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.games != known {
+                    this.games = known;
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// The page is about to be shown: what it says of Windows may be out of date. The
@@ -213,6 +241,7 @@ impl Settings {
         match self.listing {
             Some(List::Monitor) => self.displays = displays::connected(),
             Some(List::Output | List::Input) => self.read_devices(cx),
+            Some(List::Exclude) => self.read_games(cx),
             None => {}
         }
         cx.notify();
@@ -804,6 +833,35 @@ impl Settings {
         )
     }
 
+    /// The games that are never taken for games: a list of the ones that can be added to
+    /// them. The ones excluded follow it, a row each ([`excluded_row`]).
+    fn exclude_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (open, filed) = &self.games;
+        let mut lines: Vec<Line> = excludable(open, filed, &self.draft.games.excluded)
+            .into_iter()
+            .map(|game| {
+                let label: SharedString = game.clone().into();
+                let set: Rc<dyn Fn(&mut Config)> = Rc::new(move |draft| {
+                    let excluded = &mut draft.games.excluded;
+                    if !excluded.iter().any(|known| games::same(known, &game)) {
+                        excluded.push(game.clone());
+                    }
+                });
+                (label, false, set)
+            })
+            .collect();
+        if lines.is_empty() {
+            // Picking it changes nothing, so nothing is saved.
+            lines.push(("No games to add".into(), false, Rc::new(|_| {})));
+        }
+        row(
+            "Excluded games",
+            "Never detected as games. Hybrid and Entire screen still capture your screen \
+             while one is open",
+            self.list(List::Exclude, "Add a game".to_owned(), lines, cx),
+        )
+    }
+
     /// One of the sounds the recorder plays, and whether it does. `flip` turns it on or
     /// off in the settings.
     fn sound_row(
@@ -874,6 +932,14 @@ impl Render for Settings {
         let switch = self.draft.recording.switch;
         let sounds = self.draft.sounds;
         let system = self.draft.system;
+        let excluded: Vec<gpui::Div> = self
+            .draft
+            .games
+            .excluded
+            .iter()
+            .enumerate()
+            .map(|(place, game)| excluded_row(place, game, cx))
+            .collect();
         // A list that is down before its button has ever been drawn has nowhere to hang
         // from yet: drawn again next frame, it has.
         if self
@@ -993,6 +1059,11 @@ impl Render for Settings {
                                     )),
                             )
                             .child(
+                                section("Games")
+                                    .child(self.exclude_row(cx))
+                                    .children(excluded),
+                            )
+                            .child(
                                 section("Video")
                                     .child(self.resolution_row(cx))
                                     .child(self.frame_rate_row(cx))
@@ -1105,6 +1176,60 @@ fn bitrate_at(along: f32) -> u32 {
     BITRATE_LEAST + (along * steps as f32).round() as u32 * BITRATE_STEP
 }
 
+/// The titles of the games the running recorder says are open, the one played first.
+fn open_games() -> Vec<String> {
+    link::look().flatten().map_or_else(Vec::new, |status| {
+        status.games.into_iter().map(|game| game.title).collect()
+    })
+}
+
+/// The games that can be added to those excluded: the ones open now, then every game
+/// with a folder of clips. None twice, none that is excluded already, and not the
+/// desktop, which clips of the whole display are filed under and which is no game.
+fn excludable(open: &[String], filed: &[String], excluded: &[String]) -> Vec<String> {
+    let mut offered: Vec<String> = Vec::new();
+    for game in open.iter().chain(filed) {
+        let known = offered
+            .iter()
+            .chain(excluded)
+            .any(|known| games::same(known, game));
+        if !known && !games::same(game, "Desktop") {
+            offered.push(game.clone());
+        }
+    }
+    offered
+}
+
+/// One of the games excluded, and the button that has it be a game again.
+fn excluded_row(place: usize, game: &str, cx: &mut Context<Settings>) -> gpui::Div {
+    let name: SharedString = game.to_owned().into();
+    let game = game.to_owned();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .text_color(theme::muted())
+                .truncate()
+                .child(name),
+        )
+        .child(
+            button(("excluded", place), "Remove", false).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let game = game.clone();
+                    this.change(cx, move |draft| {
+                        draft.games.excluded.retain(|excluded| *excluded != game);
+                    });
+                },
+            )),
+        )
+}
+
 /// A titled block of settings.
 fn section(title: &'static str) -> gpui::Div {
     div()
@@ -1186,6 +1311,36 @@ mod tests {
         assert!(hotkey_from(false, false, false, false, "backspace").is_none());
         assert!(hotkey_from(true, false, false, false, "control").is_none());
         assert!(hotkey_from(false, false, false, false, "").is_none());
+    }
+
+    #[test]
+    fn the_games_to_exclude_are_the_open_ones_then_the_ones_with_clips() {
+        let named = |games: &[&str]| -> Vec<String> {
+            games.iter().map(|game| (*game).to_owned()).collect()
+        };
+        let open = named(&["Call of Duty: Black Ops 7", "Mini Metro"]);
+        // A game's folder of clips has lost what Windows forbids in a name.
+        let filed = named(&[
+            "Battlefield 6",
+            "Call of Duty Black Ops 7",
+            "Desktop",
+            "Wardogs",
+        ]);
+        assert_eq!(
+            excludable(&open, &filed, &[]),
+            [
+                "Call of Duty: Black Ops 7",
+                "Mini Metro",
+                "Battlefield 6",
+                "Wardogs"
+            ]
+        );
+        // One excluded already is not offered again, however it is spelled.
+        assert_eq!(
+            excludable(&open, &filed, &named(&["mini metro", "Wardogs"])),
+            ["Call of Duty: Black Ops 7", "Battlefield 6"]
+        );
+        assert!(excludable(&[], &named(&["Desktop"]), &[]).is_empty());
     }
 
     #[test]

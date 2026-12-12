@@ -9,6 +9,9 @@
 //! being played is the one whose window was last in front. One picked in the viewer is
 //! played instead, whichever is in front, until another is picked or it ends. With the
 //! settings saying not to switch games, the one being played stays so until it ends.
+//!
+//! A game the settings exclude is no game at all: it is never the game played and never
+//! among the open ones, like any other program that is not a game.
 
 use std::cell::OnceCell;
 use std::path::PathBuf;
@@ -28,6 +31,8 @@ pub struct Watch {
     front: Option<Seen>,
     open: Open,
     also: Option<String>,
+    /// The games the settings exclude, as the settings name them.
+    excluded: Vec<String>,
 }
 
 /// The games that are open, and which of them is being played.
@@ -52,6 +57,9 @@ struct Seen {
     title: String,
     /// The viewer or the recorder, which are never the game.
     ours: bool,
+    /// One the settings exclude, which is never the game either, however it fills the
+    /// display.
+    excluded: bool,
     game: bool,
     logo: Vec<PathBuf>,
     art: Option<PathBuf>,
@@ -96,7 +104,22 @@ impl Watch {
             front: None,
             open: Open::default(),
             also: std::env::var(ALSO_A_GAME).ok(),
+            excluded: Vec::new(),
         }
+    }
+
+    /// Has these games, and no others, be excluded, as the settings say. One of them that
+    /// is open is let go of at once, played or not; one no longer among them is a game
+    /// again when it is next looked at in front. True if that let go of a game.
+    pub fn exclude(&mut self, games: &[String]) -> bool {
+        if self.excluded == games {
+            return false;
+        }
+        self.excluded = games.to_vec();
+        // The program in front is looked up only when another comes to the front, and
+        // what it was taken for may no longer hold.
+        self.front = None;
+        self.open.shut_out(games)
     }
 
     /// The game being played.
@@ -144,6 +167,7 @@ impl Watch {
                 }
                 if let Some(seen) = &mut self.front
                     && !seen.ours
+                    && !seen.excluded
                 {
                     // A game from no shop we know is known by filling the display, which
                     // it may only do a moment after its window first appears.
@@ -183,11 +207,13 @@ impl Watch {
             .also
             .as_deref()
             .is_some_and(|also| also.eq_ignore_ascii_case(&file));
+        let excluded = games::excluded(&self.excluded, &titled.title, &file);
         Some(Seen {
             process,
             title: titled.title,
             ours,
-            game: (titled.game || also) && !ours,
+            excluded,
+            game: (titled.game || also) && !ours && !excluded,
             logo: titled.logo,
             art: titled.art,
             file,
@@ -292,6 +318,22 @@ impl Open {
         }
         self.games
             .retain(|game| game.window.is_some() || running(game));
+        self.settle();
+    }
+
+    /// Lets go of the open games the settings exclude, as [`Self::tidy`] does of ones
+    /// that have ended. True if there was one.
+    fn shut_out(&mut self, excluded: &[String]) -> bool {
+        let open = self.games.len();
+        self.games
+            .retain(|game| !games::excluded(excluded, &game.title, &game.file));
+        self.settle();
+        self.games.len() != open
+    }
+
+    /// With games let go of: a pick ends with the game picked, and when the game played
+    /// has gone the one last in front of those left is played.
+    fn settle(&mut self) {
         if self
             .picked
             .is_some_and(|picked| self.games.iter().all(|game| game.process != picked))
@@ -316,6 +358,7 @@ mod tests {
             file: title.to_owned(),
             title: title.to_owned(),
             ours: false,
+            excluded: false,
             game: true,
             logo: Vec::new(),
             art: None,
@@ -439,6 +482,28 @@ mod tests {
         assert_eq!(played(&open), Some("Beta"));
         assert_eq!(open.games.len(), 1);
         open.tidy(|_| false, |_, _| false);
+        assert_eq!(open, Open::default());
+    }
+
+    #[test]
+    fn a_game_excluded_while_open_is_let_go_of() {
+        let named = |games: &[&str]| -> Vec<String> {
+            games.iter().map(|game| (*game).to_owned()).collect()
+        };
+        // The one played: the one last in front of those left is played in its place.
+        let mut open = three();
+        assert!(open.shut_out(&named(&["gamma"])));
+        assert_eq!(played(&open), Some("Beta"));
+        assert_eq!(open.games.len(), 2);
+        // One that is not played is only let go of, and one that is not open changes
+        // nothing.
+        assert!(open.shut_out(&named(&["Alpha", "Delta"])));
+        assert_eq!(played(&open), Some("Beta"));
+        assert!(!open.shut_out(&named(&["Alpha", "Delta"])));
+        // A pick ends with the game picked, and the last game leaves none played.
+        open.play(2);
+        assert_eq!(open.picked, Some(2));
+        assert!(open.shut_out(&named(&["Beta"])));
         assert_eq!(open, Open::default());
     }
 

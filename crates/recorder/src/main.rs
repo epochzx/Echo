@@ -118,6 +118,7 @@ fn record() -> Result<(), Box<dyn Error>> {
     announce(&config, &library);
     let mut watch = Watch::new();
     watch.hold(!config.recording.switch);
+    watch.exclude(&config.games.excluded);
     watch.look();
     let mut session = Session::default();
     if let Err(e) = session.follow(&watch, &config, &library, false) {
@@ -202,6 +203,10 @@ fn record() -> Result<(), Box<dyn Error>> {
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
                 watch.hold(!config.recording.switch);
+                // A game excluded is let go of at once, and one no longer excluded is seen
+                // now if it is the one in front.
+                watch.exclude(&config.games.excluded);
+                watch.look();
                 // A recording under way starts over with the new settings before the old
                 // one stops, so settings that cannot be recorded with leave it running.
                 if let Err(e) = session.follow(&watch, &config, &library, anew) {
@@ -284,6 +289,12 @@ fn announce(config: &Config, library: &Library) {
     }
     if !config.recording.switch {
         println!("the game recorded stays the same one until it ends, whichever is in front");
+    }
+    if !config.games.excluded.is_empty() {
+        println!(
+            "never taken for a game: {}",
+            config.games.excluded.join(", ")
+        );
     }
     println!(
         "{}",
@@ -551,7 +562,7 @@ impl Session {
                 .map(|file| file.to_string_lossy().into_owned())
                 .filter(|file| file.chars().count() <= PICTURE_PATH)
                 .unwrap_or_default(),
-            config: config.clone(),
+            config: Status::settings(config),
             games: watch
                 .listed(GAMES_LISTED)
                 .into_iter()

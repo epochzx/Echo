@@ -49,6 +49,17 @@ impl Library {
         self.thumbnails_dir().join(name)
     }
 
+    /// Every game with a folder of clips, by the alphabet, as its folder names it. Read
+    /// from the one folder that holds them, with no look inside any.
+    pub fn games(&self) -> Vec<String> {
+        let mut games: Vec<String> = entries(&self.games_dir())
+            .filter(|game| game.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|game| game.file_name().to_string_lossy().into_owned())
+            .collect();
+        games.sort_by_key(|game| game.to_lowercase());
+        games
+    }
+
     /// Every clip in the library, newest first. Read from the folders alone, without
     /// opening a clip, so a large library lists at once. No library yet gives no clips.
     pub fn clips(&self) -> Vec<ClipFile> {
@@ -217,6 +228,8 @@ mod tests {
         assert_eq!((clips[0].path.as_path(), clips[0].size), (new.as_path(), 3));
         assert_eq!(clips[0].game, "Beta Game");
         assert_eq!((clips[1].path.as_path(), clips[1].size), (old.as_path(), 5));
+        // Its games are the folders, and not the file that lies among them.
+        assert_eq!(library.games(), ["Alpha", "Beta Game"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
