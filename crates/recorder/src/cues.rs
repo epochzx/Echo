@@ -1,8 +1,8 @@
 //! The sounds the recorder plays to say what it has just done: a clip was saved, a
 //! recording started, a recording ended.
 //!
-//! Each is two brisk tones around one shared note, made here from sine waves, so there
-//! is no sound file to ship and how loud they are is decided when they are made.
+//! Each is two brisk tones rising a fourth, made here from sine waves, so there is no
+//! sound file to ship and how loud they are is decided when they are made.
 //! Windows plays them, on its default playback device, from memory this module keeps for
 //! as long as the recorder runs.
 
@@ -96,7 +96,7 @@ impl Cue {
     /// Each is two brisk tones rising a fourth, the same figure at three heights, each
     /// starting on the note the one below it ends on: a recording ending lowest, a clip
     /// saved in the middle, a recording starting highest. All three are the user's
-    /// picks, as heard.
+    /// picks.
     fn sound(self) -> Sound {
         const SAVED: &[Note] = &pair(HOME, ABOVE);
         const STARTED: &[Note] = &pair(ABOVE, TOP);
@@ -384,8 +384,9 @@ mod tests {
             assert_eq!(first.at, 0.);
             assert!(second.at >= 0.08, "{cue:?}");
             // Each starts clearly and is 20 dB down within a fifth of a second: one that
-            // swelled in and held was "too soft and mushy" and "harsh on the ears". How
-            // high it goes is not what was harsh: the user picked one that tops 1000 Hz.
+            // swelled in and held was "too soft and mushy" and "harsh on the ears". No
+            // height is held to: the user picked one that tops 1000 Hz. Whether height
+            // added to that harshness is not known.
             for tone in sound.notes {
                 assert!(tone.attack <= 0.01, "{cue:?} swells in");
                 assert!(tone.ring * 2.3 < 0.2, "{cue:?} holds on");
@@ -400,7 +401,7 @@ mod tests {
             // How these differ from the first set ("too arcade-y, too bubbly"), which was
             // bare tones, a quick fifth up for a clip: a note with a clear start carries
             // overtones, and no two notes are a fifth apart unless they swell in. The
-            // user has heard these three and picked them.
+            // user has picked these three.
             for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
                 let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
                 assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
