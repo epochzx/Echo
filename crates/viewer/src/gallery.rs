@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -58,6 +58,9 @@ pub struct Gallery {
     game: Option<String>,
     sort: Sort,
     selected: HashSet<PathBuf>,
+    /// The clip a click last selected, where a Shift click's run of clips starts. Only
+    /// good while it is still selected and shown, which is checked when it is used.
+    anchor: Option<PathBuf>,
     /// The toolbar list that is dropped down.
     choosing: Option<Choosing>,
     /// Where the toolbar's two list buttons are, so a press on one is not taken for a
@@ -191,6 +194,7 @@ impl Gallery {
             game: None,
             sort: Sort::default(),
             selected: HashSet::new(),
+            anchor: None,
             choosing: None,
             choosers: Default::default(),
             days: Vec::new(),
@@ -321,9 +325,21 @@ impl Gallery {
         cx.notify();
     }
 
-    fn toggle(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
-        if !self.selected.remove(&clip) {
-            self.selected.insert(clip);
+    /// Takes a click on a clip's circle: selects the clip, or lets it go. With Shift held
+    /// (`extend`) it selects every clip from the one last selected to this one instead.
+    fn toggle(&mut self, clip: PathBuf, extend: bool, cx: &mut Context<Self>) {
+        let run = self
+            .anchor
+            .as_ref()
+            .filter(|anchor| extend && self.selected.contains(*anchor))
+            .and_then(|anchor| between(&self.clips, anchor, &clip));
+        if let Some(run) = run {
+            self.selected
+                .extend(self.clips[run].iter().map(|clip| clip.path.clone()));
+            self.anchor = Some(clip);
+        } else if !self.selected.remove(&clip) {
+            self.selected.insert(clip.clone());
+            self.anchor = Some(clip);
         }
         cx.notify();
     }
@@ -788,10 +804,10 @@ impl Gallery {
                                     .opacity(0.)
                                     .group_hover(hovered, |style| style.opacity(1.))
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                 // The click is the circle's alone: it does not open the clip.
                                 cx.stop_propagation();
-                                this.toggle(for_circle.clone(), cx);
+                                this.toggle(for_circle.clone(), event.modifiers().shift, cx);
                             })),
                     ),
             )
@@ -1082,6 +1098,14 @@ fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
         all if all == clips.len() => Picked::All,
         _ => Picked::Some,
     }
+}
+
+/// Where the run of clips from one to another sits among `clips`, both ends included,
+/// whichever of the two comes first. `None` if either is not among them.
+fn between(clips: &[ClipFile], one: &Path, other: &Path) -> Option<RangeInclusive<usize>> {
+    let at = |path: &Path| clips.iter().position(|clip| clip.path == path);
+    let (one, other) = (at(one)?, at(other)?);
+    Some(one.min(other)..=one.max(other))
 }
 
 /// The circle that selects a clip or a day's clips: `width` across, an outline in `rim`,
@@ -1447,6 +1471,27 @@ mod tests {
         assert_eq!(picked(&day, &selected(&["b.mp4"])), Picked::Some);
         assert_eq!(picked(&day, &selected(&["a.mp4", "b.mp4"])), Picked::All);
         assert_eq!(picked(&[], &selected(&["a.mp4"])), Picked::None);
+    }
+
+    #[test]
+    fn a_run_of_clips_holds_both_ends_whichever_comes_first() {
+        let clips: Vec<ClipFile> = ["a.mp4", "b.mp4", "c.mp4", "d.mp4"]
+            .into_iter()
+            .map(|name| ClipFile {
+                path: PathBuf::from(name),
+                game: "Game".to_owned(),
+                size: 1,
+                saved: SystemTime::UNIX_EPOCH,
+            })
+            .collect();
+        let run = |one: &str, other: &str| between(&clips, Path::new(one), Path::new(other));
+        assert_eq!(run("b.mp4", "d.mp4"), Some(1..=3));
+        assert_eq!(run("d.mp4", "b.mp4"), Some(1..=3));
+        assert_eq!(run("a.mp4", "d.mp4"), Some(0..=3));
+        assert_eq!(run("c.mp4", "c.mp4"), Some(2..=2));
+        assert_eq!(run("elsewhere.mp4", "c.mp4"), None);
+        assert_eq!(run("c.mp4", "elsewhere.mp4"), None);
+        assert_eq!(between(&[], Path::new("a.mp4"), Path::new("a.mp4")), None);
     }
 
     #[test]
