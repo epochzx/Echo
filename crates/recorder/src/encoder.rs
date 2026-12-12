@@ -7,7 +7,7 @@
 //! are only converted when the encoder can take them and nothing queues up behind it.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -23,8 +23,9 @@ use windows::core::{GUID, Interface, PWSTR, Result};
 use crate::com::{Agile, enter_apartment};
 use crate::gpu::Gpu;
 
-/// A keyframe this often. A clip can only start on a keyframe, so this is also how far past
-/// its nominal length a clip can run.
+/// A keyframe this often, by the clock: the frame that ends this long after the last
+/// keyframe began is made one, however few frames came between. A clip can only start on a
+/// keyframe, so this is also how far past its nominal length a clip can run.
 pub const KEYFRAME_SECONDS: u32 = 1;
 
 /// Textures the encoder may hold at once before frames are dropped.
@@ -51,9 +52,20 @@ pub struct Encoded {
 
 pub struct Encoder {
     transform: Agile<IMFTransform>,
+    /// The transform's settings, through which a keyframe is asked for. None where a
+    /// driver offers none.
+    codec: Option<Agile<ICodecAPI>>,
     allocator: Agile<IMFVideoSampleAllocatorEx>,
     /// Input requests the transform has raised and nobody has answered yet.
     credits: AtomicU32,
+    fps: u32,
+    /// The time of the last frame a keyframe was asked for with, and of the last keyframe
+    /// to come out. The later of the two is where the last keyframe is: output trails
+    /// input, and the encoder makes keyframes of its own. `i64::MIN` before the first.
+    asked: AtomicI64,
+    seen: AtomicI64,
+    /// The driver has refused a request for a keyframe, and is not asked again.
+    refused: AtomicBool,
     name: String,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -79,7 +91,8 @@ impl Encoder {
             let input = video_type(&MFVideoFormat_NV12, &settings)?;
             transform.SetInputType(0, &input, 0)?;
 
-            tune(&transform, &settings);
+            let codec = transform.cast::<ICodecAPI>().ok();
+            tune(codec.as_ref(), &settings);
 
             let mut raw = std::ptr::null_mut();
             MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
@@ -100,8 +113,13 @@ impl Encoder {
 
             let encoder = Arc::new(Self {
                 transform: Agile(transform),
+                codec: codec.map(Agile),
                 allocator: Agile(allocator),
                 credits: AtomicU32::new(0),
+                fps: settings.fps,
+                asked: AtomicI64::new(i64::MIN),
+                seen: AtomicI64::new(i64::MIN),
+                refused: AtomicBool::new(false),
                 name,
                 thread: Mutex::new(None),
             });
@@ -151,12 +169,47 @@ impl Encoder {
         unsafe {
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
+            let last = self
+                .asked
+                .load(Ordering::Acquire)
+                .max(self.seen.load(Ordering::Acquire));
+            if keyframe_due(last, time, duration, self.fps) {
+                self.ask_for_keyframe(time);
+            }
             // Spend the credit first: the transform may raise its next request before
             // ProcessInput returns.
             let _ = self
                 .credits
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
             self.transform.0.ProcessInput(0, sample, 0)
+        }
+    }
+
+    /// Has the next frame submitted, the one stamped `time`, made a keyframe. The encoder
+    /// counts frames to its own next keyframe from there. A driver that refuses is asked
+    /// once: its keyframes then come by its count of frames alone, further apart than
+    /// `KEYFRAME_SECONDS` whenever frames are missed.
+    fn ask_for_keyframe(&self, time: i64) {
+        let Some(codec) = &self.codec else {
+            return;
+        };
+        if self.refused.load(Ordering::Acquire) {
+            return;
+        }
+        let asked = unsafe {
+            codec
+                .0
+                .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
+        };
+        match asked {
+            Ok(()) => self.asked.store(time, Ordering::Release),
+            Err(e) => {
+                self.refused.store(true, Ordering::Release);
+                eprintln!(
+                    "encoder: a keyframe cannot be asked for, so they come every {} frames: {e}",
+                    self.fps * KEYFRAME_SECONDS
+                );
+            }
         }
     }
 
@@ -260,14 +313,28 @@ impl Encoder {
             let Some(sample) = sample else {
                 return Ok(None);
             };
+            let time = sample.GetSampleTime()?;
+            let keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            if keyframe {
+                self.seen.fetch_max(time, Ordering::AcqRel);
+            }
             Ok(Some(Encoded {
-                time: sample.GetSampleTime()?,
-                keyframe: sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0,
+                time,
+                keyframe,
                 bytes: sample.GetTotalLength()?,
                 sample: Agile(sample),
             }))
         }
     }
+}
+
+/// Whether the frame at `time`, lasting `duration`, is to be a keyframe: it ends
+/// `KEYFRAME_SECONDS` or more after the last keyframe, at `last`, began. That time is
+/// counted as its frames at the full rate, as the stamps are, so that 60 frames a second
+/// come to a keyframe every 59 and a missed frame at the mark still leaves the two a
+/// second apart.
+fn keyframe_due(last: i64, time: i64, duration: i64, fps: u32) -> bool {
+    (time + duration).saturating_sub(last) >= duration * i64::from(fps * KEYFRAME_SECONDS)
 }
 
 fn subtype(codec: Codec) -> GUID {
@@ -307,8 +374,8 @@ unsafe fn video_type(format: &GUID, settings: &EncoderSettings) -> Result<IMFMed
 
 /// Rate control and frame structure. Each is a request a driver may refuse; a refusal
 /// leaves that encoder's default in place and is reported, not fatal.
-unsafe fn tune(transform: &IMFTransform, settings: &EncoderSettings) {
-    let Ok(api) = transform.cast::<ICodecAPI>() else {
+unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
+    let Some(api) = api else {
         eprintln!("encoder: no codec settings interface, using its defaults");
         return;
     };
@@ -326,6 +393,8 @@ unsafe fn tune(transform: &IMFTransform, settings: &EncoderSettings) {
             CODECAPI_AVEncCommonMeanBitRate,
             VARIANT::from(settings.bitrate),
         ),
+        // By the count of frames, which is the encoder's own way and only as long as
+        // `KEYFRAME_SECONDS` at the full rate. `submit` asks for the ones the clock wants.
         (
             "keyframe interval",
             CODECAPI_AVEncMPVGOPSize,
@@ -395,5 +464,150 @@ unsafe fn find_hardware_encoder(codec: Codec) -> Result<(IMFTransform, String)> 
                 Err(_) => "unnamed encoder".to_owned(),
             };
         Ok((activate.ActivateObject()?, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::clock::SECOND;
+
+    const FPS: u32 = 60;
+    const SLOT: i64 = SECOND / FPS as i64;
+
+    /// The slots the rule makes keyframes of, given the slots that hold a frame.
+    fn due(slots: &[i64]) -> Vec<i64> {
+        let mut last = i64::MIN;
+        slots
+            .iter()
+            .copied()
+            .filter(|slot| {
+                let due = keyframe_due(last, slot * SLOT, SLOT, FPS);
+                if due {
+                    last = slot * SLOT;
+                }
+                due
+            })
+            .collect()
+    }
+
+    /// The furthest apart two keyframes in a row are, in slots.
+    fn widest(keyframes: &[i64]) -> i64 {
+        keyframes
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Three frames in four, as a game drawing 45 a second leaves them.
+    fn three_in_four(slots: std::ops::Range<i64>) -> Vec<i64> {
+        slots.filter(|slot| slot % 4 != 3).collect()
+    }
+
+    #[test]
+    fn the_first_frame_is_a_keyframe() {
+        assert_eq!(due(&[7, 8, 9]), [7]);
+    }
+
+    #[test]
+    fn every_frame_there_gives_a_keyframe_just_under_a_second_apart() {
+        let slots: Vec<i64> = (0..240).collect();
+        assert_eq!(due(&slots), [0, 59, 118, 177, 236]);
+    }
+
+    #[test]
+    fn missed_frames_leave_keyframes_a_second_apart_not_a_count_of_frames() {
+        // By the count of frames these would be 80 slots apart, 1.33 s.
+        let keyframes = due(&three_in_four(0..600));
+        assert_eq!(&keyframes[..4], [0, 60, 120, 180]);
+        assert_eq!(widest(&keyframes), 60);
+    }
+
+    #[test]
+    fn a_hole_over_the_mark_puts_the_keyframe_on_the_first_frame_after_it() {
+        let slots: Vec<i64> = (0..200).filter(|slot| !(55..70).contains(slot)).collect();
+        assert_eq!(due(&slots), [0, 70, 129, 188]);
+    }
+
+    /// Gives the GPU's encoder a blank frame for each of `slots` and says which came out
+    /// as keyframes, and how many frames came out.
+    fn encoded(slots: &[i64]) -> (Vec<i64>, usize) {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let settings = EncoderSettings {
+            width: 1280,
+            height: 720,
+            fps: FPS,
+            bitrate: 20_000_000,
+            codec: Codec::H265,
+        };
+        let gpu = Gpu::new().unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let encoder = {
+            let out = Arc::clone(&out);
+            Encoder::start(&gpu, settings, move |frame| {
+                out.lock().unwrap().push((frame.time, frame.keyframe));
+            })
+            .unwrap()
+        };
+        assert!(
+            encoder.codec.is_some(),
+            "{} has no settings",
+            encoder.name()
+        );
+        for slot in slots {
+            let asked = Instant::now();
+            let sample = loop {
+                if encoder.wants_frame()
+                    && let Some((sample, _)) = encoder.allocate().unwrap()
+                {
+                    break sample;
+                }
+                assert!(
+                    asked.elapsed() < Duration::from_secs(5),
+                    "the encoder stopped taking frames at slot {slot}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            encoder.submit(&sample, slot * SLOT, SLOT).unwrap();
+        }
+        encoder.stop();
+        assert!(
+            !encoder.refused.load(Ordering::Acquire),
+            "{} would not be asked for a keyframe",
+            encoder.name()
+        );
+        let out = out.lock().unwrap();
+        let keyframes = out
+            .iter()
+            .filter(|(_, keyframe)| *keyframe)
+            .map(|(time, _)| time / SLOT)
+            .collect();
+        (keyframes, out.len())
+    }
+
+    /// The driver makes a keyframe of each frame it is asked to and of no other: one that
+    /// ignored the request, or went on counting frames from its own last keyframe, would
+    /// give others.
+    #[test]
+    #[ignore = "starts the GPU's encoder and gives it blank frames, for a few seconds"]
+    fn the_encoder_makes_keyframes_of_the_frames_asked_for() {
+        let every: Vec<i64> = (0..300).collect();
+        let mut fewer = three_in_four(0..600);
+        // A hitch over a mark, and one clear of any.
+        fewer.retain(|slot| !(176..185).contains(slot) && !(400..410).contains(slot));
+        for slots in [every, fewer] {
+            let (keyframes, frames) = encoded(&slots);
+            println!(
+                "{} frames in, {frames} out, keyframes at slots {keyframes:?}, {} apart at most",
+                slots.len(),
+                widest(&keyframes)
+            );
+            assert_eq!(frames, slots.len());
+            assert_eq!(keyframes, due(&slots));
+        }
     }
 }
