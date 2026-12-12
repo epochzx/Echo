@@ -65,8 +65,8 @@ pub struct Status {
     pub game: Option<u32>,
     /// The settings in use. They differ from the file's until the recorder reloads.
     pub config: Config,
-    /// Every game that is open, the one being played among them: what [`SWITCH`] can
-    /// choose between.
+    /// The games that are open, the one being played first: what [`SWITCH`] can choose
+    /// between. One for each title, and only those with a window to record.
     #[serde(default)]
     pub games: Vec<OpenGame>,
 }

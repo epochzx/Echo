@@ -355,10 +355,8 @@ impl Session {
             game: watch.game().map(|game| game.process),
             config: config.clone(),
             games: watch
-                .games()
-                .iter()
-                .rev()
-                .take(GAMES_LISTED)
+                .listed(GAMES_LISTED)
+                .into_iter()
                 .map(|game| OpenGame {
                     process: game.process,
                     title: game.title.clone(),

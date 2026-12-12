@@ -5,6 +5,7 @@
 //! handles to a protected game, and nothing here should ask for one. The title is then
 //! read from files on disk (Steam's records, the program file's own description).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
@@ -67,13 +68,24 @@ pub fn window_size(window: HWND) -> (i32, i32) {
     (place.right - place.left, place.bottom - place.top)
 }
 
-/// Whether a window noted earlier, by its number, still exists.
-pub fn is_window(window: isize) -> bool {
-    unsafe { IsWindow(Some(HWND(window as _))) }.as_bool()
+/// Whether a window noted earlier, by its number, still exists and is still that
+/// process's. While it is, the process is running.
+pub fn is_window_of(window: isize, process: u32) -> bool {
+    let window = HWND(window as _);
+    let mut owner = 0;
+    unsafe {
+        IsWindow(Some(window)).as_bool()
+            && GetWindowThreadProcessId(window, Some(&mut owner)) != 0
+            && owner == process
+    }
 }
 
 /// Where a process's program file is, or `None` if Windows will not say. Asked of Windows
 /// by process id, which needs no handle to the process.
+///
+/// ⚠️ No sign that the process is running: Windows goes on answering for one that has
+/// ended for as long as anything holds on to it, which a launcher, a shop or another
+/// clipper does for hours. [`running`] is what says so.
 pub fn path_of(process: u32) -> Option<PathBuf> {
     #[repr(C)]
     struct Text {
@@ -226,8 +238,6 @@ pub struct Titles {
 /// A program as a clip is filed: by title, and as a game or not.
 pub struct Titled {
     pub title: String,
-    /// Where its file is, when Windows would say.
-    pub path: Option<PathBuf>,
     /// Steam installed it, or it lives where another shop installs games. A game from
     /// anywhere else is known only by its window filling the display.
     pub game: bool,
@@ -246,7 +256,6 @@ impl Titles {
         let Some(path) = path_of(process) else {
             return Titled {
                 title: games::title(None, None, None, file),
-                path: None,
                 game: false,
             };
         };
@@ -269,7 +278,6 @@ impl Titles {
                 file,
             ),
             game: steam.is_some() || games::in_a_games_folder(&path),
-            path: Some(path),
         }
     }
 }
@@ -288,58 +296,63 @@ fn in_a_steam_library(program: &Path) -> bool {
 /// A process's file name without `.exe`, or `None` if it has gone. This walks the whole
 /// process list, so it is asked only when the process in front has changed.
 pub fn name_of(process: u32) -> Option<String> {
+    let mut name = None;
+    each_process(|id, file| {
+        if id == process {
+            name = Some(file.to_owned());
+        }
+        name.is_none()
+    });
+    name
+}
+
+/// Every process now running, by its id, with its file name without `.exe`. A process
+/// that has ended is not among them, whoever still holds on to it. This walks the whole
+/// process list.
+pub fn running() -> HashMap<u32, String> {
+    let mut running = HashMap::new();
+    each_process(|id, file| {
+        running.insert(id, file.to_owned());
+        true
+    });
+    running
+}
+
+/// Walks Windows' list of the processes now running, giving each one's id and its file
+/// name without `.exe`, until `each` says to stop.
+fn each_process(mut each: impl FnMut(u32, &str) -> bool) {
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut name = None;
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            if entry.th32ProcessID == process {
-                let length = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let file = String::from_utf16_lossy(&entry.szExeFile[..length]);
-                let stem = file
-                    .rsplit_once('.')
-                    .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
-                    .map_or(file.as_str(), |(stem, _)| stem);
-                name = Some(stem.to_owned());
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let file = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            let stem = file
+                .rsplit_once('.')
+                .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+                .map_or(file.as_str(), |(stem, _)| stem);
+            if !each(entry.th32ProcessID, stem) {
                 break;
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
-        name
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every process id now running.
-    fn running() -> Vec<u32> {
-        let mut found = Vec::new();
-        unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
-            let mut entry = PROCESSENTRY32W {
-                dwSize: size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-            while more {
-                found.push(entry.th32ProcessID);
-                more = Process32NextW(snapshot, &mut entry).is_ok();
-            }
-            let _ = CloseHandle(snapshot);
-        }
-        found
-    }
 
     #[test]
     fn this_program_is_found_by_its_process_id() {
@@ -351,6 +364,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn this_program_is_among_those_running_and_one_that_ended_is_not() {
+        let here = std::env::current_exe().unwrap();
+        let file = here.file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(running().get(&std::process::id()), Some(&file));
+        assert_eq!(name_of(std::process::id()), Some(file));
+        // Held on to after it has ended, as a launcher holds on to its game: Windows
+        // still gives its path, and the list of what is running no longer has it.
+        let mut ended = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        ended.wait().unwrap();
+        assert!(path_of(ended.id()).is_some());
+        assert!(!running().contains_key(&ended.id()));
+        assert_eq!(name_of(ended.id()), None);
+    }
+
+    /// Prints the programs that have ended and that Windows still gives a path for, because
+    /// something holds on to them (a launcher, a shop, another clipper): why a path is no
+    /// sign that a program is running.
+    /// `cargo test -p replay-recorder ended_but_still_named -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "prints the programs that have ended on this PC"]
+    fn ended_but_still_named() {
+        let running = running();
+        for process in (4..100_000).step_by(4) {
+            if !running.contains_key(&process)
+                && let Some(path) = path_of(process)
+            {
+                println!("{process:6} {}", path.display());
+            }
+        }
+    }
+
     /// Prints what every running program would be called and whether it counts as a game:
     /// `cargo test -p replay-recorder every_running_program -- --ignored --nocapture`.
     #[test]
@@ -358,18 +406,14 @@ mod tests {
     fn every_running_program() {
         let mut titles = Titles::new();
         let mut lines = std::collections::BTreeSet::new();
-        for process in running() {
-            let Some(file) = name_of(process) else {
-                continue;
-            };
+        for (process, file) in running() {
             let titled = titles.of(process, &file);
             lines.insert(format!(
                 "{:5} {:34} {:34} {}",
                 if titled.game { "game" } else { "" },
                 file,
                 titled.title,
-                titled
-                    .path
+                path_of(process)
                     .map_or_else(|| "(no path)".to_owned(), |path| path.display().to_string()),
             ));
         }

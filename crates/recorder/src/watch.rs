@@ -9,7 +9,7 @@
 //! being played is the one whose window was last in front. One picked in the viewer is
 //! played instead, whichever is in front, until another is picked or it ends.
 
-use std::path::PathBuf;
+use std::cell::OnceCell;
 
 use replay_core::control::is_ours;
 use replay_core::games;
@@ -45,7 +45,6 @@ struct Seen {
     process: u32,
     file: String,
     title: String,
-    path: Option<PathBuf>,
     /// The viewer or the recorder, which are never the game.
     ours: bool,
     game: bool,
@@ -61,7 +60,6 @@ pub struct Game {
     pub window: Option<isize>,
     pub size: (i32, i32),
     file: String,
-    path: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -74,7 +72,6 @@ impl Game {
             window,
             size: (2560, 1440),
             file: title.to_owned(),
-            path: None,
         }
     }
 }
@@ -94,9 +91,9 @@ impl Watch {
         self.open.game()
     }
 
-    /// Every game that is open, the one last brought to the front at the end.
-    pub fn games(&self) -> &[Game] {
-        &self.open.games
+    /// The open games as the viewer offers them, `most` at most: see [`Open::listed`].
+    pub fn listed(&self, most: usize) -> Vec<&Game> {
+        self.open.listed(most)
     }
 
     /// Has the open game with this process be the one played, as picked in the viewer. It
@@ -140,7 +137,17 @@ impl Watch {
             }
             None => self.front = None,
         }
-        self.open.tidy(still_running, foreground::is_window);
+        // The list of what is running is walked only for a game whose window has gone.
+        let running = OnceCell::new();
+        self.open.tidy(
+            |game| {
+                running
+                    .get_or_init(foreground::running)
+                    .get(&game.process)
+                    .is_some_and(|file| *file == game.file)
+            },
+            foreground::is_window_of,
+        );
         self.open != before
     }
 
@@ -155,7 +162,6 @@ impl Watch {
         Some(Seen {
             process,
             title: titled.title,
-            path: titled.path,
             ours,
             game: (titled.game || also) && !ours,
             file,
@@ -167,6 +173,24 @@ impl Open {
     fn game(&self) -> Option<&Game> {
         let playing = self.playing?;
         self.games.iter().find(|game| game.process == playing)
+    }
+
+    /// The open games as the viewer offers them: the one played first, then the others
+    /// from the one last in front, `most` at most. A game with no window to record is
+    /// left out, and so is a second program of the same title (a game's launcher beside
+    /// the game), which nothing on a list would tell apart.
+    fn listed(&self, most: usize) -> Vec<&Game> {
+        let mut listed: Vec<&Game> = Vec::new();
+        for game in self.game().into_iter().chain(self.games.iter().rev()) {
+            let offered = game.window.is_some() || Some(game.process) == self.playing;
+            if listed.len() < most
+                && offered
+                && listed.iter().all(|known| known.title != game.title)
+            {
+                listed.push(game);
+            }
+        }
+        listed
     }
 
     /// Notes that the game `seen` has `window`, of this size, in front. The game in front
@@ -200,7 +224,6 @@ impl Open {
                 window: Some(window),
                 size,
                 file: seen.file.clone(),
-                path: seen.path.clone(),
             }),
         }
         if self.picked.is_none() {
@@ -220,16 +243,23 @@ impl Open {
         changed
     }
 
-    /// Lets go of the games that have ended and the windows that have closed. When the
+    /// Lets go of the windows that have closed and the games that have ended. When the
     /// game being played has ended, the one last in front of those still open is played,
     /// and a pick ends with the game picked.
-    fn tidy(&mut self, running: impl Fn(&Game) -> bool, is_window: impl Fn(isize) -> bool) {
-        self.games.retain(running);
+    ///
+    /// A game that still has its window is running, so `running` is asked only of one
+    /// whose window has gone. `is_window` is given a window and the process it was.
+    fn tidy(&mut self, running: impl Fn(&Game) -> bool, is_window: impl Fn(isize, u32) -> bool) {
         for game in &mut self.games {
-            if game.window.is_some_and(|window| !is_window(window)) {
+            if game
+                .window
+                .is_some_and(|window| !is_window(window, game.process))
+            {
                 game.window = None;
             }
         }
+        self.games
+            .retain(|game| game.window.is_some() || running(game));
         if self
             .picked
             .is_some_and(|picked| self.games.iter().all(|game| game.process != picked))
@@ -239,15 +269,6 @@ impl Open {
         if self.game().is_none() {
             self.playing = self.games.last().map(|game| game.process);
         }
-    }
-}
-
-/// Whether the game's process is still there. Asked by process id; a different program
-/// that has been given the same id since is not the game.
-fn still_running(game: &Game) -> bool {
-    match &game.path {
-        Some(path) => foreground::path_of(game.process).as_ref() == Some(path),
-        None => foreground::name_of(game.process).as_deref() == Some(game.file.as_str()),
     }
 }
 
@@ -262,7 +283,6 @@ mod tests {
             process,
             file: title.to_owned(),
             title: title.to_owned(),
-            path: None,
             ours: false,
             game: true,
         }
@@ -309,7 +329,7 @@ mod tests {
         // Their windows are still followed.
         open.front(&seen(2, "Beta"), 21, WHOLE);
         open.front(&seen(4, "Delta"), 40, WHOLE);
-        open.tidy(|_| true, |_| true);
+        open.tidy(|_| true, |_, _| true);
         assert_eq!(played(&open), Some("Alpha"));
         assert_eq!(open.games.len(), 4);
         assert_eq!(open.games[2].window, Some(21));
@@ -319,7 +339,7 @@ mod tests {
         assert_eq!(played(&open), Some("Beta"));
         // The pick ends with its game: the one last in front is played, and the game in
         // front is the game played again.
-        open.tidy(|game| game.process != 2, |_| true);
+        open.tidy(|_| false, |_, process| process != 2);
         assert_eq!(played(&open), Some("Alpha"));
         open.front(&seen(3, "Gamma"), 30, WHOLE);
         assert_eq!(played(&open), Some("Gamma"));
@@ -336,14 +356,70 @@ mod tests {
     #[test]
     fn when_the_game_played_ends_the_one_last_in_front_is_played() {
         let mut open = three();
-        open.tidy(|game| game.process != 3, |_| true);
+        open.tidy(|_| false, |_, process| process != 3);
         assert_eq!(played(&open), Some("Beta"));
         // One that ends while another is played is only let go of.
-        open.tidy(|game| game.process != 1, |_| true);
+        open.tidy(|_| false, |_, process| process != 1);
         assert_eq!(played(&open), Some("Beta"));
         assert_eq!(open.games.len(), 1);
-        open.tidy(|_| false, |_| true);
+        open.tidy(|_| false, |_, _| false);
         assert_eq!(open, Open::default());
+    }
+
+    #[test]
+    fn a_game_with_its_window_is_running_whatever_else_says() {
+        // Only a game whose window has gone is asked after, and one still running with no
+        // window is kept.
+        let mut open = three();
+        open.tidy(|_| false, |_, _| true);
+        assert_eq!(open.games.len(), 3);
+        open.tidy(|game| game.process == 3, |_, process| process == 1);
+        let left: Vec<(u32, Option<isize>)> = open
+            .games
+            .iter()
+            .map(|game| (game.process, game.window))
+            .collect();
+        assert_eq!(left, [(1, Some(10)), (3, None)]);
+        assert_eq!(played(&open), Some("Gamma"));
+    }
+
+    #[test]
+    fn the_games_offered_have_a_window_and_a_title_of_their_own() {
+        let titles = |open: &Open, most| -> Vec<(u32, String)> {
+            open.listed(most)
+                .into_iter()
+                .map(|game| (game.process, game.title.clone()))
+                .collect()
+        };
+        let named = |listed: &[(u32, &str)]| -> Vec<(u32, String)> {
+            listed
+                .iter()
+                .map(|(process, title)| (*process, (*title).to_owned()))
+                .collect()
+        };
+        // The one played first, then from the one last in front.
+        let mut open = three();
+        open.play(2);
+        assert_eq!(
+            titles(&open, 8),
+            named(&[(2, "Beta"), (3, "Gamma"), (1, "Alpha")])
+        );
+        assert_eq!(titles(&open, 2), named(&[(2, "Beta"), (3, "Gamma")]));
+        // A launcher beside its game is the same title: the one played is the one listed,
+        // and with neither played the one last in front.
+        open.front(&seen(4, "Beta"), 40, WHOLE);
+        assert_eq!(
+            titles(&open, 8),
+            named(&[(2, "Beta"), (3, "Gamma"), (1, "Alpha")])
+        );
+        open.play(1);
+        assert_eq!(
+            titles(&open, 8),
+            named(&[(1, "Alpha"), (4, "Beta"), (3, "Gamma")])
+        );
+        // One with no window is not offered, unless it is the one played.
+        open.tidy(|_| true, |_, process| process == 4);
+        assert_eq!(titles(&open, 8), named(&[(1, "Alpha"), (4, "Beta")]));
     }
 
     #[test]
@@ -355,7 +431,7 @@ mod tests {
         // A window about as big takes its place, and so does any once the game has none.
         open.front(&seen(1, "Alpha"), 12, (1920, 1080));
         assert_eq!(open.game().unwrap().window, Some(12));
-        open.tidy(|_| true, |window| window != 12);
+        open.tidy(|_| true, |window, _| window != 12);
         assert_eq!(open.game().unwrap().window, None);
         open.front(&seen(1, "Alpha"), 11, (640, 360));
         assert_eq!(open.game().unwrap().window, Some(11));
