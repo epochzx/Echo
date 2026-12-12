@@ -31,10 +31,17 @@ pub fn length(length: Duration) -> String {
     }
 }
 
-/// A moment in a clip, to the tenth of a second: `0:03.2`, `1:02.0`.
+/// A moment in a clip, to the tenth of a second: `0:03.2`, `1:02.0`, and `1:02:03.0` in
+/// a recording that runs for hours.
 pub fn moment(seconds: f64) -> String {
     let tenths = (seconds.max(0.) * 10.).round() as u64;
-    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+    let (hours, minutes) = (tenths / 36_000, tenths / 600 % 60);
+    let seconds = format!("{:02}.{}", tenths / 10 % 60, tenths % 10);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds}")
+    } else {
+        format!("{minutes}:{seconds}")
+    }
 }
 
 /// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
@@ -78,14 +85,19 @@ pub fn clip_target(target: ClipTarget) -> &'static str {
 
 /// What the top bar says a press of the hotkey would clip, from what the recorder says
 /// about itself: the words, and the game's name to follow them when it is a game's window.
+/// While the session is being written to a file whole, it says that is recorded instead.
 pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
-    match status.filter(|status| !status.app.is_empty()) {
-        None => ("Nothing to clip", None),
-        Some(status) if !status.whole_display => ("Clipping", Some(&status.app)),
-        Some(status) if status.config.capture.target == ClipTarget::Desktop => {
-            ("Clipping entire screen", None)
-        }
-        Some(_) => ("Clipping desktop", None),
+    let Some(status) = status.filter(|status| !status.app.is_empty()) else {
+        return ("Nothing to clip", None);
+    };
+    let whole_screen = status.config.capture.target == ClipTarget::Desktop;
+    match (status.session, status.whole_display, whole_screen) {
+        (false, false, _) => ("Clipping", Some(&status.app)),
+        (false, true, true) => ("Clipping entire screen", None),
+        (false, true, false) => ("Clipping desktop", None),
+        (true, false, _) => ("Recording", Some(&status.app)),
+        (true, true, true) => ("Recording entire screen", None),
+        (true, true, false) => ("Recording desktop", None),
     }
 }
 
@@ -194,6 +206,8 @@ mod tests {
         assert_eq!(moment(59.96), "1:00.0");
         assert_eq!(moment(62.), "1:02.0");
         assert_eq!(moment(-1.), "0:00.0");
+        assert_eq!(moment(3599.96), "1:00:00.0");
+        assert_eq!(moment(3723.4), "1:02:03.4");
     }
 
     #[test]
@@ -227,6 +241,7 @@ mod tests {
                 app: app.to_owned(),
                 recording: String::new(),
                 whole_display,
+                session: false,
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 art: "C:\\Games\\library_hero.jpg".to_owned(),
@@ -258,6 +273,38 @@ mod tests {
     }
 
     #[test]
+    fn the_top_bar_says_when_the_session_is_recorded_whole() {
+        use replay_core::config::Config;
+
+        let status = |app: &str, whole_display, target| {
+            let mut config = Config::default();
+            config.capture.target = target;
+            Status {
+                app: app.to_owned(),
+                recording: String::new(),
+                whole_display,
+                session: true,
+                game: None,
+                logo: vec!["C:\\Games\\bf6.exe".to_owned()],
+                art: String::new(),
+                config,
+                games: Vec::new(),
+            }
+        };
+        let game = status("Battlefield 6", false, ClipTarget::Game);
+        assert_eq!(clipping(Some(&game)), ("Recording", Some("Battlefield 6")));
+        // The game's logo still goes before its name.
+        assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
+        let desktop = status("Desktop", true, ClipTarget::Hybrid);
+        assert_eq!(clipping(Some(&desktop)), ("Recording desktop", None));
+        let screen = status("Battlefield 6", true, ClipTarget::Desktop);
+        assert_eq!(clipping(Some(&screen)), ("Recording entire screen", None));
+        // Nothing is recorded with nothing to record, whatever an old note says.
+        let idle = status("", false, ClipTarget::Game);
+        assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
+    }
+
+    #[test]
     fn games_are_offered_to_switch_between_only_when_there_is_a_choice() {
         use replay_core::config::Config;
 
@@ -268,6 +315,7 @@ mod tests {
                 app: titles.first().copied().unwrap_or_default().to_owned(),
                 recording: String::new(),
                 whole_display: target == ClipTarget::Desktop,
+                session: false,
                 game: Some(1),
                 logo: Vec::new(),
                 art: String::new(),

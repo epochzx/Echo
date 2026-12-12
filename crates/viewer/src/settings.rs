@@ -10,7 +10,7 @@ use gpui::{
     MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Task, Window, anchored, canvas,
     deferred, div, point, prelude::*, px,
 };
-use replay_core::config::{ClipTarget, Codec, Config, PcAudio, Sounds};
+use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds};
 use replay_core::displays::{self, Display};
 use replay_core::hotkey::Hotkey;
 use replay_core::sound::{self, Devices, Kind};
@@ -50,6 +50,37 @@ enum Slider {
     Sounds,
 }
 
+/// The hotkeys that are set by pressing the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Clip,
+    Record,
+}
+
+impl Key {
+    fn of(self, hotkeys: &Hotkeys) -> Hotkey {
+        match self {
+            Self::Clip => hotkeys.clip,
+            Self::Record => hotkeys.record,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Clip => Self::Record,
+            Self::Record => Self::Clip,
+        }
+    }
+
+    /// What the other key is called, in a sentence.
+    fn named(self) -> &'static str {
+        match self {
+            Self::Clip => "clip hotkey",
+            Self::Record => "recording hotkey",
+        }
+    }
+}
+
 /// The settings that are picked from a list that drops down.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum List {
@@ -71,9 +102,10 @@ pub struct Settings {
     /// The settings as the screen has them. The same as `saved` but while a slider is
     /// being dragged, or when the file could not be written.
     draft: Config,
-    /// Waiting for the key that becomes the clip hotkey.
-    capturing: bool,
-    keys: FocusHandle,
+    /// The hotkey that is waiting for the key it becomes.
+    capturing: Option<Key>,
+    /// What hears that key: one for each hotkey, in `Key`'s order.
+    keys: [FocusHandle; 2],
     /// Where each slider is on screen, for turning a mouse position into a value.
     sliders: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// The slider being dragged. Its setting is saved when it is let go.
@@ -119,8 +151,8 @@ impl Settings {
             draft: saved.clone(),
             saved,
             unreadable,
-            capturing: false,
-            keys: cx.focus_handle(),
+            capturing: None,
+            keys: [cx.focus_handle(), cx.focus_handle()],
             sliders: Default::default(),
             sliding: None,
             displays: displays::connected(),
@@ -207,29 +239,46 @@ impl Settings {
     }
 
     /// A key pressed while waiting for the new hotkey. Escape gives up; a key the
-    /// recorder cannot listen for is ignored, so the wait goes on.
+    /// recorder cannot listen for is ignored, so the wait goes on. A key that is the
+    /// other hotkey already is refused: the recorder would hear it as the clip key alone.
     fn key_pressed(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.capturing {
+        let Some(key) = self.capturing else {
             return;
-        }
+        };
         cx.stop_propagation();
         let pressed = &event.keystroke;
         if pressed.key == "escape" {
-            self.capturing = false;
+            self.capturing = None;
             cx.notify();
             return;
         }
         let held = pressed.modifiers;
-        if let Some(hotkey) = hotkey_from(
+        let Some(hotkey) = hotkey_from(
             held.control,
             held.alt,
             held.shift,
             held.platform,
             &pressed.key,
-        ) {
-            self.capturing = false;
-            self.change(cx, |draft| draft.hotkeys.clip = hotkey);
+        ) else {
+            return;
+        };
+        self.capturing = None;
+        if key.other().of(&self.draft.hotkeys) == hotkey {
+            self.problem = Some(
+                format!(
+                    "{hotkey} is the {} already. Pick another key.",
+                    key.other().named()
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
         }
+        self.problem = None;
+        self.change(cx, |draft| match key {
+            Key::Clip => draft.hotkeys.clip = hotkey,
+            Key::Record => draft.hotkeys.record = hotkey,
+        });
     }
 
     fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -431,18 +480,26 @@ impl Settings {
             )
     }
 
-    fn hotkey_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let label: SharedString = if self.capturing {
+    fn hotkey_row(&self, key: Key, cx: &mut Context<Self>) -> impl IntoElement {
+        let capturing = self.capturing == Some(key);
+        let label: SharedString = if capturing {
             "Press a key\u{2026}".into()
         } else {
-            self.draft.hotkeys.clip.to_string().into()
+            key.of(&self.draft.hotkeys).to_string().into()
+        };
+        let (name, about) = match key {
+            Key::Clip => ("Clip hotkey", ""),
+            Key::Record => (
+                "Recording hotkey",
+                "Hotkey to begin recording your entire game session",
+            ),
         };
         row(
-            "Clip hotkey",
-            "",
+            name,
+            about,
             div()
-                .id("hotkey")
-                .track_focus(&self.keys)
+                .id(("hotkey", key as usize))
+                .track_focus(&self.keys[key as usize])
                 .h(px(30.))
                 .min_w(px(120.))
                 .px_3()
@@ -451,7 +508,7 @@ impl Settings {
                 .justify_center()
                 .rounded_md()
                 .border_1()
-                .border_color(if self.capturing {
+                .border_color(if capturing {
                     theme::accent()
                 } else {
                     theme::border()
@@ -460,9 +517,9 @@ impl Settings {
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.capturing = true;
-                    window.focus(&this.keys, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.capturing = Some(key);
+                    window.focus(&this.keys[key as usize], cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -863,6 +920,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mic = self.draft.audio.mic;
+        let auto = self.draft.recording.auto;
         let sounds = self.draft.sounds;
         // A list that is down before its button has ever been drawn has nowhere to hang
         // from yet: drawn again next frame, it has.
@@ -944,10 +1002,25 @@ impl Render for Settings {
                             })
                             .child(
                                 section("Clips")
-                                    .child(self.hotkey_row(cx))
+                                    .child(self.hotkey_row(Key::Clip, cx))
                                     .child(self.length_row(cx))
                                     .child(self.target_row(cx))
                                     .child(self.folder_row(cx)),
+                            )
+                            .child(
+                                section("Recording")
+                                    .child(self.hotkey_row(Key::Record, cx))
+                                    .child(row(
+                                        "Automatic recording",
+                                        "Automatically start recording every game session",
+                                        toggle("auto-record", auto).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.change(cx, |draft| {
+                                                    draft.recording.auto = !draft.recording.auto;
+                                                });
+                                            },
+                                        )),
+                                    )),
                             )
                             .child(
                                 section("Video")
@@ -1103,6 +1176,16 @@ mod tests {
                 .to_string(),
             "Alt+PageUp"
         );
+    }
+
+    #[test]
+    fn each_hotkey_knows_the_other() {
+        let hotkeys = Hotkeys::default();
+        assert_eq!(Key::Clip.of(&hotkeys), hotkeys.clip);
+        assert_eq!(Key::Record.of(&hotkeys), hotkeys.record);
+        assert_eq!(Key::Clip.other(), Key::Record);
+        assert_eq!(Key::Record.other().of(&hotkeys), hotkeys.clip);
+        assert_eq!(Key::Clip.other().named(), "recording hotkey");
     }
 
     #[test]

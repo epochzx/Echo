@@ -40,6 +40,12 @@ pub fn accent() -> Rgba {
     rgb(0x4f8cff)
 }
 
+/// Where a clip was saved, on a recording's timeline: a lighter blue than the trim
+/// handles it stands among.
+pub fn bookmark() -> Rgba {
+    rgb(0x38bdf8)
+}
+
 /// The dot beside "Recording".
 pub fn recording() -> Rgba {
     rgb(0xef4444)

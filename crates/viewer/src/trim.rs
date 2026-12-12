@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use replay_core::library::{ClipTime, Library};
-use replay_core::mp4::Muted;
+use replay_core::mp4::{Bookmark, Muted};
 use replay_core::tracks;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
@@ -72,7 +72,25 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     if let Err(e) = replay_core::mp4::mark_trimmed(into) {
         eprintln!("the clip is not marked as trimmed: {e}");
     }
+    // A cut of a recording keeps the bookmarks that fall inside it.
+    let bookmarks = carried(&replay_core::mp4::bookmarks(clip), cut);
+    if let Err(e) = replay_core::mp4::mark_bookmarks(into, &bookmarks) {
+        eprintln!("the cut does not have the recording's bookmarks: {e}");
+    }
     Ok(cut)
+}
+
+/// The bookmarks of a recording that are still in a cut of it, placed where they are in
+/// the cut. One is in the cut if the clip it marks starts there.
+fn carried(bookmarks: &[Bookmark], cut: Cut) -> Vec<Bookmark> {
+    bookmarks
+        .iter()
+        .filter(|bookmark| bookmark.start >= cut.start && bookmark.start < cut.start + cut.length)
+        .map(|bookmark| Bookmark {
+            start: bookmark.start - cut.start,
+            pressed: bookmark.pressed.saturating_sub(cut.start),
+        })
+        .collect()
 }
 
 /// Has a cut say which of its sounds are muted, as the clip it was cut from is in the
@@ -379,6 +397,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_cut_of_a_recording_keeps_the_bookmarks_inside_it() {
+        let seconds = Duration::from_secs;
+        let bookmark = |start, pressed| Bookmark {
+            start: seconds(start),
+            pressed: seconds(pressed),
+        };
+        let cut = Cut {
+            start: seconds(60),
+            length: seconds(120),
+        };
+        let recording = [
+            bookmark(10, 40),
+            // Starts before the cut and was pressed inside it: its clip does not start here.
+            bookmark(45, 75),
+            bookmark(60, 90),
+            bookmark(170, 200),
+            bookmark(180, 210),
+        ];
+        assert_eq!(
+            carried(&recording, cut),
+            [bookmark(0, 30), bookmark(110, 140)]
+        );
+        assert!(carried(&[], cut).is_empty());
+    }
+
     /// Saves a cut both ways, on a copy of a clip in a folder of its own:
     /// `REPLAY_TEST_CLIP=<clip of 4 s or more> REPLAY_TEST_FOLDER=<empty folder>
     /// cargo test -p replay-viewer saves_a_cut -- --ignored --nocapture`.
@@ -396,6 +440,13 @@ mod tests {
             .join("ReplayTestGame20260101000000000.mp4");
         fs::create_dir_all(mine.parent().unwrap()).unwrap();
         fs::copy(&clip, &mine).unwrap();
+        // As a recording has them: one before the part cut out, one inside it.
+        let bookmark = |start, pressed| Bookmark {
+            start: Duration::from_millis(start),
+            pressed: Duration::from_millis(pressed),
+        };
+        let recorded = [bookmark(500, 900), bookmark(2000, 2500)];
+        replay_core::mp4::mark_bookmarks(&mine, &recorded).unwrap();
         let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         fs::File::options()
             .write(true)
@@ -418,6 +469,9 @@ mod tests {
         assert!(replay_core::mp4::about(&copy).trimmed);
         assert!(!replay_core::mp4::about(&mine).trimmed);
         assert!(!replay_core::mp4::about(&copy).muted.any());
+        // The copy starts on the keyframe at 1 s, and has the bookmark that is inside it.
+        assert_eq!(replay_core::mp4::bookmarks(&copy), [bookmark(1000, 1500)]);
+        assert_eq!(replay_core::mp4::bookmarks(&mine), recorded);
 
         // Over the clip: the same name and date, the cut inside, nothing left beside it,
         // and muted as it was in the player.
@@ -434,6 +488,7 @@ mod tests {
         let length = replay_core::mp4::duration(&mine).expect("the cut's length");
         assert!(near(length, 2.2), "the clip now runs {length:?}");
         assert!(replay_core::mp4::about(&mine).trimmed);
+        assert_eq!(replay_core::mp4::bookmarks(&mine), [bookmark(1000, 1500)]);
 
         // A cut of a cut: Windows reads a clip that carries the mark, and the new one
         // carries it once.

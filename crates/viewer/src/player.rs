@@ -32,6 +32,8 @@ const RULER: f32 = 18.;
 const RULER_GAP: f32 = 4.;
 /// Width and height of the tab on top of the line where play is.
 const TAB: (f32, f32) = (12., 15.);
+/// Width of the line where a clip was saved in a recording, and of the dot on top of it.
+const BOOKMARK: (f32, f32) = (2., 8.);
 /// How much narrower than the window the bar's track is: the player's edges and the two
 /// handles' room.
 const BAR_INSET: f32 = 2. * 16. + 2. * GRIP;
@@ -133,6 +135,8 @@ pub struct Player {
     mic: bool,
     /// Which of them the clip's file says are muted.
     said: Muted,
+    /// Where in a recording each clip saved during it starts, in seconds. None in a clip.
+    bookmarks: Vec<f64>,
     /// The engine has said it is playing, and not since that it stopped.
     rolling: bool,
     /// One of them was muted or let be heard while the clip stood still, and the engine
@@ -189,6 +193,7 @@ impl Player {
             game: !said.game,
             mic: !said.mic,
             said,
+            bookmarks: Vec::new(),
             rolling: false,
             sound_due: false,
             seeking: None,
@@ -235,6 +240,11 @@ impl Player {
         for picture in self.strip.drain(..).flatten() {
             cx.drop_image(picture, Some(window));
         }
+        // Read each time: a cut saved over the file has only the ones still in it.
+        self.bookmarks = replay_core::mp4::bookmarks(&self.clip.path)
+            .iter()
+            .map(|bookmark| bookmark.start.as_secs_f64())
+            .collect();
         // Started here, not when the engine has loaded the clip: the file says how long
         // it is at once. The bar has not been drawn the first time, so its width is
         // taken from the window's; it only decides which pictures are made first.
@@ -529,6 +539,11 @@ impl Player {
 
     fn trimmed(&self) -> bool {
         self.length > 0. && (self.start > UNMOVED || self.end < self.length - UNMOVED)
+    }
+
+    /// Where on the bar a clip saved during this recording is marked, in seconds.
+    fn marked(&self) -> Vec<f64> {
+        marks(&self.bookmarks, self.length)
     }
 
     fn take_hold(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
@@ -994,6 +1009,28 @@ impl Player {
                                 // What is cut off at either end.
                                 .child(dimmed().left_0().w(from))
                                 .child(dimmed().left(to).right_0())
+                                // Where a clip was saved while this was recorded: a line
+                                // down the bar with a dot on its top edge. Over the
+                                // dimming, so one outside the part kept is still seen.
+                                .children(self.marked().into_iter().flat_map(|seconds| {
+                                    [
+                                        div()
+                                            .absolute()
+                                            .left(along(seconds))
+                                            .ml(px(-BOOKMARK.0 / 2.))
+                                            .w(px(BOOKMARK.0))
+                                            .h_full()
+                                            .bg(theme::bookmark()),
+                                        div()
+                                            .absolute()
+                                            .top(px(-BOOKMARK.1 / 2.))
+                                            .left(along(seconds))
+                                            .ml(px(-BOOKMARK.1 / 2.))
+                                            .size(px(BOOKMARK.1))
+                                            .rounded_full()
+                                            .bg(theme::bookmark()),
+                                    ]
+                                }))
                                 // The part kept.
                                 .child(
                                     div()
@@ -1152,6 +1189,16 @@ fn kept(start: f64, end: f64, length: f64) -> (f32, f32) {
     (along(start), along(end))
 }
 
+/// The bookmarks to draw on a bar for a recording of `length` seconds. None until the
+/// length is known, when there is nowhere to put them, and none past its end.
+fn marks(bookmarks: &[f64], length: f64) -> Vec<f64> {
+    bookmarks
+        .iter()
+        .copied()
+        .filter(|seconds| length > 0. && *seconds <= length)
+        .collect()
+}
+
 /// The times marked along a bar for a clip of `length` seconds: at most ten or so, at a
 /// round number of seconds apart, none so near the end that its label would run off.
 fn ticks(length: f64) -> Vec<f64> {
@@ -1238,6 +1285,14 @@ mod tests {
         // Close together, the nearer handle is the one taken.
         assert_eq!(grip_at(101., 100., 104.), Grip::Start);
         assert_eq!(grip_at(103.5, 100., 104.), Grip::End);
+    }
+
+    #[test]
+    fn bookmarks_are_marked_once_the_length_is_known() {
+        let saved = [0., 12.5, 3600., 7300.];
+        assert!(marks(&saved, 0.).is_empty());
+        assert_eq!(marks(&saved, 7200.), [0., 12.5, 3600.]);
+        assert!(marks(&[], 30.).is_empty());
     }
 
     #[test]
