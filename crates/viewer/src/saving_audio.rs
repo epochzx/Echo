@@ -155,6 +155,13 @@ impl SavingAudio {
                     return;
                 }
             };
+            if is_the_clip(&into, &clip) {
+                let _ = this.update(cx, |this, cx| {
+                    this.stage = Stage::Failed("The audio cannot take the clip's place.".into());
+                    cx.notify();
+                });
+                return;
+            }
             let written = into.clone();
             let saved = cx
                 .background_spawn(async move {
@@ -332,12 +339,27 @@ fn suggested_name(stem: &str, ticked: Option<u8>) -> String {
 }
 
 /// The file picked in Save As, as an audio file: Save As lists every kind of file and adds
-/// no ending of its own, so a name typed without one is given `.m4a`.
+/// no ending of its own, so the file always ends in `.m4a`. An ending of another sound or
+/// video file is put right; any other is kept and `.m4a` added. Never `.mp4`, which would
+/// pass for a clip.
 fn audio_file(picked: PathBuf) -> PathBuf {
-    if picked.extension().is_some() {
-        picked
-    } else {
-        picked.with_extension("m4a")
+    let ending = picked
+        .extension()
+        .map(|ending| ending.to_string_lossy().to_ascii_lowercase());
+    match ending.as_deref() {
+        Some("m4a") => picked,
+        None | Some("mp4" | "m4v" | "mp3" | "wav" | "aac" | "ogg" | "flac") => {
+            picked.with_extension("m4a")
+        }
+        Some(_) => PathBuf::from(format!("{}.m4a", picked.display())),
+    }
+}
+
+/// Whether `into` is the clip itself, which the audio would take the place of.
+fn is_the_clip(into: &Path, clip: &Path) -> bool {
+    match (into.canonicalize(), clip.canonicalize()) {
+        (Ok(into), Ok(clip)) => into == clip,
+        _ => into == clip,
     }
 }
 
@@ -478,14 +500,24 @@ mod tests {
     }
 
     #[test]
-    fn a_name_typed_without_an_ending_is_an_m4a() {
-        assert_eq!(
-            audio_file("C:/a/call".into()),
-            PathBuf::from("C:/a/call.m4a")
-        );
-        assert_eq!(
-            audio_file("C:/a/call.mp4".into()),
-            PathBuf::from("C:/a/call.mp4")
-        );
+    fn the_file_saved_always_ends_in_m4a() {
+        let saved = |picked: &str| audio_file(picked.into());
+        assert_eq!(saved("C:/a/call"), PathBuf::from("C:/a/call.m4a"));
+        assert_eq!(saved("C:/a/call.M4A"), PathBuf::from("C:/a/call.M4A"));
+        // Never one that would pass for a clip.
+        assert_eq!(saved("C:/a/call.mp4"), PathBuf::from("C:/a/call.m4a"));
+        assert_eq!(saved("C:/a/call.mp3"), PathBuf::from("C:/a/call.m4a"));
+        assert_eq!(saved("C:/a/call.v2"), PathBuf::from("C:/a/call.v2.m4a"));
+    }
+
+    #[test]
+    fn the_audio_never_takes_the_clips_place() {
+        let clip = std::env::temp_dir().join("echo-saving-audio-clip.mp4");
+        std::fs::write(&clip, b"").unwrap();
+        assert!(is_the_clip(&clip, &clip));
+        let spelled_otherwise = PathBuf::from(clip.to_string_lossy().to_uppercase());
+        assert!(is_the_clip(&spelled_otherwise, &clip));
+        assert!(!is_the_clip(&clip.with_extension("m4a"), &clip));
+        let _ = std::fs::remove_file(&clip);
     }
 }
