@@ -688,8 +688,8 @@ mod tests {
             (9.9..11.6).contains(&length.as_secs_f64()),
             "it runs {length:?}"
         );
-        // The PC's sound with Discord kept apart, as the settings have it by default: the
-        // two mixed, then each alone.
+        // The PC's sound with Discord kept apart, as it always is with no playback device
+        // named: the two mixed, then each alone.
         use echo_core::tracks::{DISCORD, GAME, MIC, layout};
         let wanted = if mic {
             layout(GAME | MIC | DISCORD)

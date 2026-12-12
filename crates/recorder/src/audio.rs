@@ -95,9 +95,10 @@ impl Audio {
     /// ask for the game's sound alone, that process is all the PC track holds; with no
     /// game, or where Windows cannot single it out, the track holds everything instead.
     ///
-    /// With Discord kept apart, it is left out of the PC's sound and has tracks of its own,
-    /// silent while it is not running. Not with a playback device named in the settings:
-    /// Windows' stream of everything but one program holds what every device plays.
+    /// Discord is kept apart whenever the PC's sound is recorded: left out of it, with
+    /// tracks of its own, silent while it is not running. Not with a playback device named
+    /// in the settings: Windows' stream of everything but one program holds what every
+    /// device plays.
     pub fn start(
         settings: &config::Audio,
         game: Option<u32>,
@@ -105,8 +106,7 @@ impl Audio {
         window: i64,
     ) -> Result<Option<Self>> {
         let game = game.filter(|_| settings.pc == PcAudio::Game);
-        let apart =
-            settings.discord && settings.pc != PcAudio::Off && settings.output_device.is_empty();
+        let apart = settings.pc != PcAudio::Off && settings.output_device.is_empty();
         // What the PC's sound is when it is not the game's alone. The playback device
         // chosen is also where a game's sound is looked for when Windows will not single
         // the game out.

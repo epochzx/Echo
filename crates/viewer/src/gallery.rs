@@ -28,7 +28,7 @@ use jiff::civil::Date;
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, headset_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
-    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_ending, button,
+    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
     clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line,
 };
 use crate::{files, format, theme};
@@ -1362,13 +1362,12 @@ impl Gallery {
     }
 }
 
-/// Windows' icons for a filter, an order, a list that drops down and a tick.
+/// Windows' icons for a filter, an order and a list that drops down.
 const FILTER: &str = "\u{e71c}";
 const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
 /// And for scissors, on a clip that was cut down.
 const SCISSORS: &str = "\u{e8c6}";
-const TICK: &str = "\u{e73e}";
 
 /// The side of the game's logo on the card of a session being recorded. The logo is made
 /// 32 pixels a side, so this is sharp on a display scaled up by a third.

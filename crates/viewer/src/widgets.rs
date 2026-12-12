@@ -138,6 +138,27 @@ pub fn toggle(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .child(div().size(px(16.)).rounded_full().bg(theme::text()))
 }
 
+/// Windows' tick.
+pub const TICK: &str = "\u{e73e}";
+
+/// A box ticked and filled while `on`, the way a checkbox is. The caller hangs the click
+/// on the line it is in, words and all.
+pub fn checkbox(on: bool) -> Div {
+    div()
+        .size(px(16.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(if on { theme::accent() } else { theme::muted() })
+        .when(on, |tick| {
+            tick.bg(theme::accent())
+                .child(icon(TICK).text_size(px(10.)))
+        })
+}
+
 /// One of Windows' own icons, by its code in the icon font.
 pub fn icon(glyph: &'static str) -> Div {
     // An icon fills its font's square, so a line as tall as the font centres it where the

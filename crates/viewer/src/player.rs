@@ -23,7 +23,9 @@ use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
-use crate::widgets::{ClipAction, Compression, button, clip_menu, dots, icon, icon_by_words};
+use crate::widgets::{
+    ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_by_words, list_box,
+};
 use crate::{files, filmstrip, format, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
@@ -54,6 +56,8 @@ const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 const PLAY: &str = "\u{e768}";
 const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
+/// A list that drops up.
+const CHEVRON_UP: &str = "\u{e70e}";
 /// A speaker and a microphone, and each crossed out.
 const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
@@ -219,6 +223,12 @@ pub struct Player {
     menu: bool,
     /// Where the button that opens the menu is on the window.
     menu_button: Rc<Cell<Bounds<Pixels>>>,
+    /// The list of the clip's sounds to tick, dropped up from its button, is open, and
+    /// shows through a hole cut in the picture as the menu does. Never both at once: the
+    /// picture has one hole.
+    sounds_list: bool,
+    /// Where the button that opens that list is on the window.
+    sounds_button: Rc<Cell<Bounds<Pixels>>>,
     /// How loud the clip plays here. No part of the clip: its file is never told.
     volume: Volume,
     /// The mouse is over the volume's icon or its slider, which shows the slider.
@@ -283,6 +293,9 @@ impl Player {
             // `ECHO_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
+            // `ECHO_SHOW=player,tracks` opens with the sounds' list showing, for a look.
+            sounds_list: crate::shown("tracks") && !crate::shown("menu"),
+            sounds_button: Default::default(),
             // As the last clip left it, or the last opening of the window.
             volume: volume::now(),
             // `ECHO_SHOW=player,volume` opens with the slider showing, for a look.
@@ -704,7 +717,21 @@ impl Player {
     /// a hole the menu's size cut in it (`menu_list`), and is made whole again here.
     fn show_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         self.menu = open;
-        if !open && let Some(video) = &self.video {
+        if open {
+            self.sounds_list = false;
+        } else if let Some(video) = &self.video {
+            video.cut(None);
+        }
+        cx.notify();
+    }
+
+    /// Opens the list of the clip's sounds, or closes it: cut out of the picture the way
+    /// the menu is (`show_menu`), and closing the menu, as the picture has one hole.
+    fn show_sounds(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sounds_list = open;
+        if open {
+            self.menu = false;
+        } else if let Some(video) = &self.video {
             video.cut(None);
         }
         cx.notify();
@@ -1120,25 +1147,110 @@ impl Player {
                                 },
                             )),
                         )
-                        // The picture is a window over this one, so the menu shows only
-                        // through a hole cut in it: where the menu has come to lie.
-                        .child(
-                            canvas(
-                                move |bounds, window, _| {
-                                    if let Some(video) = &video {
-                                        video.cut(Some(in_pixels(bounds, window.scale_factor())));
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        ),
+                        .child(hole(video)),
                 ),
         )
         .with_priority(1)
+    }
+
+    /// The button that drops up the list of the clip's sounds.
+    fn sounds_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let place = self.sounds_button.clone();
+        div()
+            .id("audio-tracks")
+            .relative()
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(if self.sounds_list {
+                theme::hover()
+            } else {
+                theme::raised()
+            })
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .on_click(cx.listener(|this, _, _, cx| this.show_sounds(!this.sounds_list, cx)))
+            .child(
+                canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child("Audio tracks")
+            .child(icon(CHEVRON_UP).text_size(px(10.)))
+    }
+
+    /// The clip's sounds, `sounds` of `tracks`, each ticked while it is heard, hung
+    /// upwards from their button's left end. A click ticks or unticks one and leaves the
+    /// list open.
+    fn sounds_list(&self, sounds: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = self.sounds_button.get();
+        let button_place = self.sounds_button.clone();
+        let lines: Vec<_> = [Source::Game, Source::Mic, Source::Discord]
+            .into_iter()
+            .filter(|source| sounds & source.bit() != 0)
+            .map(|source| self.sound_line(source, cx))
+            .collect();
+        deferred(
+            anchored()
+                .anchor(Anchor::BottomLeft)
+                .position(point(button.left(), button.top() - px(4.)))
+                .snap_to_window()
+                .child(
+                    div()
+                        .relative()
+                        .child(
+                            list_box("audio-tracks-list")
+                                .w(px(180.))
+                                .children(lines)
+                                .on_mouse_down_out(cx.listener(
+                                    move |this, event: &MouseDownEvent, _, cx| {
+                                        // A press on the button closes the list itself.
+                                        if !button_place.get().contains(&event.position) {
+                                            this.show_sounds(false, cx);
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(hole(self.video.clone())),
+                ),
+        )
+        .with_priority(1)
+    }
+
+    /// One of the clip's sounds in its list: a box ticked while it is heard, its icon and
+    /// its name.
+    fn sound_line(&self, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (id, glyph, label, on) = match source {
+            Source::Game => ("game-sound", SPEAKER, "Game", self.game),
+            Source::Mic => ("mic-sound", MICROPHONE, "Mic", self.mic),
+            Source::Discord => ("discord-sound", HEADSET, "Discord", self.discord),
+        };
+        div()
+            .id(id)
+            .h(px(32.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded_sm()
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
+            .child(checkbox(on))
+            .child(
+                icon_by_words(glyph)
+                    .text_size(px(14.))
+                    .text_color(theme::muted()),
+            )
+            .child(label)
     }
 
     fn picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1179,43 +1291,6 @@ impl Player {
                 .absolute()
                 .size_full(),
             )
-    }
-
-    /// The button that mutes the game's sound, the microphone or Discord: its icon crossed
-    /// out and its word dimmed while it is muted.
-    fn sound_switch(&self, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (id, label, on) = match source {
-            Source::Game => ("game-sound", "Game", self.game),
-            Source::Mic => ("mic-sound", "Mic", self.mic),
-            Source::Discord => ("discord-sound", "Discord", self.discord),
-        };
-        let glyph = match (source, on) {
-            (Source::Game, true) => icon_by_words(SPEAKER).text_size(px(13.)),
-            (Source::Game, false) => icon_by_words(SPEAKER_OFF).text_size(px(13.)),
-            (Source::Mic, true) => icon_by_words(MICROPHONE).text_size(px(13.)),
-            (Source::Mic, false) => icon_by_words(MICROPHONE_OFF).text_size(px(13.)),
-            (Source::Discord, true) => icon_by_words(HEADSET).text_size(px(13.)),
-            (Source::Discord, false) => headset_off(13., theme::raised()),
-        };
-        div()
-            .id(id)
-            .h(px(30.))
-            .px_3()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::raised())
-            .text_sm()
-            .text_color(if on { theme::text() } else { theme::faint() })
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
-            .child(glyph)
-            .child(label)
     }
 
     /// The volume: an icon that mutes, and beside it, while the mouse is over either or
@@ -1348,17 +1423,13 @@ impl Player {
             )
             .child(div().flex_none().text_sm().child(times))
             .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
-                row.child(
-                    div().flex().flex_none().gap_2().children(
-                        [Source::Game, Source::Mic, Source::Discord]
-                            .into_iter()
-                            .filter(|source| sounds & source.bit() != 0)
-                            .map(|source| self.sound_switch(source, cx)),
-                    ),
-                )
+                row.child(self.sounds_button(cx))
+                    .when(self.sounds_list, |row| {
+                        row.child(self.sounds_list(sounds, cx))
+                    })
             })
-            // After the switches, so that the slider coming and going moves nothing but
-            // the room left over.
+            // After the sounds' button, so that the slider coming and going moves nothing
+            // but the room left over.
             .child(self.volume_control(cx))
             .child(
                 div()
@@ -1639,6 +1710,24 @@ pub fn own_window(window: &Window) -> Option<HWND> {
     }
 }
 
+/// Laid over a list that hangs over the picture, the size of the list. The picture is a
+/// window over this one, so the list shows only through a hole cut in it: where the list
+/// has come to lie.
+fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            if let Some(video) = &video {
+                video.cut(Some(in_pixels(bounds, window.scale_factor())));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// A box drawn in the window as left, top, right and bottom in the screen's own pixels,
 /// taking in every pixel the box touches.
 fn in_pixels(space: Bounds<Pixels>, scale: f32) -> (i32, i32, i32, i32) {
@@ -1757,8 +1846,9 @@ impl Render for Player {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "space" => this.toggle(cx),
-                    // Escape closes the menu if it is open, and leaves the clip if not.
+                    // Escape closes a list that is open, and leaves the clip if none is.
                     "escape" if this.menu => this.show_menu(false, cx),
+                    "escape" if this.sounds_list => this.show_sounds(false, cx),
                     "escape" => cx.emit(Event::Closed),
                     _ => {}
                 }
