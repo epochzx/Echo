@@ -50,6 +50,7 @@ struct Seen {
     ours: bool,
     game: bool,
     logo: Vec<PathBuf>,
+    art: Option<PathBuf>,
 }
 
 /// The game being played.
@@ -63,6 +64,8 @@ pub struct Game {
     pub size: (i32, i32),
     /// The files its logo can be taken from, the best first.
     pub logo: Vec<PathBuf>,
+    /// The file holding art of it, if there is one.
+    pub art: Option<PathBuf>,
     file: String,
 }
 
@@ -76,6 +79,7 @@ impl Game {
             window,
             size: (2560, 1440),
             logo: Vec::new(),
+            art: None,
             file: title.to_owned(),
         }
     }
@@ -170,6 +174,7 @@ impl Watch {
             ours,
             game: (titled.game || also) && !ours,
             logo: titled.logo,
+            art: titled.art,
             file,
         })
     }
@@ -230,6 +235,7 @@ impl Open {
                 window: Some(window),
                 size,
                 logo: seen.logo.clone(),
+                art: seen.art.clone(),
                 file: seen.file.clone(),
             }),
         }
@@ -293,6 +299,7 @@ mod tests {
             ours: false,
             game: true,
             logo: Vec::new(),
+            art: None,
         }
     }
 

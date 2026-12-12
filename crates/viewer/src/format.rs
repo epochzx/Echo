@@ -98,6 +98,15 @@ pub fn logo(status: Option<&Status>) -> &[String] {
     }
 }
 
+/// The file the art behind the game's name is taken from. Empty unless the top bar names
+/// a game and there is art of it.
+pub fn art(status: Option<&Status>) -> &str {
+    match status {
+        Some(status) if clipping(Some(status)).1.is_some() => &status.art,
+        _ => "",
+    }
+}
+
 /// The open games the top bar offers to switch between, in order of title. None unless
 /// more than one is open, and none while the whole screen is clipped at all times: a clip
 /// is then of the screen whichever game is played.
@@ -220,25 +229,28 @@ mod tests {
                 whole_display,
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
+                art: "C:\\Games\\library_hero.jpg".to_owned(),
                 config,
                 games: Vec::new(),
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
-        assert!(logo(None).is_empty());
+        assert!(logo(None).is_empty() && art(None).is_empty());
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
         let game = status("Battlefield 6", false, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
         assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
+        assert_eq!(art(Some(&game)), "C:\\Games\\library_hero.jpg");
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
-        // A logo goes with a game's name, and no name is shown for these.
-        assert!(logo(Some(&idle)).is_empty());
-        assert!(logo(Some(&desktop)).is_empty());
-        assert!(logo(Some(&screen)).is_empty());
+        // A logo and art go with a game's name, and no name is shown for these.
+        for nameless in [&idle, &desktop, &screen] {
+            assert!(logo(Some(nameless)).is_empty());
+            assert!(art(Some(nameless)).is_empty());
+        }
         assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
     }
 
@@ -255,6 +267,7 @@ mod tests {
                 whole_display: target == ClipTarget::Desktop,
                 game: Some(1),
                 logo: Vec::new(),
+                art: String::new(),
                 config,
                 games: titles
                     .iter()

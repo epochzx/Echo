@@ -1,13 +1,15 @@
 //! A game's logo, for beside its name: Steam's small picture of the game, or the icon its
-//! program file carries, which is the one Windows shows for it on the taskbar.
+//! program file carries, which is the one Windows shows for it on the taskbar. And the
+//! art behind the name: Steam's wide picture of the game, dimmed for the words over it.
 //!
-//! Both are files on disk, named by the recorder. Nothing here goes near a running game,
+//! All are files on disk, named by the recorder. Nothing here goes near a running game,
 //! and nothing is fetched from anywhere.
 
 use std::ffi::c_void;
 use std::path::Path;
 
 use gpui::RenderImage;
+use image::imageops::FilterType;
 use image::{Frame, RgbaImage};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -26,6 +28,61 @@ const SIDE: u32 = 32;
 pub fn from(files: &[String]) -> Option<RenderImage> {
     let picture = files.iter().find_map(|file| pixels(Path::new(file)))?;
     Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// The size the art behind a game's name is made at, in pixels: twice the place the top
+/// bar gives it, so it is sharp on a display scaled up to twice over.
+pub const ART: (u32, u32) = (640, 88);
+/// How much of the art shows through at its left edge, under the words, and at its most.
+const DIMMEST: f32 = 0.12;
+const BRIGHTEST: f32 = 0.42;
+
+/// The art in `file` as it is drawn behind a game's name, over a bar of the colour `under`
+/// (red, green, blue). `None` if the file gives no picture.
+pub fn art(file: &str, under: [u8; 3]) -> Option<RenderImage> {
+    let picture = backdrop(Path::new(file), under)?;
+    Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// A band across the middle of the picture in `file`, in the shape of [`ART`], dimmed
+/// into the bar's colour for the words over it: see [`shown`]. The dimming is in the
+/// pixels, so what is made here is what is seen. Blue first, as GPUI draws.
+fn backdrop(file: &Path, under: [u8; 3]) -> Option<RgbaImage> {
+    let whole = image::open(file).ok()?.into_rgb8();
+    let (wide, high) = ART;
+    // The largest band of that shape the picture holds.
+    let band_high = (whole.width() * high / wide).clamp(1, whole.height());
+    let band_wide = (band_high * wide / high).clamp(1, whole.width());
+    let band = image::imageops::crop_imm(
+        &whole,
+        (whole.width() - band_wide) / 2,
+        (whole.height() - band_high) / 2,
+        band_wide,
+        band_high,
+    )
+    .to_image();
+    let band = image::imageops::resize(&band, wide, high, FilterType::Triangle);
+    Some(RgbaImage::from_fn(wide, high, |x, y| {
+        let shown = shown(x as f32 / (wide - 1) as f32);
+        let art = band.get_pixel(x, y);
+        let mixed = |colour: usize| {
+            (f32::from(art[colour]) * shown + f32::from(under[colour]) * (1. - shown)).round() as u8
+        };
+        image::Rgba([mixed(2), mixed(1), mixed(0), 255])
+    }))
+}
+
+/// How much of the art shows `across` it, from 0 at its left edge to 1 at its right: the
+/// least on the left, where the words are, rising to the most past the middle, and
+/// falling away to none over the last quarter, so the art ends in the bar's own colour.
+fn shown(across: f32) -> f32 {
+    let smooth = |along: f32| {
+        let along = along.clamp(0., 1.);
+        along * along * (3. - 2. * along)
+    };
+    let rise = smooth(across / 0.6);
+    let fall = 1. - smooth((across - 0.75) / 0.25);
+    (DIMMEST + (BRIGHTEST - DIMMEST) * rise) * fall
 }
 
 /// A file's picture as GPUI draws one: blue, green, red, then how solid, which is not
@@ -205,6 +262,84 @@ mod tests {
         // A picture that cannot be read gives way to the next file.
         assert_eq!(side(&[named(&broken), explorer]), Some(SIDE as i32));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_art_is_dimmest_under_the_words_and_ends_in_the_bars_colour() {
+        assert!((shown(0.) - DIMMEST).abs() < 0.001);
+        assert!((shown(0.7) - BRIGHTEST).abs() < 0.001);
+        assert!(shown(1.).abs() < 0.001);
+        let most = (0..=100)
+            .map(|step| shown(step as f32 / 100.))
+            .fold(0., f32::max);
+        assert!(most <= BRIGHTEST + 0.001, "{most}");
+        // It only rises to its most, and only falls after it.
+        assert!(shown(0.2) < shown(0.4) && shown(0.4) < shown(0.6));
+        assert!(shown(0.8) > shown(0.9) && shown(0.9) > shown(1.));
+    }
+
+    #[test]
+    fn art_is_a_band_of_the_picture_dimmed_into_the_bar() {
+        let folder = std::env::temp_dir().join(format!("replay-art-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Steam's shape of picture, in one colour: red 240, green 120, blue 20.
+        let file = folder.join("library_hero.jpg");
+        image::RgbImage::from_pixel(1920, 620, image::Rgb([240, 120, 20]))
+            .save(&file)
+            .unwrap();
+        let under = [22, 23, 28];
+        let made = backdrop(&file, under).unwrap();
+        assert_eq!((made.width(), made.height()), ART);
+        assert!(made.pixels().all(|pixel| pixel[3] == 255));
+        // Blue first. At its right edge it is the bar; at its most it is 42% the picture.
+        let near = |pixel: &image::Rgba<u8>, red: i32, green: i32, blue: i32| {
+            (i32::from(pixel[2]) - red).abs() <= 3
+                && (i32::from(pixel[1]) - green).abs() <= 3
+                && (i32::from(pixel[0]) - blue).abs() <= 3
+        };
+        let edge = made.get_pixel(ART.0 - 1, 40);
+        assert!(near(edge, 22, 23, 28), "{edge:?}");
+        let most = made.get_pixel(ART.0 * 7 / 10, 40);
+        assert!(near(most, 114, 64, 25), "{most:?}");
+        let left = made.get_pixel(0, 40);
+        assert!(near(left, 48, 35, 27), "{left:?}");
+
+        // A picture taller than the bar's shape gives its middle, and one that cannot be
+        // read gives none.
+        let tall = folder.join("tall.jpg");
+        image::RgbImage::from_fn(64, 640, |_, y| {
+            image::Rgb(if (300..340).contains(&y) {
+                [255, 255, 255]
+            } else {
+                [0, 0, 0]
+            })
+        })
+        .save(&tall)
+        .unwrap();
+        let made = backdrop(&tall, [0, 0, 0]).unwrap();
+        assert!(made.get_pixel(ART.0 * 7 / 10, ART.1 / 2)[0] > 90);
+        let broken = folder.join("broken.jpg");
+        std::fs::write(&broken, "not a picture").unwrap();
+        assert!(backdrop(&broken, under).is_none());
+        assert!(art("Q:\\no\\such\\library_hero.jpg", under).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Writes the art in a file as it is drawn behind a game's name, to be looked at:
+    /// `REPLAY_TEST_ART=<jpg> REPLAY_TEST_PICTURE=<jpg> cargo test -p replay-viewer
+    /// writes_the_art -- --ignored`.
+    #[test]
+    #[ignore = "needs REPLAY_TEST_ART and REPLAY_TEST_PICTURE"]
+    fn writes_the_art() {
+        let file = std::env::var("REPLAY_TEST_ART").expect("REPLAY_TEST_ART");
+        let to = std::env::var("REPLAY_TEST_PICTURE").expect("REPLAY_TEST_PICTURE");
+        let made = backdrop(Path::new(&file), [0x16, 0x17, 0x1c]).expect("art");
+        image::RgbImage::from_fn(made.width(), made.height(), |x, y| {
+            let pixel = made.get_pixel(x, y);
+            image::Rgb([pixel[2], pixel[1], pixel[0]])
+        })
+        .save(&to)
+        .unwrap();
     }
 
     /// Writes a file's logo as a JPEG over grey, to be looked at or measured:

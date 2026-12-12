@@ -98,6 +98,29 @@ impl SteamGames {
             .map(|entry| entry.path())
     }
 
+    /// Steam's wide picture of the game `program` belongs to, the art across the top of
+    /// the game's page in Steam's library, with no title written on it: `library_hero.jpg`
+    /// in the game's folder of pictures, or in a folder inside that one. The newest, if
+    /// there are several.
+    ///
+    /// ⚠️ As little documented as [`Self::icon_of`]'s.
+    pub fn art_of(&self, program: &Path) -> Option<PathBuf> {
+        const ART: &str = "library_hero.jpg";
+        let folder = self.pictures.join(&self.game_of(program)?.number);
+        let inside = fs::read_dir(&folder)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path().join(ART));
+        std::iter::once(folder.join(ART))
+            .chain(inside)
+            .filter_map(|file| {
+                let about = fs::metadata(&file).ok().filter(fs::Metadata::is_file)?;
+                Some((about.modified().ok(), file))
+            })
+            .max_by_key(|(changed, _)| *changed)
+            .map(|(_, file)| file)
+    }
+
     fn game_of(&self, program: &Path) -> Option<&SteamGame> {
         let program = comparable(program);
         self.games
@@ -356,6 +379,21 @@ mod tests {
         // A game with no folder of pictures has none, and neither has what is no game.
         assert_eq!(games.icon_of(&deep), None);
         assert_eq!(games.icon_of(Path::new("C:\\Windows\\notepad.exe")), None);
+
+        // Its wide picture is the one called `library_hero.jpg`, in that folder or in a
+        // folder inside it, and not the blurred one beside it.
+        assert_eq!(games.art_of(&bf6), None);
+        let inside = pictures.join("5efba891507f611d94ef6685cc2af7cd0640f55d");
+        fs::write(inside.join("library_hero_blur.jpg"), "").unwrap();
+        fs::write(inside.join("library_capsule.jpg"), "").unwrap();
+        assert_eq!(games.art_of(&bf6), None);
+        fs::write(inside.join("library_hero.jpg"), "").unwrap();
+        assert_eq!(games.art_of(&bf6), Some(inside.join("library_hero.jpg")));
+        fs::remove_file(inside.join("library_hero.jpg")).unwrap();
+        fs::write(pictures.join("library_hero.jpg"), "").unwrap();
+        assert_eq!(games.art_of(&bf6), Some(pictures.join("library_hero.jpg")));
+        assert_eq!(games.art_of(&deep), None);
+        assert_eq!(games.art_of(Path::new("C:\\Windows\\notepad.exe")), None);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -32,9 +32,9 @@ pub const WANTED: &str = "Local\\Replay.Recorder.Wanted";
 pub const WANTED_SIZE: usize = 4;
 /// The most open games the status lists, so the note always fits its memory.
 pub const GAMES_LISTED: usize = 8;
-/// The longest path the status gives for a logo, in letters, for the same reason. A
-/// longer one is left out.
-pub const LOGO_PATH: usize = 260;
+/// The longest path the status gives for a picture of the game, in letters, for the same
+/// reason. A longer one is left out.
+pub const PICTURE_PATH: usize = 260;
 
 /// A mutex the one open viewer holds for as long as its window is open.
 pub const VIEWER: &str = "Local\\Replay.Viewer";
@@ -71,6 +71,11 @@ pub struct Status {
     /// with no game.
     #[serde(default)]
     pub logo: Vec<String>,
+    /// The file holding art of the game being played, to go behind its name: Steam's wide
+    /// picture of it (a JPEG). Empty with no game, and for a game Steam has no such
+    /// picture of.
+    #[serde(default)]
+    pub art: String,
     /// The settings in use. They differ from the file's until the recorder reloads.
     pub config: Config,
     /// The games that are open, the one being played first: what [`SWITCH`] can choose
@@ -113,6 +118,7 @@ mod tests {
                 "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\3059e94f.jpg".to_owned(),
                 "C:\\Games\\Steam\\steamapps\\common\\Battlefield 6\\bf6.exe".to_owned(),
             ],
+            art: "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\library_hero.jpg".to_owned(),
             config: Config::default(),
             games: vec![
                 OpenGame {
@@ -132,6 +138,7 @@ mod tests {
             app: String::new(),
             game: None,
             logo: Vec::new(),
+            art: String::new(),
             games: Vec::new(),
             ..status
         };
@@ -143,7 +150,7 @@ mod tests {
         let old = "app = \"bf6\"\nrecording = \"\"\nwhole_display = false\n[config]\n";
         let status = Status::decode(old.as_bytes()).unwrap();
         assert_eq!((status.game, status.games.len()), (None, 0));
-        assert!(status.logo.is_empty());
+        assert!(status.logo.is_empty() && status.art.is_empty());
     }
 
     #[test]
@@ -154,7 +161,8 @@ mod tests {
             whole_display: false,
             game: Some(u32::MAX),
             // Backslashes, which the text may write twice over.
-            logo: vec!["\\".repeat(LOGO_PATH); 2],
+            logo: vec!["\\".repeat(PICTURE_PATH); 2],
+            art: "\\".repeat(PICTURE_PATH),
             config: Config {
                 library_dir: "x".repeat(260).into(),
                 ..Config::default()
@@ -185,6 +193,7 @@ mod tests {
             whole_display: false,
             game: None,
             logo: Vec::new(),
+            art: String::new(),
             config: Config::default(),
             games: Vec::new(),
         };

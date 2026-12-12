@@ -244,6 +244,8 @@ pub struct Titled {
     /// The files its logo can be taken from, the best first: Steam's small picture of it,
     /// then its program file. None for a program whose path Windows will not give.
     pub logo: Vec<PathBuf>,
+    /// The file holding art of it: Steam's wide picture, for a game Steam has one of.
+    pub art: Option<PathBuf>,
 }
 
 impl Titles {
@@ -261,6 +263,7 @@ impl Titles {
                 title: games::title(None, None, None, file),
                 game: false,
                 logo: Vec::new(),
+                art: None,
             };
         };
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
@@ -282,6 +285,7 @@ impl Titles {
                 file,
             ),
             game: steam.is_some() || games::in_a_games_folder(&path),
+            art: self.steam.art_of(&path),
             logo: self
                 .steam
                 .icon_of(&path)
@@ -417,10 +421,11 @@ mod tests {
         let mut lines = std::collections::BTreeSet::new();
         for (process, file) in running() {
             let titled = titles.of(process, &file);
-            // Its path is the last of the files its logo comes from.
+            // Its path is the last of the files its logo comes from; its art comes first.
             let logo: Vec<String> = titled
-                .logo
+                .art
                 .iter()
+                .chain(&titled.logo)
                 .map(|file| file.display().to_string())
                 .collect();
             lines.insert(format!(

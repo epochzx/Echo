@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Entity, MouseDownEvent, Pixels, RenderImage, SharedString, Subscription, Task,
-    Window, WindowControlArea, canvas, deferred, div, img, prelude::*, px,
+    Bounds, Context, Entity, MouseDownEvent, ObjectFit, Pixels, RenderImage, SharedString,
+    Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img, prelude::*, px,
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
@@ -54,8 +54,13 @@ pub struct Viewer {
     /// once one of them has given it.
     logo_from: Vec<String>,
     logo: Option<Arc<RenderImage>>,
+    /// The file the art behind the game's name was last looked for in, and the art once
+    /// it has been made from it.
+    art_from: String,
+    art: Option<Arc<RenderImage>>,
     problem: Option<SharedString>,
     _logo: Task<()>,
+    _art: Task<()>,
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
@@ -108,8 +113,11 @@ impl Viewer {
             switch_button: Rc::default(),
             logo_from: Vec::new(),
             logo: None,
+            art_from: String::new(),
+            art: None,
             problem: None,
             _logo: Task::ready(()),
+            _art: Task::ready(()),
             _looking: looking,
             _switched: Task::ready(()),
             _saved: saved,
@@ -117,6 +125,7 @@ impl Viewer {
             _player: None,
         };
         viewer.find_logo(cx);
+        viewer.find_art(cx);
         if let Some(clip) = played {
             viewer.play(clip, window, cx);
         }
@@ -154,6 +163,7 @@ impl Viewer {
         if seen != self.recorder {
             self.recorder = seen;
             self.find_logo(cx);
+            self.find_art(cx);
             cx.notify();
         }
         // The list of open games goes when there is no longer a choice to make.
@@ -188,6 +198,37 @@ impl Viewer {
                 let logo = cx.background_spawn(async move { logo::from(&from) }).await;
                 let _ = this.update(cx, |this, cx| {
                     this.logo = logo.map(Arc::new);
+                    cx.notify();
+                });
+            })
+        };
+    }
+
+    /// Has the art behind the game's name be that of the game the recorder now names, made
+    /// as the logo is: off the window's thread, and only when the game is another.
+    fn find_art(&mut self, cx: &mut Context<Self>) {
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let from = format::art(status);
+        if from == self.art_from {
+            return;
+        }
+        let from = from.to_owned();
+        self.art_from.clone_from(&from);
+        if let Some(old) = self.art.take() {
+            cx.drop_image(old, None);
+        }
+        // The art is dimmed into the bar's own colour.
+        let panel = theme::panel();
+        let under = [panel.r, panel.g, panel.b].map(|colour| (colour * 255.).round() as u8);
+        self._art = if from.is_empty() {
+            Task::ready(())
+        } else {
+            cx.spawn(async move |this, cx| {
+                let art = cx
+                    .background_spawn(async move { logo::art(&from, under) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.art = art.map(Arc::new);
                     cx.notify();
                 });
             })
@@ -410,12 +451,28 @@ impl Viewer {
             .border_color(theme::border())
             .child(
                 div()
+                    .relative()
+                    .h_full()
                     .pl_4()
                     .pr_3()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap_2()
+                    // Art of the game, behind everything else here. It is made dimmed and
+                    // ending in the bar's colour, so it needs nothing drawn over it; the
+                    // box is at least as wide as it, so it is never cut short.
+                    .when_some(self.art.clone(), |named, art| {
+                        named.min_w(px(ART_WIDTH)).overflow_hidden().child(
+                            img(art)
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(ART_WIDTH))
+                                .h_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
                     // Moved down to sit on the words' baseline: letters are drawn under the
                     // middle of their line, so a dot in the middle of it looks high.
                     .child(
@@ -567,6 +624,8 @@ impl Viewer {
 const DOT_DROP: f32 = 2.;
 /// The side of the game's logo before its name.
 const LOGO: f32 = 16.;
+/// How wide the art behind the game's name is: half the pixels it is made at.
+const ART_WIDTH: f32 = (logo::ART.0 / 2) as f32;
 
 /// Windows' icons for a display, a loudspeaker, a video camera and a cog.
 const MONITOR: &str = "\u{e7f4}";
