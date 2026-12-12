@@ -1,0 +1,64 @@
+# Builds the two programs a friend is given, from a version tag (`v0.2.0`) or by hand.
+# The viewer is built with the SteamGridDB key baked in (crates/viewer/build.rs), so what
+# this uploads holds the key: it stays a private workflow artifact. See docs/release.md.
+#
+# ⚠️ This job holds the key. It uses no action outside GitHub's own and caches no build
+# folder, since a cached `target` would keep the baked key.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "The tag is $env:GITHUB_REF_NAME but Cargo.toml says $version."
+          }
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      # build.rs bakes in whatever key file the builder has, where art.rs looks for one.
+      - name: Put the art key where the build reads it
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.STEAMGRIDDB_KEY }}
+        run: |
+          if (-not $env:KEY) { throw "The STEAMGRIDDB_KEY secret is missing: see docs/release.md." }
+          $folder = Join-Path $env:APPDATA 'Echo'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          [IO.File]::WriteAllText((Join-Path $folder 'steamgriddb.key'), $env:KEY)
+
+      - name: Build
+        run: cargo build --release --locked -p echo-recorder -p echo-viewer
+
+      - name: Gather the programs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\release\echo-recorder.exe, target\release\echo-viewer.exe dist\
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: echo-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
