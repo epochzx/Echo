@@ -15,6 +15,7 @@ mod foreground;
 mod gpu;
 mod keys;
 mod recorder;
+mod session;
 mod timeline;
 mod tray;
 mod watch;
@@ -27,8 +28,9 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use replay_core::config::{ClipTarget, Config, PcAudio};
+use replay_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use replay_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use replay_core::hotkey::Hotkey;
 use replay_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -49,6 +51,7 @@ use crate::watch::{Game, Watch};
 
 const USAGE: &str = "usage: replay-recorder          watch for games and record until stopped
        replay-recorder clip     save a clip from the running recorder
+       replay-recorder record   start recording the whole session to a file, or stop
        replay-recorder reload   have the running recorder read the settings again
        replay-recorder stop     stop the running recorder";
 
@@ -81,6 +84,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         [] => record(),
         ["clip"] => signal(control::CLIP),
+        ["record"] => signal(control::RECORD),
         ["reload"] => signal(RELOAD),
         ["stop"] => signal(control::STOP),
         _ => Err(USAGE.into()),
@@ -104,7 +108,8 @@ fn record() -> Result<(), Box<dyn Error>> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
     let mut library = Library::new(&config.library_dir);
-    keys::listen(config.hotkeys.clip, control.clip)?;
+    let [clip_key, record_key] = hotkeys(&config);
+    keys::listen(&[(clip_key, control.clip), (record_key, control.record)])?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
     let tray = Tray::show(control.stop);
@@ -114,7 +119,7 @@ fn record() -> Result<(), Box<dyn Error>> {
     let mut watch = Watch::new();
     watch.look();
     let mut session = Session::default();
-    if let Err(e) = session.follow(&watch, &config, false) {
+    if let Err(e) = session.follow(&watch, &config, &library, false) {
         eprintln!("cannot record: {e}");
     }
     control.publish(&session.status(&watch, &config));
@@ -124,7 +129,13 @@ fn record() -> Result<(), Box<dyn Error>> {
     let mut last_look = Instant::now();
     loop {
         let woken = wait(
-            &[control.clip, control.stop, control.reload, control.switch],
+            &[
+                control.clip,
+                control.stop,
+                control.reload,
+                control.switch,
+                control.record,
+            ],
             LOOK.saturating_sub(last_look.elapsed()),
         );
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(0)) {
@@ -132,9 +143,11 @@ fn record() -> Result<(), Box<dyn Error>> {
             // The note lists the open games too, so it is written again whenever they
             // change, whether or not what is recorded did.
             if watch.look() {
-                if let Err(e) = session.follow(&watch, &config, false) {
+                if let Err(e) = session.follow(&watch, &config, &library, false) {
                     eprintln!("cannot record: {e}");
                 }
+                control.publish(&session.status(&watch, &config));
+            } else if session.file_gave_out() {
                 control.publish(&session.status(&watch, &config));
             }
         }
@@ -152,9 +165,16 @@ fn record() -> Result<(), Box<dyn Error>> {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
                         let _ = clips.send((library.clip_path(&target.title, &local_time()), clip));
+                        // In a session being recorded whole, the clip is marked too.
+                        recorder.bookmark();
                     }
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
+            }
+            // The record key: the whole session to a file from now on, or no longer.
+            Wake::Event(4) => {
+                session.record_or_stop(&library);
+                control.publish(&session.status(&watch, &config));
             }
             Wake::Event(2) => {
                 let changed = match Config::load(&Config::path()) {
@@ -167,15 +187,15 @@ fn record() -> Result<(), Box<dyn Error>> {
                 };
                 let anew = changed.capture != config.capture || changed.audio != config.audio;
                 let old = std::mem::replace(&mut config, changed);
+                library = Library::new(&config.library_dir);
                 // A recording under way starts over with the new settings before the old
                 // one stops, so settings that cannot be recorded with leave it running.
-                if let Err(e) = session.follow(&watch, &config, anew) {
+                if let Err(e) = session.follow(&watch, &config, &library, anew) {
                     eprintln!("settings not applied: {e}");
                     config.capture = old.capture;
                     config.audio = old.audio;
                 }
-                keys::rebind(config.hotkeys.clip);
-                library = Library::new(&config.library_dir);
+                keys::rebind(&hotkeys(&config));
                 announce(&config, &library);
                 // A change of how loud the sounds are is heard as it is made.
                 if cues::set(&config.sounds) {
@@ -186,7 +206,7 @@ fn record() -> Result<(), Box<dyn Error>> {
             // Another of the open games was picked in the viewer.
             Wake::Event(3) => {
                 if watch.play(control.wanted()) {
-                    if let Err(e) = session.follow(&watch, &config, false) {
+                    if let Err(e) = session.follow(&watch, &config, &library, false) {
                         eprintln!("cannot record: {e}");
                     }
                     control.publish(&session.status(&watch, &config));
@@ -204,8 +224,17 @@ fn record() -> Result<(), Box<dyn Error>> {
     drop(clips);
     let _ = saver.join();
     session.stop();
+    // A session being recorded whole has ended with it, and its file is made whole.
+    session::finish();
     unsafe { MFShutdown()? };
     Ok(())
+}
+
+/// The keys listened for: the clip key, then the record key. The record key is not
+/// listened for while it is the clip key too, which then only clips.
+fn hotkeys(config: &Config) -> [Option<Hotkey>; 2] {
+    let Hotkeys { clip, record } = config.hotkeys;
+    [Some(clip), (record != clip).then_some(record)]
 }
 
 fn announce(config: &Config, library: &Library) {
@@ -215,6 +244,17 @@ fn announce(config: &Config, library: &Library) {
         config.capture.clip_seconds,
         library.root().display()
     );
+    match hotkeys(config)[1] {
+        Some(record) => println!(
+            "{record} starts recording the whole session to a file, and stops it{}",
+            if config.recording.auto {
+                "; every game is recorded from when it starts being played"
+            } else {
+                ""
+            }
+        ),
+        None => println!("no record key: it is set to the clip key"),
+    }
     println!(
         "{}",
         match config.capture.target {
@@ -271,25 +311,113 @@ impl Target {
     }
 }
 
+/// Whether the session is to be written to a file whole, and which game that was decided
+/// for. A file holds one game's session.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Whole {
+    wanted: bool,
+    game: Option<u32>,
+}
+
+impl Whole {
+    /// Told which game is being played now. True if that is another game than before, or
+    /// no game where there was one: a file under way was that one's, and ends. A game that
+    /// starts being played is recorded whole when `auto` says every game is.
+    fn played(&mut self, game: Option<u32>, auto: bool) -> bool {
+        if game == self.game {
+            return false;
+        }
+        self.game = game;
+        self.wanted = auto && game.is_some();
+        true
+    }
+
+    /// The record key was pressed, with a file being written or not: it starts one, or
+    /// ends the one there is.
+    fn pressed(&mut self, recording: bool) {
+        self.wanted = !recording;
+    }
+}
+
 /// The recording under way, if there is one.
 #[derive(Default)]
 struct Session {
     running: Option<(Recorder, Target)>,
     /// What last refused to start, so it is not tried again every second.
     refused: Option<Target>,
+    whole: Whole,
 }
 
 impl Session {
     /// Starts, stops or re-aims the recording to match the game being played and the
-    /// settings. `anew` has a recording under way start over, for changed settings. True if
-    /// what is recorded changed. A recording that will not start leaves the one under way
-    /// running.
+    /// settings, and the file the session is written to whole with it. `anew` has a
+    /// recording under way start over, for changed settings. True if what is recorded
+    /// changed. A recording that will not start leaves the one under way running.
     fn follow(
         &mut self,
         watch: &Watch,
         config: &Config,
+        library: &Library,
         anew: bool,
     ) -> windows::core::Result<bool> {
+        let aimed = self.aim(watch, config, anew);
+        let game = watch.game().map(|game| game.process);
+        if self.whole.played(game, config.recording.auto)
+            && let Some((recorder, _)) = &mut self.running
+        {
+            // The recording may be the same one, with another game or none in it now
+            // (the whole display): the file was the last game's.
+            recorder.end_recording();
+        }
+        self.keep_file(library);
+        aimed
+    }
+
+    /// Has the session written to a file exactly while that is wanted and something is
+    /// being recorded. A recording that started over has no file yet, and gets a new one.
+    fn keep_file(&mut self, library: &Library) {
+        let Some((recorder, target)) = &mut self.running else {
+            return;
+        };
+        match (self.whole.wanted, recorder.recording().is_some()) {
+            (true, false) => {
+                let path = library.clip_path(&target.title, &local_time());
+                println!("recording the session to {}", path.display());
+                recorder.record(&path);
+            }
+            (false, true) => {
+                recorder.end_recording();
+            }
+            _ => {}
+        }
+    }
+
+    /// The record key: starts writing the session to a file, or ends the file.
+    fn record_or_stop(&mut self, library: &Library) {
+        let Some((recorder, _)) = &self.running else {
+            println!("no recording: no game is open, and only games are recorded");
+            return;
+        };
+        self.whole.pressed(recorder.recording().is_some());
+        self.keep_file(library);
+    }
+
+    /// Whether the session's file has stopped being written by itself, which its thread
+    /// has said why. It is not started again until asked for.
+    fn file_gave_out(&mut self) -> bool {
+        let Some((recorder, _)) = &mut self.running else {
+            return false;
+        };
+        if !recorder.recording_gave_out() {
+            return false;
+        }
+        recorder.end_recording();
+        self.whole.wanted = false;
+        true
+    }
+
+    /// Starts, stops or re-aims the recording itself.
+    fn aim(&mut self, watch: &Watch, config: &Config, anew: bool) -> windows::core::Result<bool> {
         let Some(wanted) = Target::wanted(watch.game(), config.capture.target) else {
             return Ok(self.stop());
         };
@@ -345,7 +473,7 @@ impl Session {
     /// empty. The games open are listed whether or not one is being recorded, the ones
     /// last in front if there are more than fit.
     fn status(&self, watch: &Watch, config: &Config) -> Status {
-        let (app, recording, whole_display) =
+        let (app, recording, whole_display, session) =
             self.running
                 .as_ref()
                 .map_or_else(Default::default, |(recorder, target)| {
@@ -353,12 +481,14 @@ impl Session {
                         target.title.clone(),
                         recorder.describe(),
                         target.window.is_none(),
+                        recorder.recording().is_some(),
                     )
                 });
         Status {
             app,
             recording,
             whole_display,
+            session,
             game: watch.game().map(|game| game.process),
             logo: watch.game().map_or_else(Vec::new, |game| {
                 game.logo
@@ -500,6 +630,55 @@ mod tests {
         // Desktop: the whole display always, filed under the game while one is open.
         assert_eq!(of(Some(&game), ClipTarget::Desktop), display("Wardogs"));
         assert_eq!(of(None, ClipTarget::Desktop), display("Desktop"));
+    }
+
+    #[test]
+    fn every_game_is_recorded_whole_only_when_the_settings_say_so() {
+        let mut whole = Whole::default();
+        // No game yet, then one: recorded from when it starts being played.
+        assert!(!whole.played(None, true));
+        assert!(whole.played(Some(7), true));
+        assert!(whole.wanted);
+        // The same game a second later changes nothing, whatever the setting is now.
+        assert!(!whole.played(Some(7), false));
+        assert!(whole.wanted);
+        // It closes: its file ends, and nothing is recorded with no game.
+        assert!(whole.played(None, true));
+        assert!(!whole.wanted);
+        // With the setting off a game is not recorded until the key is pressed.
+        assert!(whole.played(Some(8), false));
+        assert!(!whole.wanted);
+    }
+
+    #[test]
+    fn the_record_key_starts_a_file_and_ends_it() {
+        let mut whole = Whole::default();
+        whole.played(Some(7), false);
+        whole.pressed(false);
+        assert!(whole.wanted);
+        whole.pressed(true);
+        assert!(!whole.wanted);
+        // A game recorded by the setting is stopped by the key, and stays stopped.
+        whole.played(Some(8), true);
+        whole.pressed(true);
+        assert!(!whole.wanted);
+        assert!(!whole.played(Some(8), true));
+        assert!(!whole.wanted);
+        // Another game being played is another session: the key's file ends with the last.
+        whole.pressed(false);
+        assert!(whole.played(Some(9), false));
+        assert!(!whole.wanted);
+    }
+
+    #[test]
+    fn the_record_key_is_not_heard_while_it_is_the_clip_key() {
+        let mut config = Config::default();
+        assert_eq!(
+            hotkeys(&config),
+            [Some(config.hotkeys.clip), Some(config.hotkeys.record)]
+        );
+        config.hotkeys.record = config.hotkeys.clip;
+        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
     }
 
     #[test]
