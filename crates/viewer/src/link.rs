@@ -223,3 +223,26 @@ pub fn start() -> io::Result<()> {
         .spawn()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format;
+
+    /// Prints what the top bar would say of the recorder that is running, for checking
+    /// the two against each other with no window:
+    /// `cargo test -p replay-viewer says_of_the_running_recorder -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a recorder running"]
+    fn what_the_top_bar_says_of_the_running_recorder() {
+        let status = look()
+            .expect("a recorder running")
+            .expect("its status note");
+        let (state, game) = format::clipping(Some(&status));
+        println!(
+            "top bar: {state} {} (session: {})",
+            game.unwrap_or_default(),
+            status.session
+        );
+    }
+}
