@@ -176,6 +176,46 @@ pub fn icon_by_words(glyph: &'static str) -> Div {
     icon(glyph).relative().top(px(1.))
 }
 
+/// A button that is an icon alone: square, no border, lit when pointed at or `lit`.
+pub fn icon_button(id: impl Into<ElementId>, glyph: &'static str, lit: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .when(lit, |button| button.bg(theme::hover()))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon(glyph).text_size(px(16.)))
+}
+
+/// The few words that say what an icon alone does, shown a moment after the mouse comes
+/// to rest on it: `.tooltip(tip("Audio tracks"))`. GPUI hangs it below and right of
+/// the mouse.
+pub fn tip(words: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(words)).into()
+}
+
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::raised())
+            .text_xs()
+            .text_color(theme::text())
+            .child(self.0)
+    }
+}
+
 /// Windows' icons for an arrow going into a box, a sound, a folder and a bin.
 const COMPRESS: &str = "\u{e944}";
 const AUDIO: &str = "\u{e8d6}";
