@@ -102,6 +102,9 @@ pub enum Event {
     Closed,
     /// The clip at this path was written: a new one, or one cut down under its old name.
     Changed(PathBuf),
+    /// The player has let go of the clip at this path for another, and this is to be
+    /// written into its file (`write_muted`): which of its sounds are muted.
+    Left(PathBuf, Muted),
 }
 
 /// What on the trim bar the mouse has hold of.
@@ -159,7 +162,6 @@ pub struct Player {
     saving: bool,
     /// The picture is off the window, for something of the window's own to show there.
     covered: bool,
-    note: Option<SharedString>,
     problem: Option<SharedString>,
     keys: FocusHandle,
     _events: Task<()>,
@@ -205,7 +207,6 @@ impl Player {
             making: None,
             saving: false,
             covered: false,
-            note: None,
             problem: None,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
@@ -601,7 +602,6 @@ impl Player {
             }
             Grip::Playhead => self.seek(time),
         }
-        self.note = None;
         cx.notify();
     }
 
@@ -642,7 +642,6 @@ impl Player {
         }
         self.playing = false;
         self.saving = true;
-        self.note = None;
         self.problem = None;
         let clip = self.clip.clone();
         let library = self.library.clone();
@@ -660,38 +659,53 @@ impl Player {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                // The clip's file is the cut now, and says what the cut was given.
-                if over && written.is_ok() {
-                    this.said = muted;
-                }
-                this.saved(over, written, window, cx);
+                this.saved(over, muted, written, window, cx);
             });
         })
         .detach();
         cx.notify();
     }
 
+    /// A save has ended. The cut is what plays from here on: the clip cut down under its
+    /// own name, or the copy in place of the clip it was made of. `muted` is what the cut
+    /// was written with.
     fn saved(
         &mut self,
         over: bool,
+        muted: Muted,
         written: Result<PathBuf, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.saving = false;
         match written {
-            Ok(clip) => {
-                cx.emit(Event::Changed(clip));
-                // The clip a copy was made of stays open as it was, handles and all.
-                self.note = Some(if over { "Saved" } else { "Copy saved" }.into());
+            Ok(cut) => {
+                cx.emit(Event::Changed(cut.clone()));
+                // The clip a copy was made of is let go of as it is when the player is
+                // left: what was muted in it here is written into its file.
+                if !over && let Some((clip, muted)) = self.leave() {
+                    cx.emit(Event::Left(clip, muted));
+                }
+                // The cut's file says what the cut was given.
+                self.said = muted;
+                let file = std::fs::metadata(&cut).ok();
+                self.clip = ClipFile {
+                    size: file.as_ref().map_or(self.clip.size, |file| file.len()),
+                    saved: file
+                        .and_then(|file| file.modified().ok())
+                        .unwrap_or(self.clip.saved),
+                    game: std::mem::take(&mut self.clip.game),
+                    path: cut,
+                };
+                self.open(window, cx);
             }
-            Err(e) => self.problem = Some(format!("The clip was not saved: {e}").into()),
-        }
-        if over {
-            if let Ok(file) = std::fs::metadata(&self.clip.path) {
-                self.clip.size = file.len();
+            Err(e) => {
+                self.problem = Some(format!("The clip was not saved: {e}").into());
+                // The clip was let go of to be written over, and a copy's is still open.
+                if over {
+                    self.open(window, cx);
+                }
             }
-            self.open(window, cx);
         }
         cx.notify();
     }
@@ -829,8 +843,6 @@ impl Player {
             format::moment(self.at),
             format::moment(self.length)
         );
-        let said = self.problem.clone().or_else(|| self.note.clone());
-        let failed = self.problem.is_some();
         div()
             .h(px(52.))
             .px_4()
@@ -879,12 +891,8 @@ impl Player {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .text_color(if failed {
-                        theme::problem()
-                    } else {
-                        theme::muted()
-                    })
-                    .children(said),
+                    .text_color(theme::problem())
+                    .children(self.problem.clone()),
             )
             .child(
                 button("save-copy", "Save copy", false)

@@ -2,6 +2,7 @@
 //! settings.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use gpui::{
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
+use replay_core::mp4::Muted;
 
 use crate::gallery::{Gallery, Open};
 use crate::player::Player;
@@ -383,11 +385,25 @@ impl Viewer {
                     this.gallery
                         .update(cx, |gallery, cx| gallery.forget(clip, cx));
                 }
+                player::Event::Left(clip, muted) => this.write_muted(clip.clone(), *muted, cx),
             },
         ));
         self.player = Some(player);
         self.page = Page::Clips;
         cx.notify();
+    }
+
+    /// Writes into a clip the player has let go of which of its sounds are muted, and has
+    /// its card say so.
+    fn write_muted(&self, clip: PathBuf, muted: Muted, cx: &mut Context<Self>) {
+        let gallery = self.gallery.clone();
+        cx.spawn(async move |_, cx| {
+            let written = clip.clone();
+            cx.background_spawn(async move { player::write_muted(&written, muted) })
+                .await;
+            gallery.update(cx, |gallery, cx| gallery.read_again(&clip, cx));
+        })
+        .detach();
     }
 
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -396,19 +412,12 @@ impl Viewer {
         let left = self.player.take();
         self._player = None;
         // A sound muted in the clip, or let be heard again, is written into the clip's
-        // file now that the player has let go of it, and its card then says so.
+        // file now that the player has let go of it.
         if let Some((clip, muted)) = left
             .as_ref()
             .and_then(|player| player.update(cx, |player, _| player.leave()))
         {
-            let gallery = self.gallery.clone();
-            cx.spawn(async move |_, cx| {
-                let written = clip.clone();
-                cx.background_spawn(async move { player::write_muted(&written, muted) })
-                    .await;
-                gallery.update(cx, |gallery, cx| gallery.read_again(&clip, cx));
-            })
-            .detach();
+            self.write_muted(clip, muted, cx);
         }
         let left = left.is_some();
         if self.page != page || left {
