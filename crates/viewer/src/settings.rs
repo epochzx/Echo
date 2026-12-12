@@ -1593,9 +1593,9 @@ fn about_hotkey(key: Key, hotkeys: &Hotkeys) -> &'static str {
     match (key, waits) {
         (Key::Clip, false) => "",
         (Key::Clip, true) => "Clips when the key is let go: holding it is the recording hotkey",
-        (Key::Record, false) => "Hotkey to begin recording your entire game session",
+        (Key::Record, false) => "Hotkey to begin recording your game session",
         (Key::Record, true) => {
-            "Hotkey to begin recording your entire game session. It acts when the key is \
+            "Hotkey to begin recording your game session. It acts when the key is \
              let go: holding it is the clip hotkey"
         }
     }
