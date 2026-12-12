@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Subscription, Task, Window,
-    canvas, div, img, prelude::*, px, relative,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use replay_core::library::{ClipFile, Library};
@@ -21,8 +21,8 @@ use replay_core::mp4::Muted;
 use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
-use crate::widgets::{button, icon, icon_by_words};
-use crate::{filmstrip, format, theme, trim};
+use crate::widgets::{ClipAction, button, clip_menu, dots, icon, icon_by_words};
+use crate::{files, filmstrip, format, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
 const BAR: f32 = 56.;
@@ -61,6 +61,10 @@ pub const MICROPHONE_OFF: &str = "\u{ec54}";
 /// was reading the clip may take a moment to have let go of it.
 const WRITE_TRIES: u32 = 10;
 const WRITE_WAIT: Duration = Duration::from_millis(50);
+/// How many more times, and how far apart, a clip that was open here is sent to the
+/// Recycle Bin: a thread making a picture of it finishes that one before it lets go.
+const RECYCLE_TRIES: u32 = 10;
+const RECYCLE_WAIT: Duration = Duration::from_millis(100);
 
 /// The two things a clip's sound is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +104,8 @@ fn holds_both_apart(tracks: &[(bool, bool)]) -> bool {
 pub enum Event {
     /// The player was left.
     Closed,
-    /// The clip at this path was written: a new one, or one cut down under its old name.
+    /// The clip at this path was written (a new one, or one cut down under its old name)
+    /// or was deleted.
     Changed(PathBuf),
     /// The player has let go of the clip at this path for another, and this is to be
     /// written into its file (`write_muted`): which of its sounds are muted.
@@ -160,8 +165,14 @@ pub struct Player {
     /// Holds the clip's file open while they are being made.
     making: Option<filmstrip::Making>,
     saving: bool,
+    /// The clip is on its way to the Recycle Bin, or is there.
+    deleting: bool,
     /// The picture is off the window, for something of the window's own to show there.
     covered: bool,
+    /// The clip's menu is open, which takes the picture off the window too.
+    menu: bool,
+    /// Where the button that opens the menu is on the window.
+    menu_button: Rc<Cell<Bounds<Pixels>>>,
     problem: Option<SharedString>,
     keys: FocusHandle,
     _events: Task<()>,
@@ -206,7 +217,11 @@ impl Player {
             strip: Vec::new(),
             making: None,
             saving: false,
+            deleting: false,
             covered: false,
+            // `REPLAY_SHOW=player,menu` opens with the menu showing, for a look.
+            menu: crate::shown("menu"),
+            menu_button: Default::default(),
             problem: None,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
@@ -280,7 +295,7 @@ impl Player {
             });
         match opened {
             Ok(video) => {
-                if self.covered {
+                if self.covered || self.menu {
                     video.show(false);
                 }
                 self.video = Some(Rc::new(video));
@@ -387,7 +402,8 @@ impl Player {
     /// under way: the cut is written muted as the clip is here.
     pub fn leave(&mut self) -> Option<(PathBuf, Muted)> {
         let muted = self.muted();
-        if muted == self.said || self.saving {
+        // Nor for a clip that is being deleted: there is no file left to write it into.
+        if muted == self.said || self.busy() {
             return None;
         }
         self.said = muted;
@@ -528,9 +544,98 @@ impl Player {
     /// picture is a window of its own, over anything drawn under it.
     pub fn cover(&mut self, covered: bool) {
         self.covered = covered;
+        self.show_picture();
+    }
+
+    /// Has the picture on the window unless something of the window's own shows where it
+    /// is: a list of the top bar's, or the clip's menu.
+    fn show_picture(&self) {
         if let Some(video) = &self.video {
-            video.show(!covered);
+            video.show(!(self.covered || self.menu));
         }
+    }
+
+    /// Opens the clip's menu, or closes it. ⚠️ It hangs over the picture, which is a
+    /// window of its own over anything drawn here, so the picture is off the window while
+    /// the menu is open. The clip goes on playing.
+    fn show_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.menu = open;
+        self.show_picture();
+        cx.notify();
+    }
+
+    /// Does what a line of the clip's menu asks.
+    fn asked(&mut self, action: ClipAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_menu(false, cx);
+        match action {
+            // Compress is here for when it is built; for now it only closes the menu.
+            ClipAction::Compress => {}
+            ClipAction::ShowInFolder => self.show_in_folder(cx),
+            ClipAction::Delete => self.delete(window, cx),
+        }
+    }
+
+    /// Opens Explorer on the clip's folder with the clip selected.
+    fn show_in_folder(&mut self, cx: &mut Context<Self>) {
+        let clip = self.clip.path.clone();
+        cx.spawn(async move |this, cx| {
+            let shown = cx
+                .background_spawn(async move { files::show_in_folder(&clip) })
+                .await;
+            if let Err(e) = shown {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(format!("Explorer could not be opened: {e}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Sends the clip to the Recycle Bin and goes back to the clips. If it cannot be
+    /// sent, the clip is opened again and the reason shown.
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        // The clip cannot be moved while it is held open to play, or while pictures are
+        // being made of it.
+        if let Some(video) = self.video.take() {
+            video.close();
+        }
+        self.making = None;
+        self.playing = false;
+        self.deleting = true;
+        self.problem = None;
+        let clip = self.clip.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let file = clip.clone();
+            let done = cx.background_spawn(async move { recycle(&file) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match done {
+                    // It stays `deleting`, so that leaving writes nothing into a file
+                    // that is gone. Told after the change: leaving is the last thing the
+                    // window hears from here.
+                    Ok(()) => {
+                        cx.emit(Event::Changed(clip));
+                        cx.emit(Event::Closed);
+                    }
+                    Err(e) => {
+                        this.deleting = false;
+                        this.problem = Some(format!("The clip was not deleted: {e}").into());
+                        this.open(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A save or a deletion is under way, and the clip is not to be touched meanwhile.
+    fn busy(&self) -> bool {
+        self.saving || self.deleting
     }
 
     fn seek_in_flight(&self) -> bool {
@@ -548,7 +653,7 @@ impl Player {
     }
 
     fn take_hold(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if self.length <= 0. || self.saving {
+        if self.length <= 0. || self.busy() {
             return;
         }
         let track = self.track.get();
@@ -623,7 +728,7 @@ impl Player {
 
     /// Writes the part between the handles: over the clip itself, or as a new clip.
     fn save(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || !self.trimmed() {
+        if self.busy() || !self.trimmed() {
             return;
         }
         let start = Duration::from_secs_f64(self.start);
@@ -756,14 +861,74 @@ impl Player {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(SharedString::from(self.clip.game.clone())),
             )
+            // The name takes the room left over, which puts the menu's button at the
+            // header's right end.
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
                     .text_color(theme::muted())
                     .child(name),
             )
+            .child(self.menu_button(cx))
+            .when(self.menu, |header| header.child(self.menu_list(cx)))
+    }
+
+    /// The button that opens the clip's menu: the one a card has.
+    fn menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let place = self.menu_button.clone();
+        let offered = !self.busy();
+        div()
+            .id("clip-menu-button")
+            .relative()
+            .size(px(28.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .when(self.menu, |button| button.bg(theme::hover()))
+            .when(!offered, |button| button.opacity(0.4))
+            .when(offered, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_menu(!this.menu, cx)))
+            })
+            .child(
+                canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(dots())
+    }
+
+    /// The clip's menu, hung from its button's right end.
+    fn menu_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = self.menu_button.get();
+        let button_place = self.menu_button.clone();
+        deferred(
+            anchored()
+                .anchor(Anchor::TopRight)
+                .position(point(button.right(), button.bottom() + px(4.)))
+                .snap_to_window()
+                .child(
+                    clip_menu(cx.listener(|this, action: &ClipAction, window, cx| {
+                        this.asked(*action, window, cx);
+                    }))
+                    .on_mouse_down_out(cx.listener(
+                        move |this, event: &MouseDownEvent, _, cx| {
+                            // A press on the button closes the menu itself.
+                            if !button_place.get().contains(&event.position) {
+                                this.show_menu(false, cx);
+                            }
+                        },
+                    )),
+                ),
+        )
+        .with_priority(1)
     }
 
     fn picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -785,6 +950,7 @@ impl Player {
             .when(self.saving && self.video.is_none(), |space| {
                 space.child("Saving\u{2026}")
             })
+            .when(self.deleting, |space| space.child("Deleting\u{2026}"))
             // The picture itself is a window of the engine's, laid over this space and
             // sized to the picture's own shape. This only says where.
             .child(
@@ -836,7 +1002,7 @@ impl Player {
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.length > 0. && !self.saving;
+        let ready = self.length > 0. && !self.busy();
         let can_save = ready && self.trimmed();
         let times = format!(
             "{} / {}",
@@ -1126,6 +1292,21 @@ pub fn write_muted(clip: &Path, muted: Muted) {
     }
 }
 
+/// Sends a clip that was open in the player to the Recycle Bin, trying again for a second
+/// while whatever was reading it has yet to let go.
+fn recycle(clip: &Path) -> std::io::Result<()> {
+    let mut binned = files::recycle(clip);
+    for _ in 0..RECYCLE_TRIES {
+        // A clip that is gone was not held open: more tries would not find it.
+        if binned.is_ok() || !clip.exists() {
+            break;
+        }
+        std::thread::sleep(RECYCLE_WAIT);
+        binned = files::recycle(clip);
+    }
+    binned
+}
+
 /// Whether the window was opened to be looked at (`REPLAY_SHOW`), not to be used.
 fn looked_at() -> bool {
     std::env::var_os("REPLAY_SHOW").is_some()
@@ -1239,6 +1420,8 @@ impl Render for Player {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "space" => this.toggle(cx),
+                    // Escape closes the menu if it is open, and leaves the clip if not.
+                    "escape" if this.menu => this.show_menu(false, cx),
                     "escape" => cx.emit(Event::Closed),
                     _ => {}
                 }

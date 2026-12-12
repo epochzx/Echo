@@ -25,7 +25,7 @@ use replay_core::mp4::About;
 
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
-use crate::widgets::{button, danger_button, icon, icon_by_words};
+use crate::widgets::{ClipAction, button, clip_menu, danger_button, dots, icon, icon_by_words};
 use crate::{files, format, theme};
 
 /// Space around the grid and between cards.
@@ -855,14 +855,7 @@ impl Gallery {
                                 this.menu = Some((for_button.clone(), event.position()));
                                 cx.notify();
                             }))
-                            // Three dots, one over another.
-                            .child(
-                                div().flex().flex_col().gap(px(3.)).children(
-                                    (0..3).map(|_| {
-                                        div().size(px(3.)).rounded_full().bg(theme::muted())
-                                    }),
-                                ),
-                            ),
+                            .child(dots()),
                     ),
             )
             .into_any_element()
@@ -870,41 +863,25 @@ impl Gallery {
 
     /// The menu for one clip, with its corner at `at`.
     fn clip_menu(&self, clip: &Path, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let to_show = clip.to_owned();
-        let to_delete = clip.to_owned();
+        let clip = clip.to_owned();
         deferred(
             anchored().position(at).snap_to_window().child(
-                div()
-                    .id("clip-menu")
-                    .occlude()
-                    .w(px(210.))
-                    .p_1()
-                    .flex()
-                    .flex_col()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::raised())
-                    .shadow_lg()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }))
-                    // Compress is here for when it is built; for now it only closes the menu.
-                    .child(
-                        menu_item("compress", COMPRESS, "Compress").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.menu = None;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(menu_item("show", FOLDER, "Open File Location").on_click(
-                        cx.listener(move |this, _, _, cx| this.show_in_folder(to_show.clone(), cx)),
-                    ))
-                    .child(dangerous_menu_item("delete", DELETE, "Delete").on_click(
-                        cx.listener(move |this, _, _, cx| this.delete(to_delete.clone(), cx)),
-                    )),
+                clip_menu(
+                    cx.listener(move |this, action: &ClipAction, _, cx| match action {
+                        // Compress is here for when it is built; for now it only closes
+                        // the menu.
+                        ClipAction::Compress => {
+                            this.menu = None;
+                            cx.notify();
+                        }
+                        ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
+                        ClipAction::Delete => this.delete(clip.clone(), cx),
+                    }),
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                })),
             ),
         )
         .with_priority(1)
@@ -1064,11 +1041,7 @@ impl Gallery {
     }
 }
 
-/// Windows' icons for an arrow going into a box, a folder and a bin.
-const COMPRESS: &str = "\u{e944}";
-const FOLDER: &str = "\u{e838}";
-const DELETE: &str = "\u{e74d}";
-/// And for a filter, an order, a list that drops down and a tick.
+/// Windows' icons for a filter, an order, a list that drops down and a tick.
 const FILTER: &str = "\u{e71c}";
 const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
@@ -1158,49 +1131,6 @@ fn games_in(all: &[ClipFile]) -> Vec<String> {
     }
     games.sort_by_key(|game| game.to_lowercase());
     games
-}
-
-/// One line of a clip's menu.
-fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(32.))
-        .px_2()
-        .flex()
-        .items_center()
-        .gap_3()
-        .rounded_sm()
-        .text_sm()
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
-        .child(
-            icon_by_words(glyph)
-                .text_size(px(14.))
-                .text_color(theme::muted()),
-        )
-        .child(label)
-}
-
-/// A line of a clip's menu that destroys something: red, icon and words.
-fn dangerous_menu_item(
-    id: &'static str,
-    glyph: &'static str,
-    label: &'static str,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(32.))
-        .px_2()
-        .flex()
-        .items_center()
-        .gap_3()
-        .rounded_sm()
-        .text_sm()
-        .text_color(theme::problem())
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
-        .child(icon_by_words(glyph).text_size(px(14.)))
-        .child(label)
 }
 
 struct Scrollbar {

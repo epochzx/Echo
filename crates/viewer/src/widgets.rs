@@ -1,7 +1,12 @@
 //! The few controls the window needs, as plain styled boxes. Each returns the element for
 //! the caller to hang a click on.
 
-use gpui::{Div, ElementId, Rgba, SharedString, Stateful, div, prelude::*, px, relative};
+use std::rc::Rc;
+
+use gpui::{
+    App, ClickEvent, Div, ElementId, Rgba, SharedString, Stateful, Window, div, prelude::*, px,
+    relative,
+};
 
 use crate::theme;
 
@@ -131,6 +136,98 @@ pub fn icon(glyph: &'static str) -> Div {
 /// where the words themselves are drawn.
 pub fn icon_by_words(glyph: &'static str) -> Div {
     icon(glyph).relative().top(px(1.))
+}
+
+/// Windows' icons for an arrow going into a box, a folder and a bin.
+const COMPRESS: &str = "\u{e944}";
+const FOLDER: &str = "\u{e838}";
+const DELETE: &str = "\u{e74d}";
+
+/// What a clip's menu can be asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipAction {
+    Compress,
+    ShowInFolder,
+    Delete,
+}
+
+/// The three dots, one over another, on a button that opens a clip's menu.
+pub fn dots() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme::muted())))
+}
+
+/// A clip's menu: the same lines on a card and in the player. `asked` hears which line
+/// was clicked; the caller places it, and closes it on a press elsewhere.
+pub fn clip_menu(asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let asked = Rc::new(asked);
+    let ask = |action: ClipAction| {
+        let asked = asked.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| asked(&action, window, cx)
+    };
+    div()
+        .id("clip-menu")
+        .occlude()
+        .w(px(210.))
+        .p_1()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::raised())
+        .shadow_lg()
+        .child(menu_item("compress", COMPRESS, "Compress").on_click(ask(ClipAction::Compress)))
+        .child(
+            menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
+        )
+        .child(dangerous_menu_item("delete", DELETE, "Delete").on_click(ask(ClipAction::Delete)))
+}
+
+/// One line of a clip's menu.
+fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(
+            icon_by_words(glyph)
+                .text_size(px(14.))
+                .text_color(theme::muted()),
+        )
+        .child(label)
+}
+
+/// A line of a clip's menu that destroys something: red, icon and words.
+fn dangerous_menu_item(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .text_color(theme::problem())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon_by_words(glyph).text_size(px(14.)))
+        .child(label)
 }
 
 /// A small label in a box, like a key cap.
