@@ -21,6 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
       - name: Check the tag is the version in Cargo.toml
         if: github.ref_type == 'tag'
         shell: pwsh
@@ -29,12 +35,6 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "The tag is $env:GITHUB_REF_NAME but Cargo.toml says $version."
           }
-
-      - name: Install Rust
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
 
       # build.rs bakes in whatever key file the builder has, where art.rs looks for one.
       - name: Put the art key where the build reads it
