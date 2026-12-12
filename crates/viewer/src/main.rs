@@ -16,6 +16,7 @@ mod format;
 mod gallery;
 mod link;
 mod logo;
+mod place;
 mod player;
 mod saving_audio;
 mod settings;
@@ -33,7 +34,7 @@ mod zoom;
 
 use echo_core::config::Config;
 use futures::StreamExt;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, TitlebarOptions, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
 use crate::link::Asked;
@@ -100,22 +101,31 @@ fn main() {
         Some(asked)
     };
     application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        // Where it was last closed, and as big.
+        let (display_id, window_bounds) = place::opening(cx);
         let opening = cx.open_window(
             WindowOptions {
                 focus: !looked_at,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
+                display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Echo".into()),
                     // The top bar is the title bar.
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(760.), px(480.))),
+                window_min_size: Some(size(px(place::SMALLEST.0), px(place::SMALLEST.1))),
                 app_id: Some("Echo".to_owned()),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| Viewer::new(page, window, cx)),
+            move |window, cx| {
+                // Kept as it closes: once closed, where it was can no longer be asked.
+                window.on_window_should_close(cx, |window, cx| {
+                    place::keep(window, cx);
+                    true
+                });
+                cx.new(|cx| Viewer::new(page, window, cx))
+            },
         );
         cx.spawn(async move |cx| {
             let window = match opening.await {
@@ -138,7 +148,10 @@ fn main() {
                         });
                     }
                     // Exit on the tray icon, which stops the recorder too.
-                    Asked::Close => cx.update(|cx| cx.quit()),
+                    Asked::Close => cx.update(|cx| {
+                        place::keep_all(cx);
+                        cx.quit()
+                    }),
                 }
             }
         })

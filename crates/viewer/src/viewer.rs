@@ -247,8 +247,16 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             // Off the window's thread: it waits for the recorder to stop.
             let applied = cx.background_spawn(async { update::apply(&[]) }).await;
+            if applied.is_ok() {
+                // The new viewer the updater opens comes up where this one was.
+                cx.update(|cx| {
+                    crate::place::keep_all(cx);
+                    cx.quit()
+                });
+                return;
+            }
             let _ = this.update(cx, |this, cx| match applied {
-                Ok(()) => cx.quit(),
+                Ok(()) => {}
                 Err(e) => {
                     this.updating = false;
                     this.problem = Some(format!("Echo could not update: {e}.").into());
