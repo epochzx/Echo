@@ -204,6 +204,43 @@ impl Compression {
     }
 }
 
+/// The box a list that drops down, or a menu, is drawn in, over whatever is under it.
+/// The caller places it, sizes it and closes it on a press elsewhere.
+pub fn list_box(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .p_1()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::raised())
+        .shadow_lg()
+}
+
+/// A line of a list that drops down, bright if it is the one `picked`. The caller gives
+/// it its words and its click.
+pub fn list_line(id: impl Into<ElementId>, picked: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px_2()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_sm()
+        .text_sm()
+        .text_color(if picked {
+            theme::text()
+        } else {
+            theme::muted()
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+}
+
 /// A clip's menu: the same lines on a card and in the player. `asked` hears which line
 /// was clicked; the caller places it, and closes it on a press elsewhere.
 pub fn clip_menu(
@@ -215,18 +252,8 @@ pub fn clip_menu(
         let asked = asked.clone();
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| asked(&action, window, cx)
     };
-    div()
-        .id("clip-menu")
-        .occlude()
+    list_box("clip-menu")
         .w(px(210.))
-        .p_1()
-        .flex()
-        .flex_col()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::raised())
-        .shadow_lg()
         .child(match compression {
             Compression::Done => done_menu_item("compress", COMPRESS, "Compressed"),
             Compression::Taken => done_menu_item("compress", COMPRESS, "Compress"),

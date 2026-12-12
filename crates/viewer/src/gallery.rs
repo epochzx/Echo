@@ -29,7 +29,7 @@ use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_ending, button,
-    clip_menu, danger_button, dots, icon, icon_by_words,
+    clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line,
 };
 use crate::{files, format, theme};
 
@@ -744,12 +744,15 @@ impl Gallery {
 
     /// The bar over the clips: which game, what order, and what to do with the selection.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut games: Vec<(SharedString, bool, Pick)> =
-            vec![("All games".into(), self.game.is_none(), Pick::Game(None))];
-        games.extend(games_in(&self.all).into_iter().map(|game| {
-            let picked = self.game.as_deref() == Some(game.as_str());
-            (game.clone().into(), picked, Pick::Game(Some(game)))
-        }));
+        // The games are gone through only for the list that shows them.
+        let mut games: Vec<(SharedString, bool, Pick)> = Vec::new();
+        if self.choosing == Some(Choosing::Game) {
+            games.push(("All games".into(), self.game.is_none(), Pick::Game(None)));
+            games.extend(games_in(&self.all).into_iter().map(|game| {
+                let picked = self.game.as_deref() == Some(game.as_str());
+                (game.clone().into(), picked, Pick::Game(Some(game)))
+            }));
+        }
         let orders = SORTS
             .into_iter()
             .map(|sort| (sort.label().into(), sort == self.sort, Pick::Sort(sort)))
@@ -852,23 +855,13 @@ impl Gallery {
             .when(open, |control| {
                 control.child(
                     deferred(
-                        div()
-                            .id(("choices", which as usize))
-                            .occlude()
+                        list_box(("choices", which as usize))
                             .absolute()
                             .top(px(34.))
                             .left_0()
                             .min_w(px(200.))
                             .max_h(px(360.))
                             .overflow_y_scroll()
-                            .p_1()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::raised())
-                            .shadow_lg()
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     // A press on the button closes the list itself.
@@ -880,22 +873,7 @@ impl Gallery {
                             ))
                             .children(lines.into_iter().enumerate().map(
                                 |(line, (label, picked, pick))| {
-                                    div()
-                                        .id(("choice", line))
-                                        .h(px(30.))
-                                        .px_2()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .text_sm()
-                                        .text_color(if picked {
-                                            theme::text()
-                                        } else {
-                                            theme::muted()
-                                        })
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(theme::hover()))
+                                    list_line(("choice", line), picked)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pick(pick.clone(), cx);
                                         }))
@@ -1418,6 +1396,10 @@ enum Picked {
 }
 
 fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
+    // The usual case, asked of every day in view each time the clips are drawn.
+    if selected.is_empty() {
+        return Picked::None;
+    }
     let count = clips
         .iter()
         .filter(|clip| selected.contains(&clip.path))

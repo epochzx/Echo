@@ -21,7 +21,7 @@ use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Gallery, Open, Recording};
 use crate::player::Player;
 use crate::settings::{Saved, Settings, hotkey_cap};
-use crate::widgets::{icon, icon_by_words};
+use crate::widgets::{icon, icon_by_words, list_box, list_line};
 use crate::{art, format, link, logo, player, theme};
 
 /// How often the recorder is asked how it is doing.
@@ -213,7 +213,7 @@ impl Viewer {
             cx.notify();
         }
         // The list of open games goes when there is no longer a choice to make.
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let status = self.status();
         if self.switching && format::switchable(status).is_empty() {
             self.switch_list(false, cx);
         }
@@ -230,7 +230,7 @@ impl Viewer {
     /// Has the logo before the game's name be that of the game the recorder now names. It
     /// is read off the window's thread, and only when the game is another.
     fn find_logo(&mut self, cx: &mut Context<Self>) {
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let status = self.status();
         let from = format::logo(status);
         if from == self.logo_from {
             return;
@@ -260,7 +260,7 @@ impl Viewer {
     /// it now is, or none. Called whenever the recorder says something else and whenever
     /// the logo is another, so the gallery never draws one that was dropped here.
     fn show_recording(&mut self, cx: &mut Context<Self>) {
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let status = self.status();
         let recording = format::recorded(status).map(|(game, stop)| Recording {
             game: game.to_owned(),
             logo: self.logo.clone(),
@@ -273,7 +273,7 @@ impl Viewer {
     /// Has the art behind the game's name be that of the game the recorder now names, made
     /// as the logo is: off the window's thread, and only when the game is another.
     fn find_art(&mut self, cx: &mut Context<Self>) {
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let status = self.status();
         let of = format::art(status).map(|(game, steam)| (game.to_owned(), steam.to_owned()));
         if of == self.art_of {
             return;
@@ -368,22 +368,12 @@ impl Viewer {
             .when(open, |control| {
                 control.child(
                     deferred(
-                        div()
-                            .id("open-games")
-                            .occlude()
+                        list_box("open-games")
                             .absolute()
                             .top(px(26.))
                             .left_0()
                             .min_w(px(200.))
                             .max_w(px(360.))
-                            .p_1()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::raised())
-                            .shadow_lg()
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     // A press on the button closes the list itself.
@@ -393,22 +383,7 @@ impl Viewer {
                                 },
                             ))
                             .children(games.into_iter().map(|(process, title, played)| {
-                                div()
-                                    .id(("open-game", process as usize))
-                                    .h(px(30.))
-                                    .px_2()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .text_sm()
-                                    .text_color(if played {
-                                        theme::text()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::hover()))
+                                list_line(("open-game", process as usize), played)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.switch_to(process, cx);
                                     }))
@@ -592,10 +567,14 @@ impl Viewer {
         self.boxed = false;
     }
 
+    /// What the recorder says about itself, if one is running and has said.
+    fn status(&self) -> Option<&Status> {
+        self.recorder.as_ref().and_then(Option::as_ref)
+    }
+
     /// The game being played, by name, if the recorder says one is.
     fn played(&self) -> Option<SharedString> {
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
-        format::played(status).map(|game| game.to_owned().into())
+        format::played(self.status()).map(|game| game.to_owned().into())
     }
 
     /// Takes the picture of a clip being played off the window while something of the
@@ -652,12 +631,15 @@ impl Viewer {
     /// The top bar: what is being recorded and with which settings, at a glance, and the
     /// window's own buttons. It is also the handle the window is dragged by.
     fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let status = self.status();
         // What the recorder is using if it says; what the file says if not.
-        let config = status.map_or_else(
-            || self.settings.read(cx).saved().clone(),
-            |s| s.config.clone(),
-        );
+        // It is worded here, so that nothing of the settings is copied to draw the bar.
+        let config = status.map_or_else(|| self.settings.read(cx).saved(), |s| &s.config);
+        let clip_key = config.hotkeys.clip;
+        let clip_length = format::clip_length(config.capture.clip_seconds);
+        let video = format::video(&config.capture);
+        let pc_audio = format::pc_audio_short(config.audio.pc);
+        let mic = format::mic(config.audio.mic);
         // What a press of the hotkey would clip. With no recorder there is nothing to say
         // it, which is a different thing from a recorder with nothing to record.
         let (state, game): (&str, Option<SharedString>) = match &self.recorder {
@@ -793,25 +775,13 @@ impl Viewer {
                     .items_center()
                     .overflow_hidden()
                     .text_sm()
-                    .child(
-                        glance()
-                            .child(hotkey_cap(config.hotkeys.clip))
-                            .child(format::clip_length(config.capture.clip_seconds)),
-                    )
-                    .child(
-                        glance()
-                            .child(glance_icon(MONITOR))
-                            .child(format::video(&config.capture)),
-                    )
+                    .child(glance().child(hotkey_cap(clip_key)).child(clip_length))
+                    .child(glance().child(glance_icon(MONITOR)).child(video))
                     .child(
                         glance()
                             .child(glance_icon(SPEAKER))
-                            .child(format::pc_audio_short(config.audio.pc))
-                            .child(
-                                div()
-                                    .text_color(theme::muted())
-                                    .child(format::mic(config.audio.mic)),
-                            ),
+                            .child(pc_audio)
+                            .child(div().text_color(theme::muted()).child(mic)),
                     ),
             )
             .child(self.tab("Clips", CLIPS, Page::Clips, cx))

@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::widgets::{
     Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, choice, choice_off, icon,
-    key_cap, toggle,
+    key_cap, list_box, list_line, toggle,
 };
 use crate::{format, link, system, theme};
 
@@ -1012,20 +1012,10 @@ impl Settings {
                         .position(point(button.right(), button.bottom() + px(4.)))
                         .snap_to_window()
                         .child(
-                            div()
-                                .id(("choices", which as usize))
-                                .occlude()
+                            list_box(("choices", which as usize))
                                 .w(px(LIST_WIDTH))
                                 .max_h(px(LIST_HEIGHT))
                                 .overflow_y_scroll()
-                                .p_1()
-                                .flex()
-                                .flex_col()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme::border())
-                                .bg(theme::raised())
-                                .shadow_lg()
                                 .on_mouse_down_out(cx.listener(
                                     move |this, event: &MouseDownEvent, _, cx| {
                                         // A click on the button closes the list itself.
@@ -1037,22 +1027,7 @@ impl Settings {
                                 ))
                                 .children(lines.into_iter().enumerate().map(
                                     |(line, (label, picked, set))| {
-                                        div()
-                                            .id(("choice", line))
-                                            .flex_none()
-                                            .h(px(30.))
-                                            .px_2()
-                                            .flex()
-                                            .items_center()
-                                            .rounded_sm()
-                                            .text_sm()
-                                            .text_color(if picked {
-                                                theme::text()
-                                            } else {
-                                                theme::muted()
-                                            })
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(theme::hover()))
+                                        list_line(("choice", line), picked)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.listing = None;
                                                 this.change(cx, |draft| set(draft));
