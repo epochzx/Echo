@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use replay_core::library::{ClipFile, Library};
+use replay_core::mp4::Muted;
 use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
@@ -51,9 +52,13 @@ const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
 /// A speaker and a microphone, and each crossed out.
 const SPEAKER: &str = "\u{e767}";
-const SPEAKER_OFF: &str = "\u{e74f}";
+pub const SPEAKER_OFF: &str = "\u{e74f}";
 const MICROPHONE: &str = "\u{e720}";
-const MICROPHONE_OFF: &str = "\u{ec54}";
+pub const MICROPHONE_OFF: &str = "\u{ec54}";
+/// How many times a mute is written into a clip's file, and how long between: whatever
+/// was reading the clip may take a moment to have let go of it.
+const WRITE_TRIES: u32 = 10;
+const WRITE_WAIT: Duration = Duration::from_millis(50);
 
 /// The two things a clip's sound is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,9 +127,12 @@ pub struct Player {
     /// Whether the clip holds the game's sound and the microphone apart, so that either
     /// can be muted; not known until the engine has read it.
     apart: bool,
-    /// Whether each is heard. Both are, until one is muted.
+    /// Whether each is heard: as the clip's file says when it is opened, then as the two
+    /// buttons leave it.
     game: bool,
     mic: bool,
+    /// Which of them the clip's file says are muted.
+    said: Muted,
     /// The engine has said it is playing, and not since that it stopped.
     rolling: bool,
     /// One of them was muted or let be heard while the clip stood still, and the engine
@@ -161,6 +169,8 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // A clip is opened as it was left: with what was muted in it still muted.
+        let said = replay_core::mp4::about(&clip.path).muted;
         let mut player = Self {
             clip,
             library,
@@ -173,8 +183,9 @@ impl Player {
             at: 0.,
             playing: false,
             apart: false,
-            game: true,
-            mic: true,
+            game: !said.game,
+            mic: !said.mic,
+            said,
             rolling: false,
             sound_due: false,
             seeking: None,
@@ -190,8 +201,12 @@ impl Player {
             keys: cx.focus_handle(),
             _events: Task::ready(()),
             _pictures: Task::ready(()),
-            // GPUI keeps a drawn picture until told to drop it.
             _released: cx.on_release(|this: &mut Self, cx| {
+                // Closed with the window and not left: what was muted is written here.
+                if let Some((clip, muted)) = this.leave() {
+                    write_muted(&clip, muted);
+                }
+                // GPUI keeps a drawn picture until told to drop it.
                 for picture in this.strip.drain(..).flatten() {
                     cx.drop_image(picture, None);
                 }
@@ -335,6 +350,37 @@ impl Player {
         } else {
             Heard::Track(0)
         }
+    }
+
+    /// Which of the clip's sounds are muted now. A clip that does not hold them apart has
+    /// no buttons to change what its file says.
+    fn muted(&self) -> Muted {
+        if self.apart {
+            Muted {
+                game: !self.game,
+                mic: !self.mic,
+            }
+        } else {
+            self.said
+        }
+    }
+
+    /// Lets go of the clip's file for good, and gives what is then to be written into it
+    /// (`write_muted`): which of its sounds are muted, if that is not what the file says.
+    /// The file cannot be written while the clip is open to play. Nothing while a save is
+    /// under way: the cut is written muted as the clip is here.
+    pub fn leave(&mut self) -> Option<(PathBuf, Muted)> {
+        let muted = self.muted();
+        if muted == self.said || self.saving {
+            return None;
+        }
+        self.said = muted;
+        if let Some(video) = self.video.take() {
+            video.close();
+        }
+        self.making = None;
+        self.playing = false;
+        Some((self.clip.path.clone(), muted))
     }
 
     /// Has the engine play that, once the clip is loaded. A window opened to be looked at
@@ -554,18 +600,26 @@ impl Player {
         self.problem = None;
         let clip = self.clip.clone();
         let library = self.library.clone();
+        // The cut is muted as the clip is here.
+        let muted = self.muted();
         cx.spawn_in(window, async move |this, cx| {
             let written = cx
                 .background_spawn(async move {
                     if over {
-                        trim::save_over(&clip.path, start, end).map(|_| clip.path)
+                        trim::save_over(&clip.path, start, end, muted).map(|_| clip.path)
                     } else {
-                        trim::save_copy(&clip.path, &library, &clip.game, start, end)
+                        trim::save_copy(&clip.path, &library, &clip.game, start, end, muted)
                     }
                     .map_err(|e| e.to_string())
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| this.saved(over, written, window, cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The clip's file is the cut now, and says what the cut was given.
+                if over && written.is_ok() {
+                    this.said = muted;
+                }
+                this.saved(over, written, window, cx);
+            });
         })
         .detach();
         cx.notify();
@@ -974,6 +1028,23 @@ impl Player {
                         ),
                 ),
         )
+    }
+}
+
+/// Writes into a clip's file which of its sounds are muted, once nothing holds the clip
+/// open: it is tried again for half a second while something does.
+pub fn write_muted(clip: &Path, muted: Muted) {
+    for attempt in 1..=WRITE_TRIES {
+        match replay_core::mp4::mark_muted(clip, muted) {
+            Ok(()) => return,
+            Err(e) if attempt == WRITE_TRIES => {
+                eprintln!(
+                    "what is muted in {} was not written into it: {e}",
+                    clip.display()
+                );
+            }
+            Err(_) => std::thread::sleep(WRITE_WAIT),
+        }
     }
 }
 

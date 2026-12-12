@@ -333,8 +333,24 @@ impl Viewer {
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         // Either tab leaves a clip being played: the picture is a window of its own over
         // this one, and goes with its player.
-        let left = self.player.take().is_some();
+        let left = self.player.take();
         self._player = None;
+        // A sound muted in the clip, or let be heard again, is written into the clip's
+        // file now that the player has let go of it, and its card then says so.
+        if let Some((clip, muted)) = left
+            .as_ref()
+            .and_then(|player| player.update(cx, |player, _| player.leave()))
+        {
+            let gallery = self.gallery.clone();
+            cx.spawn(async move |_, cx| {
+                let written = clip.clone();
+                cx.background_spawn(async move { player::write_muted(&written, muted) })
+                    .await;
+                gallery.update(cx, |gallery, cx| gallery.read_again(&clip, cx));
+            })
+            .detach();
+        }
+        let left = left.is_some();
         if self.page != page || left {
             self.page = page;
             match page {

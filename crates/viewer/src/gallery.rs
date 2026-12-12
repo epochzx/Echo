@@ -23,6 +23,7 @@ use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
 use replay_core::mp4::About;
 
+use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{button, danger_button, icon, icon_by_words};
 use crate::{files, format, theme};
@@ -371,7 +372,16 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Reads how long each clip runs and whether it was trimmed, for the clips not read yet.
+    /// Reads again what a clip's file says about it, after something was written into the
+    /// file that leaves its picture as it was: which of its sounds are muted.
+    pub fn read_again(&mut self, clip: &Path, cx: &mut Context<Self>) {
+        self.about.remove(clip);
+        self.read_lengths(cx);
+        cx.notify();
+    }
+
+    /// Reads how long each clip runs, whether it was trimmed and what is muted in it, for
+    /// the clips not read yet.
     fn read_lengths(&mut self, cx: &mut Context<Self>) {
         let unread: Vec<PathBuf> = self
             .all
@@ -722,25 +732,44 @@ impl Gallery {
                         )
                     })
                     .when_some(about.duration, |frame, length| {
+                        // A sound muted in the clip: its icon crossed out, in red, in a
+                        // box of its own as tall as the length's.
+                        let muted = |glyph| {
+                            div()
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .bg(theme::badge())
+                                .text_color(theme::recording())
+                                .child(icon(glyph).text_size(px(11.)))
+                        };
                         frame.child(
                             div()
                                 .absolute()
                                 .right_2()
                                 .bottom_2()
-                                .px_1p5()
                                 .flex()
-                                .items_center()
                                 .gap_1()
-                                .rounded_sm()
-                                .bg(theme::badge())
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                // A clip that was cut down says so: scissors before its
-                                // length, in the same white.
-                                .when(about.trimmed, |badge| {
-                                    badge.child(icon_by_words(SCISSORS).text_size(px(11.)))
-                                })
-                                .child(format::length(length)),
+                                .when(about.muted.game, |row| row.child(muted(SPEAKER_OFF)))
+                                .when(about.muted.mic, |row| row.child(muted(MICROPHONE_OFF)))
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .rounded_sm()
+                                        .bg(theme::badge())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        // A clip that was cut down says so: scissors
+                                        // before its length, in the same white.
+                                        .when(about.trimmed, |badge| {
+                                            badge.child(icon_by_words(SCISSORS).text_size(px(11.)))
+                                        })
+                                        .child(format::length(length)),
+                                ),
                         )
                     })
                     .child(

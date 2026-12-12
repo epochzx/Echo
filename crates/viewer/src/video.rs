@@ -390,6 +390,10 @@ mod tests {
         let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
         assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
         println!("as loaded: {:?}", sound_on(&video));
+        // Whether the clip's file can be written to while it is open here, as a mute
+        // being remembered needs.
+        let written = std::fs::OpenOptions::new().write(true).open(&clip);
+        println!("opened to write while playing: {:?}", written.map(|_| ()));
         video.play_sound_track(0);
         assert_eq!(sound_on(&video), [true, false, false]);
         // Whether the first move after the change made on loading is kept.

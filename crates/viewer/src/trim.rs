@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use replay_core::library::{ClipTime, Library};
+use replay_core::mp4::Muted;
 use replay_core::tracks;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
@@ -74,14 +75,25 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     Ok(cut)
 }
 
+/// Has a cut say which of its sounds are muted, as the clip it was cut from is in the
+/// player. The cut is whole and plays either way, so a failure here is not a failed cut.
+fn mute(cut: &Path, muted: Muted) {
+    if muted.any()
+        && let Err(e) = replay_core::mp4::mark_muted(cut, muted)
+    {
+        eprintln!("the cut does not say what is muted in it: {e}");
+    }
+}
+
 /// Saves the part of `clip` from `start` to `end` as a new clip of the same game, dated
-/// now. Returns where it is.
+/// now, with the sounds in `muted` muted in it. Returns where it is.
 pub fn save_copy(
     clip: &Path,
     library: &Library,
     game: &str,
     start: Duration,
     end: Duration,
+    muted: Muted,
 ) -> Result<PathBuf, Problem> {
     let mut at = now();
     let mut copy = library.clip_path(game, &at);
@@ -96,6 +108,7 @@ pub fn save_copy(
     // a clip.
     let partial = copy.with_extension("mp4.partial");
     trim(clip, &partial, start, end)?;
+    mute(&partial, muted);
     fs::rename(&partial, &copy).inspect_err(|_| {
         let _ = fs::remove_file(&partial);
     })?;
@@ -103,12 +116,18 @@ pub fn save_copy(
 }
 
 /// Cuts `clip` itself down to the part from `start` to `end`. The clip as it was goes to
-/// the Recycle Bin, and the cut keeps its name and its date. Nothing must hold the clip
-/// open.
-pub fn save_over(clip: &Path, start: Duration, end: Duration) -> Result<Cut, Problem> {
+/// the Recycle Bin, and the cut keeps its name and its date, with the sounds in `muted`
+/// muted in it. Nothing must hold the clip open.
+pub fn save_over(
+    clip: &Path,
+    start: Duration,
+    end: Duration,
+    muted: Muted,
+) -> Result<Cut, Problem> {
     let saved = fs::metadata(clip)?.modified()?;
     let partial = clip.with_extension("mp4.partial");
     let cut = trim(clip, &partial, start, end)?;
+    mute(&partial, muted);
     // A player that has just let go of the clip may take a moment to have done so.
     let mut binned = files::recycle(clip);
     for _ in 0..RECYCLE_TRIES {
@@ -389,7 +408,7 @@ mod tests {
         let near = |length: Duration, wanted: f64| (length.as_secs_f64() - wanted).abs() < 0.1;
 
         // A copy: a new clip of the same game, and the clip itself as it was.
-        let copy = save_copy(&mine, &library, "Test Game", from, to).unwrap();
+        let copy = save_copy(&mine, &library, "Test Game", from, to, Muted::default()).unwrap();
         assert_ne!(copy, mine);
         assert_eq!(copy.parent(), mine.parent());
         let copied = replay_core::mp4::duration(&copy).expect("the copy's length");
@@ -398,9 +417,16 @@ mod tests {
         // The copy says it was cut down; the clip it was cut from does not.
         assert!(replay_core::mp4::about(&copy).trimmed);
         assert!(!replay_core::mp4::about(&mine).trimmed);
+        assert!(!replay_core::mp4::about(&copy).muted.any());
 
-        // Over the clip: the same name and date, the cut inside, nothing left beside it.
-        let cut = save_over(&mine, from, to).unwrap();
+        // Over the clip: the same name and date, the cut inside, nothing left beside it,
+        // and muted as it was in the player.
+        let no_mic = Muted {
+            game: false,
+            mic: true,
+        };
+        let cut = save_over(&mine, from, to, no_mic).unwrap();
+        assert_eq!(replay_core::mp4::about(&mine).muted, no_mic);
         assert_eq!(cut.start, Duration::from_secs(1));
         assert!(near(cut.length, 2.2), "the cut runs {:?}", cut.length);
         assert!(!mine.with_extension("mp4.partial").exists());
@@ -417,10 +443,12 @@ mod tests {
             "Test Game",
             Duration::ZERO,
             Duration::from_secs(1),
+            no_mic,
         )
         .unwrap();
         let shorter = replay_core::mp4::about(&again);
         assert!(shorter.trimmed);
+        assert_eq!(shorter.muted, no_mic);
         assert!(
             near(shorter.duration.expect("its length"), 1.),
             "{shorter:?}"

@@ -1,5 +1,6 @@
 //! What a clip's file says about the clip, read from the MP4's own boxes without decoding
-//! anything: how long it runs, and whether it was cut down from a longer one.
+//! anything: how long it runs, whether it was cut down from a longer one, and which of its
+//! sounds the viewer plays it without.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -16,6 +17,40 @@ const TRIMMED: [u8; 16] = [
     0xb2, 0xa4, 0xc6, 0x4a, 0x7f, 0x7e, 0x4f, 0x8b, 0xb7, 0x1b, 0x3e, 0xcd, 0x67, 0xec, 0x90, 0x7d,
 ];
 
+/// The name of our other box, which says which of the clip's sounds are muted. One byte
+/// follows the name: `GAME` and `MIC` together.
+const MUTED: [u8; 16] = [
+    0x5d, 0x1e, 0x93, 0xa7, 0x0c, 0x42, 0x4b, 0xd6, 0x9a, 0x38, 0xe1, 0x74, 0x2f, 0xb0, 0x6c, 0x15,
+];
+const GAME: u8 = 1;
+const MIC: u8 = 2;
+
+/// Which of a clip's sounds the viewer plays it without. Every sound track stays in the
+/// file, and other players go by none of this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Muted {
+    pub game: bool,
+    pub mic: bool,
+}
+
+impl Muted {
+    fn from_byte(byte: u8) -> Self {
+        Self {
+            game: byte & GAME != 0,
+            mic: byte & MIC != 0,
+        }
+    }
+
+    fn byte(self) -> u8 {
+        u8::from(self.game) * GAME + u8::from(self.mic) * MIC
+    }
+
+    /// Whether either is muted.
+    pub fn any(self) -> bool {
+        self.game || self.mic
+    }
+}
+
 /// What a clip's file says about the clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct About {
@@ -23,6 +58,8 @@ pub struct About {
     pub duration: Option<Duration>,
     /// It was cut down from a longer clip: the file carries our mark.
     pub trimmed: bool,
+    /// Which of its sounds are muted: the file carries that mark too.
+    pub muted: Muted,
 }
 
 /// What the file at `path` says about its clip. A file that cannot be read says nothing.
@@ -49,15 +86,56 @@ pub fn mark_trimmed(path: &Path) -> io::Result<()> {
     mark_in(&mut file, length)
 }
 
+/// Writes into the clip at `path` which of its sounds are muted. The first time it is a
+/// box of our own added to the end of the file; after that one byte of that box changes.
+/// A clip never muted is given no box to say so. The file keeps its date: a clip's place
+/// among the others is by when it was saved.
+pub fn mark_muted(path: &Path, muted: Muted) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let details = file.metadata()?;
+    mute_in(&mut file, details.len(), muted)?;
+    file.set_modified(details.modified()?)
+}
+
 fn mark_in(file: &mut (impl Read + Write + Seek), length: u64) -> io::Result<()> {
     let mut marked = false;
     let whole = each_box(file, length, |kind, contents, file| {
-        marked |= is_our_mark(kind, contents, file)?;
+        marked |= our_box(kind, contents, file)? == Some(TRIMMED);
         Ok(())
     })?;
     if marked {
         return Ok(());
     }
+    add_box(file, length, whole, &TRIMMED, &[])
+}
+
+fn mute_in(file: &mut (impl Read + Write + Seek), length: u64, muted: Muted) -> io::Result<()> {
+    // Where in the file the byte after our box's name is, if the box is there.
+    let mut byte_at = None;
+    let whole = each_box(file, length, |kind, contents, file| {
+        if contents > MUTED.len() as u64 && our_box(kind, contents, file)? == Some(MUTED) {
+            byte_at = Some(file.stream_position()?);
+        }
+        Ok(())
+    })?;
+    match byte_at {
+        Some(at) => {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&[muted.byte()])
+        }
+        None if muted.any() => add_box(file, length, whole, &MUTED, &[muted.byte()]),
+        None => Ok(()),
+    }
+}
+
+/// Adds a box of ours, by its name and what follows the name, after the file's last box.
+fn add_box(
+    file: &mut (impl Write + Seek),
+    length: u64,
+    whole: bool,
+    name: &[u8; 16],
+    rest: &[u8],
+) -> io::Result<()> {
     // A box added after anything but a whole row of boxes would not be found again, and
     // after a last box that runs "to the end of the file" it would become part of that box.
     if !whole {
@@ -66,11 +144,14 @@ fn mark_in(file: &mut (impl Read + Write + Seek), length: u64) -> io::Result<()>
             "the file does not end where its last box does",
         ));
     }
-    let mut mark = (8 + TRIMMED.len() as u32).to_be_bytes().to_vec();
-    mark.extend_from_slice(b"uuid");
-    mark.extend_from_slice(&TRIMMED);
+    let mut added = ((8 + name.len() + rest.len()) as u32)
+        .to_be_bytes()
+        .to_vec();
+    added.extend_from_slice(b"uuid");
+    added.extend_from_slice(name);
+    added.extend_from_slice(rest);
     file.seek(SeekFrom::Start(length))?;
-    file.write_all(&mark)
+    file.write_all(&added)
 }
 
 /// The one named `moov` describes the clip; the rest, nearly all of the file, is the frames
@@ -83,22 +164,31 @@ fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
             let mut moov = vec![0; contents as usize];
             file.read_exact(&mut moov)?;
             about.duration = movie_duration(&moov);
-        } else if is_our_mark(kind, contents, file)? {
-            about.trimmed = true;
+            return Ok(());
+        }
+        match our_box(kind, contents, file)? {
+            Some(TRIMMED) => about.trimmed = true,
+            Some(MUTED) if contents > MUTED.len() as u64 => {
+                let mut byte = [0];
+                file.read_exact(&mut byte)?;
+                about.muted = Muted::from_byte(byte[0]);
+            }
+            _ => {}
         }
         Ok(())
     });
     about
 }
 
-/// Whether the box of this name, with the file at the start of its contents, is our mark.
-fn is_our_mark(kind: &[u8; 4], contents: u64, file: &mut impl Read) -> io::Result<bool> {
-    if kind != b"uuid" || contents < TRIMMED.len() as u64 {
-        return Ok(false);
+/// The sixteen-byte name of the box of this kind, with the file at the start of its
+/// contents, if it is the kind a program adds for itself. The file is left after the name.
+fn our_box(kind: &[u8; 4], contents: u64, file: &mut impl Read) -> io::Result<Option<[u8; 16]>> {
+    if kind != b"uuid" || contents < 16 {
+        return Ok(None);
     }
-    let mut name = [0; TRIMMED.len()];
+    let mut name = [0; 16];
     file.read_exact(&mut name)?;
-    Ok(name == TRIMMED)
+    Ok(Some(name))
 }
 
 /// The file is a row of boxes. Each is handed to `found` by its name and the length of its
@@ -227,7 +317,7 @@ mod tests {
     fn a_marked_clip_says_it_was_trimmed_and_still_how_long_it_runs() {
         let whole = About {
             duration: Some(Duration::from_secs(1)),
-            trimmed: false,
+            ..About::default()
         };
         assert_eq!(about_of(clip()), whole);
         let cut = marked(clip()).unwrap();
@@ -244,13 +334,91 @@ mod tests {
         assert_eq!(marked(cut.clone()).unwrap(), cut);
     }
 
+    fn muted(file: Vec<u8>, game: bool, mic: bool) -> io::Result<Vec<u8>> {
+        let length = file.len() as u64;
+        let mut file = Cursor::new(file);
+        mute_in(&mut file, length, Muted { game, mic })?;
+        Ok(file.into_inner())
+    }
+
+    #[test]
+    fn a_clip_says_which_of_its_sounds_are_muted() {
+        assert_eq!(about_of(clip()).muted, Muted::default());
+        // The first mute adds a box of 25 bytes after everything else.
+        let quiet = muted(clip(), false, true).unwrap();
+        assert_eq!(quiet.len(), clip().len() + 25);
+        assert_eq!(quiet[..clip().len()], clip()[..]);
+        let said = about_of(quiet.clone());
+        assert_eq!((said.muted.game, said.muted.mic), (false, true));
+        assert_eq!(said.duration, Some(Duration::from_secs(1)));
+        assert!(!said.trimmed);
+        // Every one after changes that box's last byte, and nothing else.
+        for (game, mic) in [(true, true), (true, false), (false, false), (false, true)] {
+            let changed = muted(quiet.clone(), game, mic).unwrap();
+            assert_eq!(changed.len(), quiet.len());
+            assert_eq!(changed[..quiet.len() - 1], quiet[..quiet.len() - 1]);
+            let said = about_of(changed).muted;
+            assert_eq!((said.game, said.mic), (game, mic));
+        }
+    }
+
+    #[test]
+    fn a_clip_never_muted_is_left_as_it_is() {
+        assert_eq!(muted(clip(), false, false).unwrap(), clip());
+    }
+
+    #[test]
+    fn a_clip_can_be_both_trimmed_and_muted() {
+        let both = muted(marked(clip()).unwrap(), true, false).unwrap();
+        let said = about_of(both.clone());
+        assert!(said.trimmed);
+        assert_eq!((said.muted.game, said.muted.mic), (true, false));
+        // In the other order too, and marking it trimmed again adds nothing.
+        let other = marked(muted(clip(), true, false).unwrap()).unwrap();
+        assert_eq!(about_of(other.clone()), said);
+        assert_eq!(marked(other.clone()).unwrap(), other);
+    }
+
+    #[test]
+    fn a_muted_file_keeps_its_date() {
+        let path = std::env::temp_dir().join(format!("replay-muted-test-{}", std::process::id()));
+        std::fs::write(&path, clip()).unwrap();
+        let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(then))
+            .unwrap();
+        let both = Muted {
+            game: true,
+            mic: true,
+        };
+        mark_muted(&path, both).unwrap();
+        let after = about(&path);
+        let dated = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((after.muted.game, after.muted.mic), (true, true));
+        assert_eq!(dated, then);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_whole_row_of_boxes_is_not_muted() {
+        let mut loose = clip();
+        loose.extend_from_slice(&[0; 5]);
+        assert!(muted(loose, true, false).is_err());
+    }
+
     #[test]
     fn another_programs_box_is_not_our_mark() {
         let mut file = clip();
         file.extend(boxed(b"uuid", &[1; 16]));
         file.extend(boxed(b"uuid", b"short"));
         file.extend(boxed(b"free", &TRIMMED));
-        assert!(!about_of(file).trimmed);
+        // Our name for the muted box with no byte after it says nothing.
+        file.extend(boxed(b"uuid", &MUTED));
+        let said = about_of(file);
+        assert!(!said.trimmed);
+        assert_eq!(said.muted, Muted::default());
     }
 
     #[test]
