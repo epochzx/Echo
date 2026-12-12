@@ -335,12 +335,14 @@ mod tests {
             .unwrap();
         assert!(made.success());
 
-        for asked in [0., 0.5, 1., 1.009, 1.99, 2.5, 3.2] {
+        // The last two: a clip played to its end stands at its length, or past its last
+        // frame's start by a frame.
+        for asked in [0., 0.5, 1., 1.009, 1.99, 2.5, 3.2, 3.99, 4.] {
             let (made, frame) = oneshot::channel();
             let making = frame_of(&clip, asked, made);
             let (at, picture) = futures::executor::block_on(frame).expect("a still");
             drop(making);
-            let shown = (asked * 60.).floor() / 60.;
+            let shown = (asked * 60.).floor().min(239.) / 60.;
             assert!(
                 (at.as_secs_f64() - shown).abs() < 0.002,
                 "asked {asked}: got the frame at {:.4}, not {shown:.4}",
@@ -348,6 +350,58 @@ mod tests {
             );
             let size = picture.size(0);
             assert!(size.width.0 <= 320 && size.height.0 <= 180, "{size:?}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// How long the still under a box takes at the worst, on a 1440p H.265 pattern with a
+    /// keyframe each second: the frame just before one, 59 read on. Prints the time:
+    /// `cargo test -p echo-viewer how_long_a_still -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn how_long_a_still_takes() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        use std::time::Instant;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let program = crate::compress::program().expect("ffmpeg");
+        let folder = std::env::temp_dir().join("echo-still-time");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("pattern.mp4");
+        let made = Command::new(&program)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc2=s=2560x1440:r=60:d=2")
+            .args(["-c:v", "libx265", "-preset", "ultrafast", "-x265-params"])
+            .args(["keyint=60:min-keyint=60:bframes=0:log-level=error"])
+            .args(["-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-f", "mp4"])
+            .arg(&clip)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for (asked, within) in [
+            (0.99, (1280, 720)),
+            (0.99, (2560, 1440)),
+            (0.02, (1280, 720)),
+        ] {
+            let (made, still) = oneshot::channel();
+            let started = Instant::now();
+            let _making = frame(clip.clone(), Duration::from_secs_f64(asked), within, made);
+            let (at, _) = futures::executor::block_on(still).expect("a still");
+            println!(
+                "asked {asked} within {within:?}: the frame at {:.3} in {} ms",
+                at.as_secs_f64(),
+                started.elapsed().as_millis()
+            );
         }
         let _ = std::fs::remove_dir_all(&folder);
     }

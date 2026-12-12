@@ -457,9 +457,15 @@ impl Player {
                 }
             }
             Happened::Ready => {
-                if std::mem::take(&mut self.plays_when_ready) {
+                // Not under a box, which a clip stands still under.
+                if std::mem::take(&mut self.plays_when_ready) && !self.boxed {
                     video.play();
                     self.playing = true;
+                }
+                // Opened again under a box that had no still of it yet: a failed
+                // compress brings its box back as the clip opens.
+                if self.boxed && self.still.is_none() && self.still_making.is_none() {
+                    self.make_still(true, cx);
                 }
             }
             Happened::Playing => {
@@ -777,13 +783,13 @@ impl Player {
             // The picture is put back before the still goes, so nothing flashes black.
             let still = self.still.take();
             self.show_picture();
+            if let Some(video) = &self.video {
+                video.cut(None);
+            }
             if let Some(still) = still {
                 cx.drop_image(still, None);
             }
             cx.notify();
-        }
-        if let Some(video) = &self.video {
-            video.cut(None);
         }
     }
 
@@ -795,10 +801,13 @@ impl Player {
         let Some(video) = self.video.clone() else {
             return;
         };
-        let within = video.size_on_screen();
-        if within.0 == 0 || within.1 == 0 {
+        // Not placed yet, as just opened: at the clip's own size, which is drawn fitted.
+        let within = Some(video.size_on_screen())
+            .filter(|&(width, height)| width > 0 && height > 0)
+            .or(video.size());
+        let Some(within) = within else {
             return;
-        }
+        };
         let time = video.position().max(0.);
         let (made, frame) = oneshot::channel();
         self.still_making = Some(filmstrip::frame(
@@ -1890,7 +1899,8 @@ fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
 }
 
 /// Laid over a box that stands over the player (Compress, Save audio), the box's size: the
-/// picture has a hole cut where the box lies, so the clip still shows around it. The
+/// picture has a hole cut where the box lies until the still that takes its place is ready
+/// (`Player::boxed`), so the box shows over the clip meanwhile. The
 /// picture is looked up as the box is drawn, as the clip is opened again under the box
 /// once a compressed one replaces it. `None` over the gallery or the settings.
 pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
