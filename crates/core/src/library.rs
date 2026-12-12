@@ -19,7 +19,7 @@ impl Library {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            thumbnails: Config::path().with_file_name("Thumbnails"),
+            thumbnails: Config::folder().join("Thumbnails"),
         }
     }
 
@@ -106,6 +106,12 @@ pub struct ClipFile {
 
 fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(folder).into_iter().flatten().flatten()
+}
+
+/// The name the file at `clip` goes by while it is being written, beside where it will
+/// be. It does not end in `.mp4`, so the half-made file is not listed as a clip.
+pub fn unfinished(clip: &Path) -> PathBuf {
+    clip.with_extension("mp4.partial")
 }
 
 impl Library {
@@ -206,7 +212,7 @@ mod tests {
         fs::create_dir_all(new.parent().unwrap()).unwrap();
         fs::write(&old, b"12345").unwrap();
         fs::write(&new, b"123").unwrap();
-        fs::write(old.with_extension("mp4.partial"), b"half written").unwrap();
+        fs::write(unfinished(&old), b"half written").unwrap();
         fs::write(
             root.join("Clips").join("stray.mp4"),
             b"not in a game folder",
@@ -240,7 +246,7 @@ mod tests {
         assert_eq!(picture, library.thumbnails_dir().join("EchoAlpha1.jpg"));
         // Kept with the settings, never in the clip folder.
         assert!(!picture.starts_with(r"D:\Echo"));
-        assert_eq!(library.thumbnails_dir().parent(), Config::path().parent());
+        assert_eq!(library.thumbnails_dir().parent(), Some(&*Config::folder()));
     }
 
     #[test]

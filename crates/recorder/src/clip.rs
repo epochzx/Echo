@@ -10,6 +10,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{HSTRING, Result};
 
+use echo_core::library::unfinished;
 use echo_core::tracks;
 
 use crate::buffer::Frame;
@@ -64,7 +65,7 @@ pub fn stamped(frame: &Frame<Agile<IMFSample>>, time: i64, duration: i64) -> Res
 /// The file is written under a temporary name and renamed when complete, so a half-written
 /// clip never appears in the library.
 pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
-    let partial = path.with_extension("mp4.partial");
+    let partial = unfinished(path);
 
     // A file plays back best with its tracks interleaved, so frames are written in the order
     // they happened, whichever track they belong to.

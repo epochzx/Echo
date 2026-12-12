@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use echo_core::library::unfinished;
 use echo_core::mp4::{self, Bookmark};
 use echo_core::tracks;
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample, IMFSinkWriter};
@@ -200,7 +201,7 @@ struct Finished {
 
 impl Writer {
     fn partial(&self) -> PathBuf {
-        self.path.with_extension("mp4.partial")
+        unfinished(&self.path)
     }
 
     fn run(mut self, from: Receiver<Message>, collected: &Sender<()>) {

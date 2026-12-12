@@ -135,7 +135,7 @@ thread_local! {
 /// The file the volume is kept in, beside the settings file. Not in it: the recorder has
 /// no use for this, and reads that file strictly.
 pub fn file() -> PathBuf {
-    Config::path().with_file_name("volume.txt")
+    Config::folder().join("volume.txt")
 }
 
 /// The volume clips play at: as it was last set in this window, or before that as the

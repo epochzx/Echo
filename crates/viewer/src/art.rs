@@ -36,22 +36,16 @@ const TRIES: usize = 3;
 /// One game is looked up at a time, so that no two write the same picture at once.
 static LOOKING: Mutex<()> = Mutex::new(());
 
-/// The folder of this app's own files, beside the settings file.
-fn home() -> PathBuf {
-    let settings = Config::path();
-    settings.parent().map(Path::to_owned).unwrap_or(settings)
-}
-
 /// The folder fetched pictures are kept in, each named after its game.
 pub fn folder() -> PathBuf {
-    home().join("Art")
+    Config::folder().join("Art")
 }
 
 /// The file the user puts their SteamGridDB key in, the key and nothing else. It is kept
 /// apart from the settings file, which the recorder copies into a note any program can
 /// read. ⚠️ The app only ever reads it: there is nowhere in the window to give the key.
 fn key_file() -> PathBuf {
-    home().join("steamgriddb.key")
+    Config::folder().join("steamgriddb.key")
 }
 
 /// The key file of whoever built this program, as it was when it was built

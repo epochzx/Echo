@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use echo_core::library::Library;
+use echo_core::library::{Library, unfinished};
 use echo_core::mp4::{self, Muted, Streams};
 use echo_core::tracks;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -252,7 +252,7 @@ pub fn compress(
     };
     // Written under another name and renamed when whole, so the gallery never lists half
     // a clip.
-    let partial = target.with_extension("mp4.partial");
+    let partial = unfinished(&target);
 
     let made = encode(
         &program,

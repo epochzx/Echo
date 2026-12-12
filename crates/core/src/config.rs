@@ -300,11 +300,16 @@ impl fmt::Display for Codec {
 }
 
 impl Config {
-    pub fn path() -> PathBuf {
+    /// The app's own folder, where the settings file is and what else it keeps for itself.
+    pub fn folder() -> PathBuf {
         let app_data = env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
-        app_data.join("Echo").join("config.toml")
+        app_data.join("Echo")
+    }
+
+    pub fn path() -> PathBuf {
+        Self::folder().join("config.toml")
     }
 
     /// Reads the settings file. A file that does not exist gives the defaults.

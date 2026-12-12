@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use echo_core::library::{ClipTime, Library};
+use echo_core::library::{ClipTime, Library, unfinished};
 use echo_core::mp4::{Bookmark, Muted};
 use echo_core::tracks;
 use windows::Win32::Media::MediaFoundation::{
@@ -122,7 +122,7 @@ pub fn save_copy(
     let copy = new_clip(library, game)?;
     // Written under another name and renamed when whole, so the gallery never lists half
     // a clip.
-    let partial = copy.with_extension("mp4.partial");
+    let partial = unfinished(&copy);
     trim(clip, &partial, start, end)?;
     mute(&partial, muted);
     fs::rename(&partial, &copy).inspect_err(|_| {
@@ -192,7 +192,7 @@ pub fn save_over(
     muted: Muted,
 ) -> Result<Cut, Problem> {
     let saved = fs::metadata(clip)?.modified()?;
-    let partial = clip.with_extension("mp4.partial");
+    let partial = unfinished(clip);
     let cut = trim(clip, &partial, start, end)?;
     mute(&partial, muted);
     take_the_place_of(&partial, clip, saved)?;

@@ -209,7 +209,7 @@ fn recorder_program(viewer: &Path) -> PathBuf {
 
 /// Where a recorder started from here writes what it would have printed.
 pub fn log_path() -> PathBuf {
-    Config::path().with_file_name("recorder.log")
+    Config::folder().join("recorder.log")
 }
 
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
