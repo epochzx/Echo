@@ -218,12 +218,12 @@ impl SavingAudio {
             })
             .child(note(match (self.held.is_some(), self.part) {
                 (true, Some((start, end))) => format!(
-                    "The sounds ticked are saved together as one audio file, from {} to {} \
-                     of the clip, as kept between the handles.",
+                    "Multiple tracks are saved as one file. From {} to {} of the clip, as \
+                     kept between the handles.",
                     format::moment(start.as_secs_f64()),
                     format::moment(end.as_secs_f64())
                 ),
-                (true, None) => "The sounds ticked are saved together as one audio file.".into(),
+                (true, None) => "Multiple tracks are saved as one file.".into(),
                 (false, Some((start, end))) => format!(
                     "The clip's sound is saved as an audio file, from {} to {}, as kept \
                      between the handles.",
