@@ -1,14 +1,19 @@
-//! What the clip menu does with a clip's file: show it in Explorer, or send it to the
-//! Recycle Bin.
+//! What is done with a clip's file: show it in Explorer, send it to the Recycle Bin, or
+//! let the mouse carry it to another program.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IDataObject,
+};
+use windows::Win32::System::Ole::{DROPEFFECT_COPY, IDropSource};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    ILCreateFromPathW, ILFree, SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems,
+    BHID_DataObject, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOF_WANTNUKEWARNING, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists,
+    SHDoDragDrop, SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems,
 };
 use windows::core::PCWSTR;
 
@@ -91,6 +96,52 @@ pub fn recycle_all(files: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
+/// Lets the mouse, its button already held, carry the files to another program: a chat,
+/// a browser, a folder. It is the drag Explorer starts, so whatever takes a file from
+/// Explorer takes these, and it only ever offers a copy: no program can move a clip out
+/// of the library. It comes back when the mouse is let go or Escape is pressed.
+///
+/// ⚠️ Windows runs the window's messages itself until then. It is for the window's own
+/// thread, where GPUI has set Windows' drag and drop up, and never from inside anything
+/// GPUI has called with the app in hand: the window is drawn from in here.
+///
+/// ⚠️ No test calls this. With no button held, Windows takes the files as let go at once,
+/// on whatever is under the mouse.
+pub fn drag_out(files: &[PathBuf]) -> io::Result<()> {
+    let offer = offer(files)?;
+    // With no window and no source of our own, Windows draws the files under the mouse
+    // and ends the drag itself when the button comes up.
+    unsafe { SHDoDragDrop(None, &offer, None::<&IDropSource>, DROPEFFECT_COPY) }
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+/// The files as another program is offered them: what Explorer offers of the same files,
+/// made by Windows' shell. One that is gone is left out; with none left it is an error.
+/// It needs COM set up on the thread it is called on.
+fn offer(files: &[PathBuf]) -> io::Result<IDataObject> {
+    unsafe {
+        let items: Vec<*mut ITEMIDLIST> = files
+            .iter()
+            .map(|file| {
+                let path = wide(file);
+                ILCreateFromPathW(PCWSTR(path.as_ptr()))
+            })
+            .filter(|item| !item.is_null())
+            .collect();
+        if items.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+        }
+        let listed: Vec<*const ITEMIDLIST> = items.iter().map(|item| item.cast_const()).collect();
+        let offer = SHCreateShellItemArrayFromIDLists(&listed)
+            .and_then(|all| all.BindToHandler::<_, IDataObject>(None, &BHID_DataObject));
+        for item in items {
+            ILFree(Some(item));
+        }
+        offer.map_err(io::Error::other)
+    }
+}
+
 /// Hands Windows a list of whole paths, each ended by a zero, to move to the Recycle Bin.
 fn send(mut from: Vec<u16>) -> io::Result<()> {
     // The list itself ends with one more zero.
@@ -117,7 +168,101 @@ fn send(mut from: Vec<u16>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::windows::ffi::OsStringExt;
+
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    use windows::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
     use super::*;
+
+    /// The whole paths a program that takes files reads out of the offer made of these.
+    fn offered(files: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+        unsafe {
+            let ours = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let read = offer(files).and_then(|offer| {
+                let asked = FORMATETC {
+                    cfFormat: CF_HDROP.0,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                };
+                let mut given = offer.GetData(&asked).map_err(io::Error::other)?;
+                let list = HDROP(given.u.hGlobal.0);
+                let paths = (0..DragQueryFileW(list, u32::MAX, None))
+                    .map(|n| {
+                        let mut name = vec![0; DragQueryFileW(list, n, None) as usize + 1];
+                        let length = DragQueryFileW(list, n, Some(&mut name)) as usize;
+                        PathBuf::from(OsString::from_wide(&name[..length]))
+                    })
+                    .collect();
+                ReleaseStgMedium(&mut given);
+                Ok(paths)
+            });
+            if ours {
+                CoUninitialize();
+            }
+            read
+        }
+    }
+
+    /// An empty folder of this name under the temporary folder.
+    fn scratch(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// Each path spelled one way, however it was come by.
+    fn spelled(files: &[PathBuf]) -> Vec<PathBuf> {
+        files
+            .iter()
+            .map(|file| fs::canonicalize(file).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_clip_carried_out_is_offered_as_its_file() {
+        let folder = scratch("replay-drag-test-one");
+        let clip = folder.join("Replay 2026-12-12 20-33-10.mp4");
+        fs::write(&clip, "a test file from Replay, safe to delete").unwrap();
+
+        let clips = [clip];
+        assert_eq!(spelled(&offered(&clips).unwrap()), spelled(&clips));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn clips_of_two_games_are_offered_together_in_order() {
+        let folder = scratch("replay-drag-test-two");
+        let clips = [
+            folder.join("Wardogs").join("second.mp4"),
+            folder.join("Desktop").join("first.mp4"),
+        ];
+        for clip in &clips {
+            fs::create_dir_all(clip.parent().unwrap()).unwrap();
+            fs::write(clip, "a test file from Replay, safe to delete").unwrap();
+        }
+        // One that is gone is left out.
+        let mut asked = clips.to_vec();
+        asked.insert(1, folder.join("Wardogs").join("gone.mp4"));
+
+        assert_eq!(spelled(&offered(&asked).unwrap()), spelled(&clips));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_offered_of_clips_that_are_gone() {
+        let missing = std::env::temp_dir().join("replay-no-such-clip.mp4");
+        assert_eq!(
+            offered(&[missing]).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn a_path_that_is_not_whole_is_refused() {

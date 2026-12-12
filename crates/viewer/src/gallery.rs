@@ -13,11 +13,11 @@ use std::time::SystemTime;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, ImageCache,
-    ImageCacheError, ImageCacheItem, ImageSource, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource, Rgba,
-    SharedString, Stateful, Task, Window, anchored, canvas, deferred, div, hash, img, list, point,
-    prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, EmptyView, Entity, EventEmitter,
+    ImageCache, ImageCacheError, ImageCacheItem, ImageSource, ListAlignment, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource,
+    Rgba, SharedString, Stateful, Task, Window, anchored, canvas, deferred, div, hash, img, list,
+    point, prelude::*, px,
 };
 use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
@@ -685,6 +685,8 @@ impl Gallery {
             .duration_since(clip.saved)
             .unwrap_or_default();
         let opened = clip.clone();
+        let let_go = clip.clone();
+        let gallery = cx.weak_entity();
         let for_menu = clip.path.clone();
         let for_button = clip.path.clone();
         let for_circle = clip.path.clone();
@@ -717,6 +719,22 @@ impl Gallery {
             .cursor_pointer()
             .hover(|style| style.border_color(theme::accent()))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(opened.clone()))))
+            // A press that moves carries the clip's file out of the window. Windows draws
+            // the file under the mouse, so GPUI is given nothing to draw there.
+            .on_drag(
+                Carried(clip.path.clone()),
+                move |carried: &Carried, _, window, cx| {
+                    let _ = gallery.update(cx, |this, cx| this.carry_out(&carried.0, window, cx));
+                    cx.new(|_| EmptyView)
+                },
+            )
+            // Let go on its own card, the press was a click: GPUI calls any press that
+            // moves two pixels a drag, and gives no click after one.
+            .on_drop(cx.listener(move |_, carried: &Carried, _, cx| {
+                if carried.0 == let_go.path {
+                    cx.emit(Open(let_go.clone()));
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -887,6 +905,28 @@ impl Gallery {
         )
         .with_priority(1)
         .into_any_element()
+    }
+
+    /// Hands the clip the mouse has taken hold of to Windows, to be carried to another
+    /// program, and every other selected clip with it if it is one of them.
+    fn carry_out(&mut self, clip: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let files = carried(&self.clips, &self.selected, clip);
+        // Windows runs the window's messages itself until the mouse is let go, and GPUI
+        // draws the window from them: that can only be from a task of its own, where
+        // nothing of GPUI's is in hand.
+        cx.spawn_in(window, async move |_, cx| {
+            // Let go before this was got to, the press was a click, and with no button
+            // held Windows would take the files as dropped at once.
+            if !cx.update(|_, cx| cx.has_active_drag()).unwrap_or(false) {
+                return;
+            }
+            if let Err(e) = files::drag_out(&files) {
+                eprintln!("a clip could not be dragged out: {e}");
+            }
+            // Windows took the mouse and kept its letting go to itself.
+            let _ = cx.update(|window, cx| cx.stop_active_drag(window));
+        })
+        .detach();
     }
 
     /// Opens Explorer on a clip's folder with the clip selected.
@@ -1080,6 +1120,22 @@ fn between(clips: &[ClipFile], one: &Path, other: &Path) -> Option<RangeInclusiv
     let at = |path: &Path| clips.iter().position(|clip| clip.path == path);
     let (one, other) = (at(one)?, at(other)?);
     Some(one.min(other)..=one.max(other))
+}
+
+/// A clip the mouse is carrying out of the window: the card it was taken hold of by.
+struct Carried(PathBuf);
+
+/// The files that go when `clip` is carried out: every selected clip, in the order shown,
+/// if it is one of them, and otherwise the clip alone.
+fn carried(clips: &[ClipFile], selected: &HashSet<PathBuf>, clip: &Path) -> Vec<PathBuf> {
+    if !selected.contains(clip) {
+        return vec![clip.to_owned()];
+    }
+    clips
+        .iter()
+        .filter(|shown| selected.contains(&shown.path))
+        .map(|shown| shown.path.clone())
+        .collect()
 }
 
 /// The circle that selects a clip or a day's clips: `width` across, an outline in `rim`,
@@ -1423,6 +1479,30 @@ mod tests {
         assert_eq!(run("elsewhere.mp4", "c.mp4"), None);
         assert_eq!(run("c.mp4", "elsewhere.mp4"), None);
         assert_eq!(between(&[], Path::new("a.mp4"), Path::new("a.mp4")), None);
+    }
+
+    #[test]
+    fn a_selected_clip_carries_the_selection_and_any_other_goes_alone() {
+        let clips: Vec<ClipFile> = ["a.mp4", "b.mp4", "c.mp4", "d.mp4"]
+            .into_iter()
+            .map(|name| ClipFile {
+                path: PathBuf::from(name),
+                game: "Game".to_owned(),
+                size: 1,
+                saved: SystemTime::UNIX_EPOCH,
+            })
+            .collect();
+        let selected: HashSet<PathBuf> = ["d.mp4", "b.mp4"].iter().map(PathBuf::from).collect();
+        let goes = |clip: &str| carried(&clips, &selected, Path::new(clip));
+        let files = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // The order is the one on screen, whichever card the mouse took.
+        assert_eq!(goes("d.mp4"), files(&["b.mp4", "d.mp4"]));
+        assert_eq!(goes("b.mp4"), files(&["b.mp4", "d.mp4"]));
+        assert_eq!(goes("a.mp4"), files(&["a.mp4"]));
+        assert_eq!(
+            carried(&clips, &HashSet::new(), Path::new("c.mp4")),
+            files(&["c.mp4"])
+        );
     }
 
     #[test]
