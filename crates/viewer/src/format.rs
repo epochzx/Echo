@@ -50,6 +50,16 @@ pub fn picture_size(width: u32, height: u32) -> String {
     format!("{width} \u{d7} {height}")
 }
 
+/// How far in the player's picture is zoomed: `1x`, `2.4x`, to a tenth at most.
+pub fn zoom_level(scale: f32) -> String {
+    let tenths = (scale * 10.).round() as u32;
+    if tenths.is_multiple_of(10) {
+        format!("{}x", tenths / 10)
+    } else {
+        format!("{}.{}x", tenths / 10, tenths % 10)
+    }
+}
+
 /// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
 pub fn age(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -285,6 +295,16 @@ mod tests {
     #[test]
     fn a_picture_size_is_its_width_by_its_height() {
         assert_eq!(picture_size(1280, 720), "1280 \u{d7} 720");
+    }
+
+    #[test]
+    fn a_zoom_level_has_one_decimal_at_most() {
+        assert_eq!(zoom_level(1.), "1x");
+        assert_eq!(zoom_level(1.5625), "1.6x");
+        // A hair under a whole number is that number.
+        assert_eq!(zoom_level(1.953_125), "2x");
+        assert_eq!(zoom_level(7.450_58), "7.5x");
+        assert_eq!(zoom_level(8.), "8x");
     }
 
     #[test]

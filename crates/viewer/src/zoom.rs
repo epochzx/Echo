@@ -34,6 +34,11 @@ impl Zoom {
         self.scale <= 1.
     }
 
+    /// How many times its size the picture is shown: 1 is all of it.
+    pub fn scale(self) -> f32 {
+        self.scale
+    }
+
     /// The part of the picture shown: left, top, right and bottom, each from 0 to 1.
     pub fn part(self) -> (f32, f32, f32, f32) {
         let half = 0.5 / self.scale;

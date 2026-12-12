@@ -61,6 +61,8 @@ const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
 /// Windows' icon for cropping a picture, which the gallery shows a cropped clip by.
 pub const CROP: &str = "\u{e7a8}";
+/// Windows' magnifying glass, before how far the picture is zoomed.
+const ZOOM: &str = "\u{e71e}";
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -1497,11 +1499,33 @@ impl Player {
                     .text_color(theme::muted())
                     .child(name),
             )
+            .child(self.zoom_level())
             .children(self.zoom_reset(cx))
             .children(self.crop_controls(cx))
             .child(self.crop_button(cx))
             .child(self.menu_button(cx))
             .when(self.menu, |header| header.child(self.menu_list(cx)))
+    }
+
+    /// How far in the picture is zoomed, after a magnifying glass, always there so the
+    /// zoom is seen to be: `1x` muted, brighter once zoomed in, and dimmed while the crop
+    /// is open, which shows the whole picture.
+    fn zoom_level(&self) -> impl IntoElement + use<> {
+        let zoomed = !self.zoom.is_whole();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .text_sm()
+            .text_color(if zoomed && !self.cropping {
+                theme::text()
+            } else {
+                theme::muted()
+            })
+            .when(self.cropping, |level| level.opacity(0.4))
+            .child(icon(ZOOM).text_size(px(13.)))
+            .child(format::zoom_level(self.zoom.scale()))
     }
 
     /// Beside the crop's button while the picture is zoomed in: Reset zoom, which shows
