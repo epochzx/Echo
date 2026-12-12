@@ -464,7 +464,7 @@ mod tests {
                 attack: 0.003,
                 ring: length * 0.28,
                 fade: length * 0.55,
-                with: &[(2., 0.15, 0.05), (3., 0.05, 0.03), (5.4, 0.3, 0.006)],
+                with: &[(2., 0.3, 0.07), (3., 0.12, 0.04), (5.4, 0.5, 0.012)],
                 level,
             }
         }
@@ -479,13 +479,14 @@ mod tests {
             attack: 0.002,
             ring: 0.045,
             fade: 0.1,
-            with: &[(2.76, 0.2, 0.012)],
+            with: &[(2.76, 0.45, 0.03), (5.4, 0.2, 0.012)],
             level: 1.,
         }];
-        // Wood: a thumb piano. A clip is two tines strummed as one, a recording starting
-        // the same tine twice, a recording ending one low tine.
+        // Wood: a thumb piano, one pluck each. A clip is two tines a third apart strummed
+        // as one, a recording starting a lower two a fifth apart, a recording ending one
+        // low tine alone.
         const WOOD_SAVED: &[Note] = &[tine(0., 523.25, 0.36, 1.), tine(0.015, 659.26, 0.345, 0.7)];
-        const WOOD_STARTED: &[Note] = &[tine(0., 392., 0.3, 1.), tine(0.12, 392., 0.3, 0.6)];
+        const WOOD_STARTED: &[Note] = &[tine(0., 392., 0.36, 1.), tine(0.015, 588., 0.345, 0.7)];
         const WOOD_ENDED: &[Note] = &[tine(0., 293.66, 0.42, 1.)];
         let made = |notes: &'static [Note], level: f32| Sound { notes, level };
         let sounds = [
