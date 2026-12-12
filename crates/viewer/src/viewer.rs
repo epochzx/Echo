@@ -134,12 +134,26 @@ impl Viewer {
         // The recorder is started with the window if it is not already running: it is what
         // watches for games, so there is nothing to press to start it.
         if viewer.recorder.is_none() {
-            match link::start() {
-                Ok(()) => viewer.starting = Some(Instant::now()),
-                Err(e) => {
-                    viewer.problem = Some(format!("The recorder could not be started: {e}").into());
-                }
-            }
+            viewer.starting = Some(Instant::now());
+            // Off the window's thread: Windows holds the first start of a newly built
+            // program while it judges it, and the window would open that much later.
+            cx.spawn(async move |this, cx| {
+                let started = cx.background_spawn(async { link::start() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    match started {
+                        // It is given its time to appear from when Windows let it start.
+                        Ok(()) if this.starting.is_some() => this.starting = Some(Instant::now()),
+                        Ok(()) => {}
+                        Err(e) => {
+                            this.starting = None;
+                            this.problem =
+                                Some(format!("The recorder could not be started: {e}").into());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         viewer
     }
