@@ -1248,6 +1248,21 @@ mod tests {
     }
 
     #[test]
+    fn the_microphone_is_at_its_level_alone_as_in_a_mix() {
+        crate::com::start_media_foundation();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let (game, mic) = ([1000; BLOCK], [400; BLOCK]);
+        let sources = [&game[..], &mic[..]];
+        let mut mixed = [0; BLOCK];
+        assert_eq!(tracks.mixed(MIC, &sources, &mut mixed), [200; BLOCK]);
+        assert_eq!(tracks.mixed(GAME, &sources, &mut mixed), game);
+        assert_eq!(
+            tracks.mixed(GAME | MIC, &sources, &mut mixed),
+            [1200; BLOCK]
+        );
+    }
+
+    #[test]
     fn a_clip_has_a_frame_of_every_track_for_every_block_in_its_span() {
         crate::com::start_media_foundation();
         let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
