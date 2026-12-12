@@ -8,7 +8,7 @@ beside a game with kernel anti-cheat. Method and limits: docs/benchmarks.md.
   .\bench.ps1 -Label shadowplay -PathPattern '*\NVIDIA Corporation\*' -ExcludePattern '*\NVIDIA Broadcast\*' -NamePattern '^nvcontainer$'
 
 Every list parameter also takes one comma-separated string, which is what arrives from
-`pwsh -File` (`pwsh bench.ps1 ...` typed at a prompt).
+`pwsh -File` (`pwsh bench.ps1 ...` typed at a prompt). A pattern therefore holds no comma.
 #>
 param(
     # Names the run; results land in <OutDir>\<Label>-<yyyyMMdd-HHmm>\.
