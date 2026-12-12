@@ -9,11 +9,12 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
+    HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 
 /// `MONITORINFOF_PRIMARY`: the display the taskbar and new windows go to.
 const PRIMARY: u32 = 1;
@@ -194,6 +195,33 @@ pub fn chosen(displays: &[Display], monitor: u32) -> Option<&Display> {
         .or_else(|| displays.first())
 }
 
+/// How many lines the primary display shows, or nothing where Windows will not say.
+///
+/// Its mode's own count, which is the same whatever the process has told Windows about
+/// scaling: a [`Display`]'s `height` is in the caller's units, and the recorder and the
+/// viewer do not share those.
+pub fn primary_lines() -> Option<u32> {
+    // The primary display is the one the desktop's origin is on.
+    let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut about = MONITORINFOEXW::default();
+    about.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(primary, (&raw mut about).cast()) }.as_bool() {
+        return None;
+    }
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let read = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR(about.szDevice.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    };
+    (read.as_bool() && mode.dmPelsHeight > 0).then_some(mode.dmPelsHeight)
+}
+
 /// The number at the end of a display's device name: 2 for `\\.\DISPLAY2`.
 fn number_in(device: &str) -> Option<u32> {
     let digits = device.trim_end_matches(|letter: char| !letter.is_ascii_digit());
@@ -286,6 +314,11 @@ mod tests {
         assert_eq!(chosen(&displays, 2).unwrap().number, 2);
         assert_eq!(chosen(&displays, 3).unwrap().number, 2);
         assert_eq!(chosen(&[], 0), None);
+    }
+
+    #[test]
+    fn this_pcs_primary_display_says_how_many_lines_it_shows() {
+        assert!(primary_lines().is_some_and(|lines| lines >= 360));
     }
 
     #[test]

@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn settings_read_in_a_few_words() {
-        let capture = Capture::default();
+        let capture = Capture::for_display(1440);
         assert_eq!(video(&capture), "1440p 60 fps");
         let capture = Capture {
             height: 1080,

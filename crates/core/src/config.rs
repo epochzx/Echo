@@ -6,6 +6,7 @@ use std::{env, fmt, fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::displays;
 use crate::hotkey::Hotkey;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,6 +131,8 @@ pub struct Hotkeys {
 pub struct Capture {
     /// The picture's height in lines: 1080 or 1440. The width follows the display's shape.
     /// A display with fewer lines than this is recorded at its own size, never enlarged.
+    /// Where the file names none it follows the primary display, as `bitrate_mbps` does:
+    /// see [`Capture::for_display`].
     pub height: u32,
     pub fps: u32,
     pub bitrate_mbps: u32,
@@ -225,11 +228,21 @@ impl Default for Hotkeys {
 }
 
 impl Default for Capture {
+    /// What the primary display starts with, or a 1440p one where Windows names none.
     fn default() -> Self {
+        Self::for_display(displays::primary_lines().unwrap_or(1440))
+    }
+}
+
+impl Capture {
+    /// The settings a display of this many lines starts with: 1080p at 25 Mbps on one of
+    /// up to 1080 lines, 1440p at 50 Mbps on a taller one. The rest is the same for both.
+    pub fn for_display(lines: u32) -> Self {
+        let (height, bitrate_mbps) = if lines > 1080 { (1440, 50) } else { (1080, 25) };
         Self {
-            height: 1440,
+            height,
             fps: 60,
-            bitrate_mbps: 50,
+            bitrate_mbps,
             codec: Codec::H265,
             clip_seconds: 30,
             target: ClipTarget::Game,
@@ -612,7 +625,42 @@ mod tests {
 
     #[test]
     fn buffer_size_follows_quality_and_length() {
-        assert_eq!(Capture::default().buffer_megabytes(), 187);
+        assert_eq!(Capture::for_display(1440).buffer_megabytes(), 187);
+        assert_eq!(Capture::for_display(1080).buffer_megabytes(), 93);
+    }
+
+    #[test]
+    fn quality_starts_at_what_the_display_shows() {
+        let starts = |lines| {
+            let capture = Capture::for_display(lines);
+            (capture.height, capture.bitrate_mbps)
+        };
+        assert_eq!(starts(1080), (1080, 25));
+        assert_eq!(starts(1440), (1440, 50));
+        // A smaller display is recorded at its own size, and a larger one is not 1080p.
+        assert_eq!(starts(768), (1080, 25));
+        assert_eq!(starts(2160), (1440, 50));
+        // One between the two is not shrunk to 1080 lines.
+        assert_eq!(starts(1200), (1440, 50));
+        // Nothing else follows the display.
+        let small = Capture::for_display(1080);
+        assert_eq!(
+            Capture::for_display(1440),
+            Capture {
+                height: 1440,
+                bitrate_mbps: 50,
+                ..small
+            }
+        );
+        assert_eq!((small.fps, small.clip_seconds), (60, 30));
+        // A file that names neither gets this PC's, and one it names is kept.
+        let here = Capture::for_display(displays::primary_lines().unwrap_or(1440));
+        assert_eq!(Config::parse("").unwrap().capture, here);
+        let named = Config::parse("[capture]\nheight = 1080\nbitrate_mbps = 40\n").unwrap();
+        assert_eq!(
+            (named.capture.height, named.capture.bitrate_mbps),
+            (1080, 40)
+        );
     }
 
     #[test]

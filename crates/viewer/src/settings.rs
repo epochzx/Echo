@@ -31,7 +31,8 @@ const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, Cli
 /// Megabits per second: the slider's ends and the steps between them.
 const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
-const BITRATE_STEP: u32 = 10;
+/// Fine enough that the slider can be put back on 25, where a 1080p display starts.
+const BITRATE_STEP: u32 = 5;
 const MIC_LEVEL_MOST: u32 = 100;
 const SOUND_VOLUME_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
@@ -1534,11 +1535,14 @@ mod tests {
     }
 
     #[test]
-    fn the_bitrate_slider_moves_in_steps_of_ten() {
+    fn the_bitrate_slider_moves_in_steps_of_five() {
         assert_eq!(bitrate_at(0.), 10);
-        assert_eq!(bitrate_at(0.04), 10);
-        assert_eq!(bitrate_at(0.07), 20);
-        assert_eq!(bitrate_at(0.5), 60);
+        assert_eq!(bitrate_at(0.02), 10);
+        assert_eq!(bitrate_at(0.04), 15);
+        assert_eq!(bitrate_at(0.5), 55);
         assert_eq!(bitrate_at(1.), 100);
+        // Both of the bitrates a display starts with are on it.
+        assert_eq!(bitrate_at(15. / 90.), 25);
+        assert_eq!(bitrate_at(40. / 90.), 50);
     }
 }
