@@ -648,11 +648,9 @@ impl Viewer {
             saving.update(cx, |saving, _| saving.stands_over(under.clone()));
         }
         if let Some(player) = &self.player {
-            player.update(cx, |player, _| {
+            player.update(cx, |player, cx| {
                 player.cover(switching);
-                if !boxed {
-                    player.unboxed();
-                }
+                player.boxed(boxed, cx);
             });
         }
     }

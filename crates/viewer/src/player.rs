@@ -728,10 +728,18 @@ impl Player {
         self.show_picture();
     }
 
-    /// Makes the picture whole again once a box over it (Compress, Save audio) has gone:
-    /// while it shows, the box cuts its own hole in the picture (`box_hole`).
-    pub fn unboxed(&self) {
-        if let Some(video) = &self.video {
+    /// Says whether a box (Compress, Save audio) stands over the player. While it does,
+    /// the box cuts its own hole in the picture (`box_hole`), so the clip's menu and its
+    /// sounds list are closed, as the picture has one hole: a failed compress brings its
+    /// box back unasked. Once it has gone the picture is made whole again.
+    pub fn boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
+        if boxed {
+            if self.menu || self.sounds_list {
+                self.menu = false;
+                self.sounds_list = false;
+                cx.notify();
+            }
+        } else if let Some(video) = &self.video {
             video.cut(None);
         }
     }
