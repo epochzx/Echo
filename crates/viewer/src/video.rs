@@ -17,8 +17,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
     MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE,
-    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_VERSION, MFCreateAttributes, MFSTARTUP_FULL, MFShutdown,
-    MFStartup,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_REAL_TIME_MODE, MF_VERSION, MFCreateAttributes,
+    MFSTARTUP_FULL, MFShutdown, MFStartup,
 };
 use windows::Win32::Media::MediaFoundation::{MF_MT_MAJOR_TYPE, MFMediaType_Audio};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -116,7 +116,10 @@ impl Video {
                 attributes.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window.0 as u64)?;
                 let factory: IMFMediaEngineClassFactory =
                     CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                let engine = factory.CreateInstance(0, &attributes)?;
+                // In its real-time mode a change of sound track holds play up a few
+                // hundredths of a second; without it, an eighth of a second and more.
+                let engine =
+                    factory.CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE.0 as u32, &attributes)?;
                 // Before the clip is given, so not one sample of it is heard.
                 engine.SetMuted(muted)?;
                 engine.SetVolume(volume.clamp(0., 1.))?;
@@ -627,6 +630,108 @@ mod tests {
             "paused, changed, moved to 8.0 s: at {:.3} s; reported {reported:?}",
             video.position()
         );
+        video.close();
+    }
+
+    /// How long a change of sound track holds a playing clip up: the longest that play
+    /// stood still after each change, the longest that no new frame was drawn, and how far
+    /// play fell behind the clock. `ECHO_TEST_CLIP=<silent clip with three or seven sound
+    /// tracks, 25 s or more> cargo test -p echo-viewer holds_play_up -- --ignored
+    /// --nocapture`. Nothing shows and nothing is heard. `ECHO_TEST_NOT_REAL_TIME` in the
+    /// environment takes the engine out of its real-time mode first, for what the mode
+    /// saves. ⚠️ The engine starts its count of frames again at a change and posts it a
+    /// few frames at a time, so four or five fewer drawn after a change is the count.
+    #[test]
+    #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
+    fn a_change_of_sound_track_holds_play_up() {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED,
+        };
+        use windows::Win32::System::Variant::{VT_I4, VT_UI4};
+
+        let (_, video, mut happened) = opened(1.);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
+        let engine = video.engine.cast::<IMFMediaEngineEx>().unwrap();
+        // A count the engine keeps, or nothing where it keeps none of this kind.
+        let count = |which| unsafe {
+            let mut held = engine.GetStatistics(which).ok()?;
+            let inner = &held.Anonymous.Anonymous;
+            let count = (inner.vt == VT_UI4 || inner.vt == VT_I4).then(|| inner.Anonymous.ulVal);
+            let _ = PropVariantClear(&mut held);
+            count
+        };
+        let drawn = || count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED);
+        let dropped = || count(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED);
+
+        if std::env::var_os("ECHO_TEST_NOT_REAL_TIME").is_some() {
+            println!("real-time mode off: {:?}", unsafe {
+                engine.SetRealTimeMode(false)
+            });
+        }
+        println!("real-time mode: {:?}", unsafe {
+            engine.GetRealTimeMode().map(|on| on.as_bool())
+        });
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        let sounds = video.tracks().iter().filter(|(sound, _)| *sound).count();
+        video.play_sound_track(0);
+        video.play();
+        wait(None, Duration::from_secs(2));
+        println!(
+            "frames drawn so far: {:?}, dropped {:?}",
+            drawn(),
+            dropped()
+        );
+
+        // Play watched every few milliseconds for two seconds: the longest it stood
+        // still, the longest no frame was drawn, and what of the two seconds it covered.
+        let watch = |change: Option<usize>| {
+            let (began, from) = (Instant::now(), video.position());
+            let (frames, lost) = (drawn(), dropped());
+            if let Some(track) = change {
+                video.play_sound_track(track);
+            }
+            let (mut at, mut moved) = (from, Instant::now());
+            let (mut frame, mut framed) = (frames, Instant::now());
+            let (mut stood, mut blank, mut back) = (Duration::ZERO, Duration::ZERO, 0f64);
+            let mut frames_drawn = 0;
+            while began.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(4));
+                let now = video.position();
+                if now != at {
+                    stood = stood.max(moved.elapsed());
+                    back = back.max(at - now);
+                    (at, moved) = (now, Instant::now());
+                }
+                // The engine starts its count again at a change: only a count gone up
+                // is a frame drawn.
+                let seen = drawn();
+                if seen > frame {
+                    blank = blank.max(framed.elapsed());
+                    frames_drawn += seen.unwrap_or(0) - frame.unwrap_or(0);
+                    framed = Instant::now();
+                }
+                frame = seen;
+            }
+            println!(
+                "{}: stood still {:.0} ms, no frame for {:.0} ms, went back {:.0} ms, {:.3} s \
+                 of play in {:.3} s; drew {frames_drawn}, dropped {:?}",
+                change.map_or("left alone".to_owned(), |track| format!("track {track}")),
+                stood.max(moved.elapsed()).as_secs_f64() * 1000.,
+                blank.max(framed.elapsed()).as_secs_f64() * 1000.,
+                back * 1000.,
+                video.position() - from,
+                began.elapsed().as_secs_f64(),
+                dropped()
+                    .zip(lost)
+                    .map(|(now, then)| i64::from(now) - i64::from(then)),
+            );
+        };
+        watch(None);
+        for track in (1..sounds).chain([0]).take(6) {
+            watch(Some(track));
+        }
+        watch(None);
         video.close();
     }
 
