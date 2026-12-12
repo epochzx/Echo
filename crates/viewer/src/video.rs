@@ -55,8 +55,9 @@ pub struct Video {
     window: HWND,
     /// Where the window was last put: left, top, width, height.
     placed: Cell<(i32, i32, i32, i32)>,
-    /// The part of each frame shown: left, top, right and bottom, each from 0 to 1.
-    part: Cell<(f32, f32, f32, f32)>,
+    /// The part of each frame shown: left, top, right and bottom, each from 0 to 1. None
+    /// until the picture is first zoomed: the engine then shows the frame as it chooses.
+    part: Cell<Option<(f32, f32, f32, f32)>>,
     /// The part of the parent window the picture is left out of, if any.
     hole: Cell<Option<Hole>>,
     closed: Cell<bool>,
@@ -137,7 +138,7 @@ impl Video {
                     engine,
                     window,
                     placed: Cell::new((0, 0, 0, 0)),
-                    part: Cell::new((0., 0., 1., 1.)),
+                    part: Cell::new(None),
                     hole: Cell::new(None),
                     closed: Cell::new(false),
                 }),
@@ -187,21 +188,24 @@ impl Video {
     /// Shows only this part of each frame (left, top, right and bottom, each from 0 to
     /// 1), filling the whole window: the picture zoomed in. All of it is `(0, 0, 1, 1)`.
     pub fn show_part(&self, part: (f32, f32, f32, f32)) {
-        if self.part.replace(part) != part {
+        if self.part.replace(Some(part)) != Some(part) {
             let _ = self.update_stream();
         }
     }
 
-    /// Tells the engine what part of each frame to show, and the size of its window.
+    /// Tells the engine what part of each frame to show, and the size of its window. A
+    /// clip never zoomed names no part, and the engine shows the frame as it chooses.
     fn update_stream(&self) -> Result<()> {
         let (_, _, width, height) = self.placed.get();
-        let (left, top, right, bottom) = self.part.get();
-        let source = MFVideoNormalizedRect {
-            left,
-            top,
-            right,
-            bottom,
-        };
+        let source = self
+            .part
+            .get()
+            .map(|(left, top, right, bottom)| MFVideoNormalizedRect {
+                left,
+                top,
+                right,
+                bottom,
+            });
         let whole = RECT {
             left: 0,
             top: 0,
@@ -210,7 +214,7 @@ impl Video {
         };
         unsafe {
             self.engine.cast::<IMFMediaEngineEx>()?.UpdateVideoStream(
-                Some(&source),
+                source.as_ref().map(|source| source as *const _),
                 Some(&whole),
                 None,
             )
@@ -946,14 +950,14 @@ mod tests {
             (0., 0., 0.4, 0.4),
             (0., 0., 1., 1.),
         ] {
-            video.part.set(part);
+            video.part.set(Some(part));
             let answer = video.update_stream();
             println!("standing still, {part:?}: {answer:?}");
             assert!(answer.is_ok());
         }
         video.play();
         wait(None, Duration::from_millis(500));
-        video.part.set((0.1, 0.2, 0.6, 0.7));
+        video.part.set(Some((0.1, 0.2, 0.6, 0.7)));
         let answer = video.update_stream();
         println!("playing, {:?}: {answer:?}", video.part.get());
         assert!(answer.is_ok());
