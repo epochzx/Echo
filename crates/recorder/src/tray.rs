@@ -214,6 +214,8 @@ fn add(window: HWND) {
     unsafe {
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+        } else {
+            eprintln!("the tray icon was not taken: Explorer is not running, or has it already");
         }
     }
 }
