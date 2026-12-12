@@ -190,6 +190,11 @@ pub enum Event {
     /// Save audio was picked from the clip's menu: the box opens with the sounds heard
     /// here ticked, and saves the part kept between the handles if they were moved.
     SaveAudio(ClipFile, Muted, Option<(Duration, Duration)>),
+    /// Save or Save copy was pressed with a crop asked for. The window crops the clip, so
+    /// that it goes on with the player left, and tells the player how far along it is
+    /// (`crop_progress`) and when it is done (`crop_ended`); the stop is the player's
+    /// Cancel.
+    Crop(ClipFile, crop::Asked, compress::Stop),
 }
 
 /// What on the trim bar the mouse has hold of.
@@ -307,7 +312,6 @@ pub struct Player {
     _events: Task<()>,
     _pictures: Task<()>,
     _still: Task<()>,
-    _crop_progress: Task<()>,
     _released: Subscription,
 }
 
@@ -385,16 +389,11 @@ impl Player {
             _events: Task::ready(()),
             _pictures: Task::ready(()),
             _still: Task::ready(()),
-            _crop_progress: Task::ready(()),
             _released: cx.on_release(|this: &mut Self, cx| {
                 // Closed with the window and not left: what was muted is written here.
                 if let Some((clip, muted)) = this.leave() {
                     write_muted(&clip, muted);
                 }
-                // A crop being saved stops with the player: nothing else would keep the
-                // gallery from compressing or cutting the clip meanwhile, into the same
-                // file beside it.
-                this.stop_saving_crop();
                 // GPUI keeps a drawn picture until told to drop it.
                 for picture in this.strip.drain(..).flatten().chain(this.still.take()) {
                     cx.drop_image(picture, None);
@@ -1082,6 +1081,9 @@ impl Player {
                 cx.emit(Event::Compress(self.clip.clone(), self.muted()));
             }
             ClipAction::Compress => {}
+            // Not while the clip is being written in its own place.
+            ClipAction::SaveAudio | ClipAction::Delete
+                if self.compressing || self.crop_saving.is_some() => {}
             ClipAction::SaveAudio => {
                 // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
@@ -1256,7 +1258,7 @@ impl Player {
             return;
         }
         if self.cropped() {
-            self.save_cropped(over, window, cx);
+            self.save_cropped(over, cx);
             return;
         }
         if !self.trimmed() {
@@ -1288,10 +1290,11 @@ impl Player {
         cx.notify();
     }
 
-    /// Writes the clip cropped, and cut down to the part between the handles if they were
-    /// moved: the picture is encoded again (`crop::save`), which takes a while, so how far
-    /// along it is shows beside the controls, with a button that stops it.
-    fn save_cropped(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the window write the clip cropped, and cut down to the part between the handles
+    /// if they were moved: the picture is encoded again (`crop::save`), which takes a
+    /// while, so how far along it is shows beside the controls, with a button that stops
+    /// it. It goes on with the player left.
+    fn save_cropped(&mut self, over: bool, cx: &mut Context<Self>) {
         let Some(area) = self.crop else {
             return;
         };
@@ -1313,39 +1316,29 @@ impl Player {
         };
         let stop = compress::Stop::default();
         self.crop_saving = Some((0., stop.clone()));
-        let (shares, mut heard) = mpsc::unbounded::<f32>();
-        self._crop_progress = cx.spawn(async move |this, cx| {
-            while let Some(share) = heard.next().await {
-                let kept = this.update(cx, |this: &mut Self, cx| {
-                    if let Some((done, _)) = &mut this.crop_saving {
-                        *done = share;
-                        cx.notify();
-                    }
-                });
-                if kept.is_err() {
-                    return;
-                }
-            }
-        });
-        let clip = self.clip.clone();
-        let library = self.library.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let written = cx
-                .background_spawn(async move {
-                    crop::save(&clip.path, &library, &clip.game, asked, &stop, |share| {
-                        let _ = shares.unbounded_send(share);
-                    })
-                })
-                .await;
-            // The player left stops it; one that ended as it was stopped is seen by the
-            // gallery as the clip's file changed (`Gallery::show`).
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.crop_saving = None;
-                this.saved(over, muted, written, window, cx);
-            });
-        })
-        .detach();
+        cx.emit(Event::Crop(self.clip.clone(), asked, stop));
         cx.notify();
+    }
+
+    /// How far along the crop this player asked for is, from 0 to 1.
+    pub fn crop_progress(&mut self, share: f32, cx: &mut Context<Self>) {
+        if let Some((done, _)) = &mut self.crop_saving {
+            *done = share;
+            cx.notify();
+        }
+    }
+
+    /// The crop this player asked for has ended: what was written plays from here on, as
+    /// after any save. `asked` is what was asked of it.
+    pub fn crop_ended(
+        &mut self,
+        asked: crop::Asked,
+        written: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.crop_saving = None;
+        self.saved(asked.over, asked.muted, written, window, cx);
     }
 
     /// Stops a crop being saved. The clip is as it was.
@@ -1660,8 +1653,9 @@ impl Player {
                                 Compression::of(
                                     self.compressing,
                                     self.compressed,
-                                    self.compressing_elsewhere,
+                                    self.compressing_elsewhere || self.crop_saving.is_some(),
                                 ),
+                                self.compressing || self.crop_saving.is_some(),
                                 cx.listener(|this, action: &ClipAction, window, cx| {
                                     this.asked(*action, window, cx);
                                 }),

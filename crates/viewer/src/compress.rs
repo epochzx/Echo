@@ -192,7 +192,8 @@ impl Stop {
         }
     }
 
-    fn asked(&self) -> bool {
+    /// Whether a stop was asked for.
+    pub fn asked(&self) -> bool {
         self.0.asked.load(Ordering::Acquire)
     }
 

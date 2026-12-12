@@ -92,6 +92,8 @@ pub struct Gallery {
     /// The clip being compressed, or waiting to be: its card says so where its size is,
     /// and it is neither played nor deleted meanwhile.
     compressing: Option<PathBuf>,
+    /// The clips being cropped, which are held as one being compressed is.
+    cropping: Vec<PathBuf>,
     /// Why the last thing asked of a clip's menu did not happen.
     problem: Option<SharedString>,
     /// The session being recorded whole, which has a card until its file is a clip.
@@ -250,6 +252,7 @@ impl Gallery {
             autoscroll: None,
             menu: None,
             compressing: None,
+            cropping: Vec::new(),
             problem: None,
             recording: None,
             live: None,
@@ -324,17 +327,6 @@ impl Gallery {
         let first_look = !self.listed;
         self.listed = true;
         self.today = today;
-        // A clip written again under its own name since the last look, with nothing here
-        // told (a crop saved over it after the player was left): what was read of it is
-        // read again, its picture too.
-        for changed in written_again(&self.all, &all) {
-            let picture = self.library.thumbnail_path(&changed);
-            let _ = std::fs::remove_file(&picture);
-            self.pictures.remove(&changed);
-            self.about.remove(&changed);
-            self.cache
-                .update(cx, |cache, cx| cache.forget(&picture, cx));
-        }
         self.all = all;
         if first_look {
             self.show_as_asked();
@@ -477,6 +469,20 @@ impl Gallery {
             self.compressing = clip;
             cx.notify();
         }
+    }
+
+    /// Says which clips are being cropped.
+    pub fn set_cropping(&mut self, clips: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.cropping != clips {
+            self.cropping = clips;
+            cx.notify();
+        }
+    }
+
+    /// The clip is being compressed or cropped: written in its own place, or read to be
+    /// written anew, it is not played, deleted or offered anything else meanwhile.
+    fn held(&self, clip: &Path) -> bool {
+        self.compressing.as_deref() == Some(clip) || self.cropping.iter().any(|held| held == clip)
     }
 
     /// Lets go of the pictures decoded for the cards while something else takes the
@@ -931,6 +937,7 @@ impl Gallery {
             .is_some_and(|(open, _)| *open == clip.path);
         let selected = self.selected.contains(&clip.path);
         let compressing = self.compressing.as_deref() == Some(clip.path.as_path());
+        let cropping = self.cropping.contains(&clip.path);
         // The circle that selects a clip shows on the card under the mouse, and on every
         // card once any is selected.
         let circles_show = !self.selected.is_empty();
@@ -1118,6 +1125,8 @@ impl Gallery {
                                             })
                                             .child(if compressing {
                                                 "Compressing...".to_owned()
+                                            } else if cropping {
+                                                "Cropping...".to_owned()
                                             } else {
                                                 format::size(clip.size)
                                             }),
@@ -1160,15 +1169,19 @@ impl Gallery {
         // A clip is compressed once: one that says it has been is not offered it again.
         let compressed = self.about.get(&clip).is_some_and(|about| about.compressed);
         let under_way = self.compressing.as_deref() == Some(clip.as_path());
-        // One at a time: while another clip is, this one is not offered it.
-        let elsewhere = self.compressing.is_some() && !under_way;
+        let cropping = self.cropping.contains(&clip);
+        // One at a time: while another clip is, this one is not offered it. Nor while
+        // this one is being cropped.
+        let elsewhere = (self.compressing.is_some() && !under_way) || cropping;
+        let held = self.held(&clip);
         deferred(
             anchored().position(at).snap_to_window().child(
                 clip_menu(
                     Compression::of(under_way, compressed, elsewhere),
+                    held,
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
                         // Not while ffmpeg is reading it, or about to take its place.
-                        ClipAction::Delete if under_way => {
+                        ClipAction::Delete | ClipAction::SaveAudio if held => {
                             this.menu = None;
                             cx.notify();
                         }
@@ -1287,8 +1300,8 @@ impl Gallery {
             .clips
             .iter()
             .filter(|clip| self.selected.contains(&clip.path))
-            // Not the one ffmpeg is reading, or about to take the place of.
-            .filter(|clip| self.compressing.as_deref() != Some(clip.path.as_path()))
+            // Not one ffmpeg is reading, or about to take the place of.
+            .filter(|clip| !self.held(&clip.path))
             .map(|clip| clip.path.clone())
             .collect();
         if clips.is_empty() {
@@ -1458,25 +1471,6 @@ fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
         all if all == clips.len() => Picked::All,
         _ => Picked::Some,
     }
-}
-
-/// The clips listed `before` and `now` whose files have changed size by more than the
-/// marks the viewer writes into a clip would make: written again under the same name.
-fn written_again(before: &[ClipFile], now: &[ClipFile]) -> Vec<PathBuf> {
-    /// More than all of our marks but the bookmarks, which only the recorder writes.
-    const MARKS: u64 = 4096;
-    let sizes: HashMap<&Path, u64> = before
-        .iter()
-        .map(|clip| (clip.path.as_path(), clip.size))
-        .collect();
-    now.iter()
-        .filter(|clip| {
-            sizes
-                .get(clip.path.as_path())
-                .is_some_and(|was| was.abs_diff(clip.size) > MARKS)
-        })
-        .map(|clip| clip.path.clone())
-        .collect()
 }
 
 /// Where the run of clips from one to another sits among `clips`, both ends included,
@@ -1858,27 +1852,6 @@ mod tests {
         assert_eq!(picked(&day, &selected(&["b.mp4"])), Picked::Some);
         assert_eq!(picked(&day, &selected(&["a.mp4", "b.mp4"])), Picked::All);
         assert_eq!(picked(&[], &selected(&["a.mp4"])), Picked::None);
-    }
-
-    #[test]
-    fn a_clip_written_again_is_told_from_one_given_a_mark() {
-        let clip = |name: &str, size: u64| ClipFile {
-            path: PathBuf::from(name),
-            game: "Game".to_owned(),
-            size,
-            saved: SystemTime::UNIX_EPOCH,
-        };
-        let before = [clip("a.mp4", 50_000_000), clip("b.mp4", 9_000_000)];
-        let now = [
-            // Cropped over: far smaller.
-            clip("a.mp4", 21_000_000),
-            // Muted: a mark of 25 bytes.
-            clip("b.mp4", 9_000_025),
-            // New: nothing to read again.
-            clip("c.mp4", 4_000_000),
-        ];
-        assert_eq!(written_again(&before, &now), [PathBuf::from("a.mp4")]);
-        assert!(written_again(&[], &now).is_empty());
     }
 
     #[test]

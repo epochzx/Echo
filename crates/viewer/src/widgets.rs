@@ -211,7 +211,8 @@ pub enum Compression {
     /// It has been, and is not offered it again: the line says so and takes no click.
     Done,
     /// Another clip is being compressed, or is waiting to be, and they are done one at a
-    /// time: the line is dimmed and takes no click until that one is over.
+    /// time, or this one is being cropped: the line is dimmed and takes no click until
+    /// that is over.
     Taken,
 }
 
@@ -266,9 +267,12 @@ pub fn list_line(id: impl Into<ElementId>, picked: bool) -> Stateful<Div> {
 }
 
 /// A clip's menu: the same lines on a card and in the player. `asked` hears which line
-/// was clicked; the caller places it, and closes it on a press elsewhere.
+/// was clicked; the caller places it, and closes it on a press elsewhere. `held` is for a
+/// clip being compressed or cropped: written in its place, it cannot have its sounds
+/// saved or go to the Recycle Bin meanwhile, and those lines are dimmed.
 pub fn clip_menu(
     compression: Compression,
+    held: bool,
     asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let asked = Rc::new(asked);
@@ -287,9 +291,9 @@ pub fn clip_menu(
                 menu_item("compress", COMPRESS, "Compress").on_click(ask(ClipAction::Compress))
             }
         })
-        // Not while the clip is being compressed: compressed in its place, it goes to the
-        // Recycle Bin while being read.
-        .child(if compression == Compression::UnderWay {
+        // Not while the clip is held: written in its place, it goes to the Recycle Bin
+        // while being read.
+        .child(if held {
             done_menu_item("save-audio", AUDIO, "Save audio")
         } else {
             menu_item("save-audio", AUDIO, "Save audio").on_click(ask(ClipAction::SaveAudio))
@@ -297,7 +301,11 @@ pub fn clip_menu(
         .child(
             menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
         )
-        .child(dangerous_menu_item("delete", DELETE, "Delete").on_click(ask(ClipAction::Delete)))
+        .child(if held {
+            done_menu_item("delete", DELETE, "Delete")
+        } else {
+            dangerous_menu_item("delete", DELETE, "Delete").on_click(ask(ClipAction::Delete))
+        })
 }
 
 /// One line of a clip's menu.

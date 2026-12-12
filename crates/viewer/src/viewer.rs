@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use echo_core::control::Status;
 use echo_core::library::{ClipFile, Library};
 use echo_core::mp4::Muted;
+use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::{
     Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
     SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
@@ -23,7 +25,7 @@ use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words, list_box, list_line};
-use crate::{art, format, link, logo, player, theme, update};
+use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
@@ -56,6 +58,9 @@ pub struct Viewer {
     /// What that box was last left on, which the next one opens on: the quality, and
     /// whether the clip is replaced.
     chosen: (Quality, bool),
+    /// The clips being cropped, each with the player that asked for it. A crop goes on
+    /// with its player left.
+    cropping: Vec<(PathBuf, EntityId)>,
     /// What the running recorder says about itself; `None` when none is running.
     recorder: Option<Option<Status>>,
     /// When a recorder was started from here and has not been seen running yet.
@@ -153,6 +158,7 @@ impl Viewer {
             compressing_from: None,
             // The best quality, in the clip's place: what compressing is for.
             chosen: (Quality::default(), true),
+            cropping: Vec::new(),
             recorder: link::look(),
             starting: None,
             switching: false,
@@ -463,12 +469,13 @@ impl Viewer {
 
     /// Plays `clip` where the gallery was.
     fn play(&mut self, clip: ClipFile, window: &mut Window, cx: &mut Context<Self>) {
-        // Not the clip that is being compressed: nothing can take the place of a clip the
-        // player holds open, and leaving it would write into a file ffmpeg is reading.
+        // Not a clip that is being compressed or cropped: nothing can take the place of a
+        // clip the player holds open, and leaving it would write into a file ffmpeg is
+        // reading.
         let spoken_for = self.compressing.as_ref().is_some_and(|compressing| {
             let compressing = compressing.read(cx);
             compressing.under_way() && compressing.clip() == clip.path
-        });
+        }) || self.cropping.iter().any(|(held, _)| *held == clip.path);
         if spoken_for {
             return;
         }
@@ -489,8 +496,12 @@ impl Viewer {
         self._player = Some(cx.subscribe_in(
             &player,
             window,
-            |this: &mut Self, _, event: &player::Event, window, cx| match event {
+            |this: &mut Self, player, event: &player::Event, window, cx| match event {
                 player::Event::Closed => this.show(Page::Clips, cx),
+                player::Event::Crop(clip, asked, stop) => {
+                    let from = player.entity_id();
+                    this.crop(clip.clone(), *asked, stop.clone(), from, window, cx);
+                }
                 player::Event::Changed(clip) => {
                     this.gallery
                         .update(cx, |gallery, cx| gallery.forget(clip, cx));
@@ -658,6 +669,81 @@ impl Viewer {
         self.saving_audio = Some(saving);
         self.cover(cx);
         cx.notify();
+    }
+
+    /// Crops `clip` as its player asked (`player::Event::Crop`), here so that it goes on
+    /// with the player left. While that player is showing it hears how far along the
+    /// crop is and plays what was written; with it gone, the gallery forgets what it
+    /// knew of the clip written, so its card shows the new picture.
+    fn crop(
+        &mut self,
+        clip: ClipFile,
+        asked: crop::Asked,
+        stop: compress::Stop,
+        from: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let held = clip.path.clone();
+        self.cropping.push((held.clone(), from));
+        self.tell_cropping(cx);
+        let library = Library::new(&self.settings.read(cx).saved().library_dir);
+        let (shares, mut heard) = mpsc::unbounded::<f32>();
+        cx.spawn_in(window, async move |this, cx| {
+            let stopped = stop.clone();
+            let saving = cx.background_spawn(async move {
+                crop::save(&clip.path, &library, &clip.game, asked, &stop, |share| {
+                    let _ = shares.unbounded_send(share);
+                })
+            });
+            // Ends when the save does, which lets go of what it says how far along it is.
+            while let Some(share) = heard.next().await {
+                let told = this.update(cx, |this, cx| {
+                    if let Some(player) = this.player_of(from) {
+                        player.update(cx, |player, cx| player.crop_progress(share, cx));
+                    }
+                });
+                if told.is_err() {
+                    return;
+                }
+            }
+            let written = saving.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.cropping.retain(|(clip, _)| *clip != held);
+                this.tell_cropping(cx);
+                match (this.player_of(from), written) {
+                    // It plays what was written, and says so itself (`player::Event::Changed`).
+                    (Some(player), written) => player.update(cx, |player, cx| {
+                        player.crop_ended(asked, written, window, cx);
+                    }),
+                    (None, Ok(written)) => {
+                        this.gallery
+                            .update(cx, |gallery, cx| gallery.forget(&written, cx));
+                    }
+                    (None, Err(_)) if stopped.asked() => {}
+                    (None, Err(e)) => {
+                        let name = held.file_name().unwrap_or_default().to_string_lossy();
+                        this.problem = Some(format!("{name} was not cropped: {e}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Tells the gallery which clips are being cropped, and leaves them alone meanwhile.
+    fn tell_cropping(&self, cx: &mut Context<Self>) {
+        let clips = self.cropping.iter().map(|(clip, _)| clip.clone()).collect();
+        self.gallery
+            .update(cx, |gallery, cx| gallery.set_cropping(clips, cx));
+    }
+
+    /// The player with this id, if it is the one showing.
+    fn player_of(&self, id: EntityId) -> Option<Entity<Player>> {
+        self.player
+            .clone()
+            .filter(|player| player.entity_id() == id)
     }
 
     /// The player the clip being compressed was open in when that was asked for, if it is
