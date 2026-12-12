@@ -1,7 +1,8 @@
 //! Sound: what the PC plays, what the microphone hears and, apart, what Discord plays,
 //! kept beside the video for the length of a clip.
 //!
-//! One thread reads every source and lays each on a gapless timeline (see `timeline`).
+//! One thread lays every source on a gapless timeline (see `timeline`), from what a
+//! thread that does nothing else has read of it (see `listen`).
 //! Whenever every timeline has a block ready, each source's block is kept as it is, not
 //! compressed. A file's tracks are made of those blocks when the file is: one for every
 //! way of hearing the sources together (`echo_core::tracks::layout`), all of them mixed
@@ -34,7 +35,7 @@ use echo_core::tracks::{self, DISCORD, GAME, MIC};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -56,6 +57,7 @@ use crate::aac::{Aac, FRAME, FRAME_TIME};
 use crate::buffer::{Bytes, Frame, Tap as FileTap};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
+use crate::listen::Listening;
 use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix, time_of};
 
 /// Bits a second for a track with game sound in it: the encoder's highest setting.
@@ -64,9 +66,11 @@ const FULL_BITRATE: u32 = 192_000;
 /// needs far less.
 const VOICE_BITRATE: u32 = 96_000;
 
-/// How often the devices are read. They hold half a second, so this has room to be late.
+/// How often what has been read of the devices is laid down. The reading is `listen`'s,
+/// so this has room to be late.
 const POLL: Duration = Duration::from_millis(20);
-/// How much sound a device holds for us between reads, in 100 ns units.
+/// How much sound a device is asked to hold between reads, in 100 ns units. A program's
+/// sound is held for 30 ms whatever is asked.
 const DEVICE_BUFFER: i64 = SECOND / 2;
 /// How often a missing device is tried again, and a working one checked against the default.
 const RECHECK: Duration = Duration::from_secs(2);
@@ -660,12 +664,11 @@ struct Source {
     /// The device the settings name, by Windows' id for it. Empty for Windows' default.
     chosen: String,
     timeline: Timeline,
-    open: Option<Open>,
+    open: Option<Heard>,
     /// When to next try the device, or check it is still the one to record.
     recheck: Instant,
     /// The last thing said about this source, so it is said once.
     said: String,
-    silence: Vec<i16>,
 }
 
 struct Open {
@@ -673,6 +676,22 @@ struct Open {
     /// Kept because dropping it stops the stream.
     _client: IAudioClient,
     id: String,
+}
+
+/// A stream that is open and being read.
+struct Heard {
+    /// Let go of first, so the stream is read no more by the time it is stopped.
+    packets: Listening,
+    stream: Open,
+}
+
+impl Heard {
+    fn new(stream: Open) -> Self {
+        Self {
+            packets: Listening::to(&stream.capture),
+            stream,
+        }
+    }
 }
 
 impl Source {
@@ -687,20 +706,18 @@ impl Source {
             open: None,
             recheck: Instant::now(),
             said: String::new(),
-            silence: Vec::new(),
         }
     }
 
-    /// Reads whatever the device has, and keeps the timeline moving when it has nothing.
+    /// Lays down whatever has been read of the device, and keeps the timeline moving when
+    /// that is nothing.
     /// `discord` is Discord's first process while it runs, when it is looked for.
     fn poll(&mut self, devices: &IMMDeviceEnumerator, origin: i64, now: i64, discord: Option<u32>) {
         if Instant::now() >= self.recheck {
             self.recheck = Instant::now() + RECHECK;
             self.follow_device(devices, discord);
         }
-        if self.open.is_some()
-            && let Err(e) = unsafe { self.read(origin) }
-        {
+        if let Err(e) = self.read(origin) {
             self.open = None;
             self.say(format!("lost, recording silence until it is back ({e})"));
         }
@@ -764,7 +781,7 @@ impl Source {
                 return;
             }
         };
-        if self.open.as_ref().is_some_and(|open| open.id == id) {
+        if self.open.as_ref().is_some_and(|open| open.stream.id == id) {
             return;
         }
         // Dropped first: the old stream is stopped before a new one starts.
@@ -772,7 +789,7 @@ impl Source {
         let stand_in = !self.chosen.is_empty() && id != self.chosen;
         match unsafe { open(&device, flow, id) } {
             Ok(open) => {
-                self.open = Some(open);
+                self.open = Some(Heard::new(open));
                 self.timeline.resync();
                 let name = unsafe { name(&device) };
                 self.say(if stand_in {
@@ -795,53 +812,29 @@ impl Source {
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.id == process_stream(process, include))
+            .is_some_and(|open| open.stream.id == process_stream(process, include))
         {
             return Ok(());
         }
         // The stream recorded until now is kept until the new one is open, so one that
         // will not open leaves no gap.
         let open = unsafe { open_process(process, include) }?;
-        self.open = Some(open);
+        self.open = Some(Heard::new(open));
         self.timeline.resync();
         self.say(what.to_owned());
         Ok(())
     }
 
-    unsafe fn read(&mut self, origin: i64) -> Result<()> {
-        let Self {
-            open: Some(open),
-            timeline,
-            silence,
-            ..
-        } = self
-        else {
+    /// Lays down every packet read of the stream since the last time, each where
+    /// Windows' own stamp puts it. An error is the stream having given out.
+    fn read(&mut self, origin: i64) -> Result<()> {
+        let Some(open) = &self.open else {
             return Ok(());
         };
-        unsafe {
-            while open.capture.GetNextPacketSize()? > 0 {
-                let mut data = std::ptr::null_mut();
-                let (mut frames, mut flags, mut stamp) = (0, 0, 0);
-                open.capture.GetBuffer(
-                    &mut data,
-                    &mut frames,
-                    &mut flags,
-                    None,
-                    Some(&mut stamp),
-                )?;
-                let time = placed(flags, stamp, origin);
-                let samples = frames as usize * CHANNELS;
-                if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    silence.resize(samples, 0);
-                    timeline.push(time, silence);
-                } else {
-                    timeline.push(
-                        time,
-                        std::slice::from_raw_parts(data.cast::<i16>(), samples),
-                    );
-                }
-                open.capture.ReleaseBuffer(frames)?;
-            }
+        while let Some(packet) = open.packets.next() {
+            let packet = packet?;
+            self.timeline
+                .push(placed(packet.flags, packet.stamp, origin), &packet.samples);
         }
         Ok(())
     }
@@ -1036,6 +1029,8 @@ unsafe fn take_string(text: PWSTR) -> String {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+
     use super::*;
 
     /// One stream read for a measurement: laid on a timeline as the recorder lays it, with
@@ -1626,6 +1621,53 @@ mod tests {
                 &streams[0].exact,
                 &stream.exact,
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "records what the PC plays for 8 s and keeps none of it; something must be \
+                playing"]
+    fn a_sound_thread_held_up_loses_none_of_a_programs_sound() {
+        enter_apartment();
+        let origin = clock::now();
+        // Everything but this test, as the recorder asks for everything but Discord:
+        // Windows keeps 30 ms of it, and read straight from Windows every 150 ms a fifth
+        // of it is all that is had.
+        let heard = Heard::new(unsafe { open_process(std::process::id(), false) }.unwrap());
+        let mut ended = None;
+        for wait in [150, 400] {
+            let began = Instant::now();
+            let (mut frames, mut skips, mut lost) = (0, 0, 0);
+            while began.elapsed() < Duration::from_secs(4) {
+                // The sound thread, kept from its work for this long.
+                std::thread::sleep(Duration::from_millis(wait));
+                while let Some(packet) = heard.packets.next() {
+                    let packet = packet.unwrap();
+                    let count = (packet.samples.len() / CHANNELS) as i64;
+                    frames += count;
+                    let Some(time) = placed(packet.flags, packet.stamp, origin) else {
+                        continue;
+                    };
+                    let start = frame_at(time);
+                    // Over 5 ms past where the last packet ended: sound is missing.
+                    if let Some(end) = ended
+                        && start - end > RATE / 200
+                    {
+                        skips += 1;
+                        lost += start - end;
+                    }
+                    ended = Some(start + count);
+                }
+            }
+            let took = began.elapsed().as_secs_f64();
+            println!(
+                "taken every {wait} ms: {:.1}% of {took:.1} s, {skips} stamps skipped ahead \
+                 losing {} ms",
+                frames as f64 / RATE as f64 / took * 100.,
+                lost * 1000 / RATE
+            );
+            assert!(frames > 0, "nothing was playing, so nothing was read");
+            assert_eq!(skips, 0, "sound was lost");
         }
     }
 }
