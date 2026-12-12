@@ -735,12 +735,10 @@ impl Gallery {
                                 .bg(theme::badge())
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                // A clip that was cut down says so: scissors, and its
-                                // length in the same blue.
+                                // A clip that was cut down says so: scissors before its
+                                // length, in the same white.
                                 .when(about.trimmed, |badge| {
-                                    badge
-                                        .text_color(theme::accent())
-                                        .child(icon_by_words(SCISSORS).text_size(px(11.)))
+                                    badge.child(icon_by_words(SCISSORS).text_size(px(11.)))
                                 })
                                 .child(format::length(length)),
                         )
