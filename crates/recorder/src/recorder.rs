@@ -72,8 +72,6 @@ pub struct Recorder {
     stats: Arc<Stats>,
     /// The moment recording started, which every timestamp counts from.
     origin: i64,
-    /// How much a clip holds, in 100 ns units.
-    window: i64,
     interval: i64,
     settings: EncoderSettings,
     _gpu: Gpu,
@@ -183,7 +181,6 @@ impl Recorder {
             file: None,
             stats,
             origin,
-            window,
             interval,
             settings,
             _gpu: gpu,
@@ -263,12 +260,12 @@ impl Recorder {
         self.file.as_ref().is_some_and(SessionFile::gave_out)
     }
 
-    /// Marks, in the session's file, the clip a press of the clip key now saves. Nothing
+    /// Marks, in the session's file, the clip a press of the clip key has just taken:
+    /// where its first picture is, which is the keyframe it starts on, and now. Nothing
     /// if the session is not being written.
-    pub fn bookmark(&self) {
-        if let Some(file) = &self.file {
-            let pressed = clock::now() - self.origin;
-            file.bookmark(pressed - self.window, pressed);
+    pub fn bookmark(&self, clip: &Clip) {
+        if let (Some(file), Some(first)) = (&self.file, clip.frames.first()) {
+            file.bookmark(first.time, clock::now() - self.origin);
         }
     }
 
@@ -615,17 +612,20 @@ mod tests {
         assert_eq!(threads_named("encoder events"), 0);
     }
 
-    /// Records for a few seconds, the session to a file for the last four of them, and
-    /// reads back what the file says. The file is deleted unless `REPLAY_TEST_KEEP` is
-    /// set, for `ffprobe` to measure it; it shows the screen, so it is never looked at.
+    /// Records for a quarter of a minute, the session to a file for the last ten seconds
+    /// of it, and reads back what the file says. The file is deleted unless
+    /// `REPLAY_TEST_KEEP` is set, for `ffprobe` to measure it; it shows the screen, so it
+    /// is never looked at.
     #[test]
     #[ignore = "records the main display and the PC's sound, not the microphone, to a file \
-                in REPLAY_TEST_FOLDER, or the temporary folder, for a few seconds"]
+                in REPLAY_TEST_FOLDER, or the temporary folder, for a quarter of a minute"]
     fn a_session_is_written_to_a_file_while_clips_are_still_kept() {
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
         let capture = Capture {
             target: ClipTarget::Desktop,
+            // Short, so that a clip can start after the file does.
+            clip_seconds: 5,
             ..Capture::default()
         };
         let audio = Audio {
@@ -646,7 +646,13 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
         // The clip key: the clip is saved from the buffer as ever, and marked in the file.
         let clip = recorder.clip().unwrap();
-        recorder.bookmark();
+        recorder.bookmark(&clip);
+        // And again once the buffer has moved on past the file's start.
+        std::thread::sleep(Duration::from_secs(6));
+        let later = recorder.clip().unwrap();
+        recorder.bookmark(&later);
+        let (first, last) = (later.frames.first().unwrap(), later.frames.last().unwrap());
+        let held = Duration::from_nanos((last.time - first.time) as u64 * 100);
         std::thread::sleep(Duration::from_secs(1));
         assert!(!recorder.recording_gave_out());
         recorder.stop();
@@ -667,16 +673,28 @@ mod tests {
         // From the keyframe before it was asked for, up to a second early, to the end.
         let length = about.duration.expect("a file that says how long it runs");
         assert!(
-            (3.9..5.4).contains(&length.as_secs_f64()),
+            (9.9..11.6).contains(&length.as_secs_f64()),
             "it runs {length:?}"
         );
-        // The clip starts before the file does, so its mark is at the file's start.
-        assert_eq!(bookmarks.len(), 1);
+        // The first clip starts before the file does, so its mark is at the file's start.
+        assert_eq!(bookmarks.len(), 2);
         assert_eq!(bookmarks[0].start, Duration::ZERO);
         assert!(
             (2.9..4.2).contains(&bookmarks[0].pressed.as_secs_f64()),
             "pressed at {:?}",
             bookmarks[0].pressed
+        );
+        // The second starts inside it, and is marked at its own first picture: from the
+        // mark to the press is as long as the clip's pictures run, give or take a frame.
+        let marked = bookmarks[1].pressed - bookmarks[1].start;
+        assert!(bookmarks[1].start > Duration::from_secs(2), "{bookmarks:?}");
+        assert!(
+            marked.abs_diff(held) < Duration::from_millis(100),
+            "marked {marked:?} before the press, the clip holds {held:?}"
+        );
+        assert!(
+            (5.0..6.3).contains(&held.as_secs_f64()),
+            "the clip holds {held:?}"
         );
         // The replay buffer went on holding everything since the start.
         assert!(clip.frames.len() > 200, "{} frames", clip.frames.len());

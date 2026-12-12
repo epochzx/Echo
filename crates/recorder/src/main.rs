@@ -171,9 +171,9 @@ fn record() -> Result<(), Box<dyn Error>> {
                 match recorder.clip() {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
-                        let _ = clips.send((library.clip_path(&target.title, &local_time()), clip));
                         // In a session being recorded whole, the clip is marked too.
-                        recorder.bookmark();
+                        recorder.bookmark(&clip);
+                        let _ = clips.send((library.clip_path(&target.title, &local_time()), clip));
                     }
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
