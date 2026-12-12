@@ -23,7 +23,7 @@ use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words, list_box, list_line};
-use crate::{art, format, link, logo, player, theme};
+use crate::{art, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
@@ -88,6 +88,11 @@ pub struct Viewer {
     /// that compresses, whose work goes on with its box closed.
     saving_audio: Option<Entity<SavingAudio>>,
     _saving_audio: Option<Subscription>,
+    /// The version of Echo downloaded and waiting to be applied, once there is one.
+    update: Option<SharedString>,
+    /// The update is being applied: the recorder is stopping, then the window goes.
+    updating: bool,
+    _fetching: Task<()>,
 }
 
 impl Viewer {
@@ -169,6 +174,21 @@ impl Viewer {
             _compressing: None,
             saving_audio: None,
             _saving_audio: None,
+            update: None,
+            updating: false,
+            // Once a window opens, off its thread: it goes online, and downloads what it
+            // finds. A window opened to be looked at does neither.
+            _fetching: if std::env::var_os("ECHO_SHOW").is_some() {
+                Task::ready(())
+            } else {
+                cx.spawn(async move |this, cx| {
+                    let waiting = cx.background_spawn(async { update::fetch() }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.update = waiting.map(SharedString::from);
+                        cx.notify();
+                    });
+                })
+            },
         };
         viewer.find_logo(cx);
         viewer.find_art(cx);
@@ -201,6 +221,36 @@ impl Viewer {
             .detach();
         }
         viewer
+    }
+
+    /// Applies the update that is waiting, which ends the window: the updater opens the
+    /// new one. Never with a game open or a session being recorded.
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.updating {
+            return;
+        }
+        if !update::may_apply(self.recorder.as_ref().map(Option::as_ref)) {
+            self.problem =
+                Some("Echo updates once no game is open and nothing is being recorded.".into());
+            cx.notify();
+            return;
+        }
+        self.updating = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // Off the window's thread: it waits for the recorder to stop.
+            let applied = cx.background_spawn(async { update::apply(&[]) }).await;
+            let _ = this.update(cx, |this, cx| match applied {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    this.updating = false;
+                    this.problem = Some(format!("Echo could not update: {e}.").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -855,6 +905,9 @@ impl Viewer {
                             .child(div().text_color(theme::muted()).child(mic)),
                     ),
             )
+            .when_some(self.update.clone(), |bar, version| {
+                bar.child(self.update_button(version, cx))
+            })
             .child(self.tab("Clips", CLIPS, Page::Clips, cx))
             .child(self.tab("Settings", GEAR, Page::Settings, cx))
             .child(div().w_3())
@@ -880,6 +933,30 @@ impl Viewer {
                 WindowControlArea::Close,
                 true,
             ))
+    }
+
+    /// Shown once an update has downloaded: pressed, it is applied and Echo starts again.
+    fn update_button(&self, version: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("update")
+            .occlude()
+            .h_full()
+            .px_3()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .text_color(theme::accent())
+            .cursor_pointer()
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx)))
+            .child(icon_by_words(DOWNLOAD).text_size(px(15.)))
+            .child(if self.updating {
+                SharedString::from("Updating")
+            } else {
+                format!("Update to {version}").into()
+            })
     }
 
     fn tab(
@@ -927,6 +1004,8 @@ const MONITOR: &str = "\u{e7f4}";
 const SPEAKER: &str = "\u{e767}";
 const CLIPS: &str = "\u{e714}";
 const GEAR: &str = "\u{e713}";
+/// And for a download, for an update waiting.
+const DOWNLOAD: &str = "\u{e896}";
 /// And for a list that drops down.
 const CHEVRON_DOWN: &str = "\u{e70d}";
 

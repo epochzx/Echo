@@ -22,6 +22,7 @@ mod system;
 mod theme;
 mod thumbnails;
 mod trim;
+mod update;
 mod video;
 mod viewer;
 mod volume;
@@ -51,6 +52,8 @@ fn shown(what: &str) -> bool {
 }
 
 fn main() {
+    // First: the installer and the updater start the viewer with arguments of their own.
+    update::take_part();
     let mut page = Page::Clips;
     let mut at_sign_in = false;
     for argument in std::env::args().skip(1) {
@@ -63,14 +66,21 @@ fn main() {
             }
         }
     }
+    // At sign-in no game is open and the recorder has not started: an update downloaded
+    // before is applied now, and the updater starts the new viewer as Windows would have.
+    if at_sign_in && link::look().is_none() && update::apply(&[system::AT_SIGN_IN]).is_ok() {
+        return;
+    }
     // Started by Windows as the user signed in, and set to start unseen: the recorder is
-    // started and the viewer ends here, before there is a window or anything to draw one.
+    // started and the window never opens. The viewer stays only to look for an update,
+    // which waits for the next sign-in, and goes.
     if at_sign_in && system::starts_unseen(&Config::load(&Config::path())) {
         if link::look().is_none()
             && let Err(e) = link::start()
         {
             eprintln!("the recorder could not be started: {e}");
         }
+        update::fetch();
         return;
     }
 
