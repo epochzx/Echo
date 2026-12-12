@@ -1059,11 +1059,6 @@ impl Render for Settings {
                                     )),
                             )
                             .child(
-                                section("Games")
-                                    .child(self.exclude_row(cx))
-                                    .children(excluded),
-                            )
-                            .child(
                                 section("Video")
                                     .child(self.resolution_row(cx))
                                     .child(self.frame_rate_row(cx))
@@ -1120,6 +1115,11 @@ impl Render for Settings {
                                         cx,
                                     ))
                                     .child(self.sound_volume_row(cx)),
+                            )
+                            .child(
+                                section("Excluded")
+                                    .child(self.exclude_row(cx))
+                                    .children(excluded),
                             )
                             .child(
                                 section("System")
