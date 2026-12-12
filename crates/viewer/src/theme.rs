@@ -52,9 +52,9 @@ pub fn recording() -> Rgba {
 }
 
 /// What the card of a session being recorded fades down into, where a clip's card has its
-/// picture, from black at its top: the dot's red, dimmed.
+/// picture, from black at its top: the accent, dimmed.
 pub fn recording_glow() -> Rgba {
-    rgb(0x3a1212)
+    rgb(0x13223d)
 }
 
 pub fn problem() -> Rgba {
