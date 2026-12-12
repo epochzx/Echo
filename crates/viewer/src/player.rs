@@ -1797,10 +1797,12 @@ fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
     .size_full()
 }
 
-/// Laid over a box that stands over the player (Compress, Save audio), the box's size: the
-/// picture has a hole cut where the box lies, so the clip still shows around it. The
-/// picture is looked up as the box is drawn, as the clip is opened again under the box
-/// once a compressed one replaces it. `None` over the gallery or the settings.
+/// Laid over a box that stands over the player (Compress, Save audio), the box's size
+/// with its border: the picture has a hole cut where the box lies, so the clip still
+/// shows around it. A child laid out on its own goes inside its parent's border, so this
+/// reaches out over the box's (`border_1`). The picture is looked up as the box is drawn,
+/// as the clip is opened again under the box once a compressed one replaces it. `None`
+/// over the gallery or the settings.
 pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
@@ -1814,9 +1816,10 @@ pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
         |_, _, _, _| {},
     )
     .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+    .top(px(-1.))
+    .left(px(-1.))
+    .right(px(-1.))
+    .bottom(px(-1.))
 }
 
 /// A box drawn in the window with corners `corner` round as left, top, right and bottom
