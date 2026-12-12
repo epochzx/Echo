@@ -3,7 +3,6 @@
 //! a longer buffer keeps the rest on the drive (`spill`).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use crate::clock::SECOND;
 use crate::spill::{Held, Spill};
@@ -12,11 +11,7 @@ use crate::spill::{Held, Spill};
 /// memory alone, and nothing of it ever goes to the drive.
 pub const MEMORY: i64 = echo_core::config::MEMORY_SECONDS as i64 * SECOND;
 
-/// A compressed frame as it is kept and passed about: its bytes and nothing else, shared
-/// with any file being written from it. A file is given a Media Foundation sample around
-/// them, made when it is written (`clip::stamped`); kept for as long as a frame is, one
-/// measured about 0.4 KB a frame of sound more than the bytes alone.
-pub type Bytes = Arc<[u8]>;
+pub use crate::bytes::Bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame<T> {
@@ -311,9 +306,10 @@ mod tests {
     /// A 30 s buffer in memory, given frames of the sizes a game's are: a keyframe each
     /// second five times the rest, the rest between a third and three times their mean, and
     /// scenes that swing from calm to busy and back every 20 s, at 50 Mbps on the whole.
-    /// What the process holds beyond the frames themselves is what the heap loses to
-    /// frames of every size coming and going. `ECHO_TEST_MINUTES` of frames (10
-    /// otherwise), given as fast as they can be.
+    /// What the process holds beyond the frames themselves is what keeping them loses to
+    /// frames of every size coming and going. They are kept as the encoder keeps them, in
+    /// blocks, or with `ECHO_TEST_HEAP=1` each on the heap, as they were.
+    /// `ECHO_TEST_MINUTES` of frames (10 otherwise), given as fast as they can be.
     #[test]
     #[ignore = "churns 30 s of 50 Mbps through memory for minutes of frames; prints numbers"]
     fn what_frames_of_every_size_cost_the_heap() {
@@ -324,6 +320,8 @@ mod tests {
             .ok()
             .and_then(|minutes| minutes.parse().ok())
             .unwrap_or(10);
+        let on_heap = std::env::var_os("ECHO_TEST_HEAP").is_some_and(|heap| heap == "1");
+        let mut blocks = crate::bytes::Blocks::default();
         let start = crate::memory::private();
         let mut buffer = ReplayBuffer::new(30 * SECOND);
         let scratch = vec![7_u8; (MEAN * 12.0) as usize];
@@ -349,7 +347,13 @@ mod tests {
                 MEAN * 55.0 / 59.0 * scene * (0.33 + 2.67 * random() * random())
                     / (0.33 + 2.67 / 4.0)
             };
-            buffer.push(time, keyframe, Bytes::from(&scratch[..size as usize]));
+            let frame = &scratch[..size as usize];
+            let payload = if on_heap {
+                Bytes::from(frame)
+            } else {
+                blocks.copy(frame, keyframe)
+            };
+            buffer.push(time, keyframe, payload);
             if number % FPS == FPS - 1 && time >= 35 * SECOND {
                 let held: usize = buffer.frames.iter().map(|frame| frame.payload.len()).sum();
                 let over = crate::memory::private() - start - held as f64 / MB;
@@ -361,9 +365,10 @@ mod tests {
         let held: usize = buffer.frames.iter().map(|frame| frame.payload.len()).sum();
         let frames = buffer.frames.len();
         println!(
-            "{minutes} min of frames on the {} heap: the buffer holds {frames} frames, {:.1} MB; \
-             the process {:.1} MB above that on average once full, {most_over:.1} MB at the \
-             most",
+            "{minutes} min of frames {} on the {} heap: the buffer holds {frames} frames, \
+             {:.1} MB; the process {:.1} MB above that on average once full, {most_over:.1} MB \
+             at the most",
+            if on_heap { "each its own" } else { "in blocks" },
             heap_kind(),
             held as f64 / MB,
             over_full / samples as f64

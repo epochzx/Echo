@@ -23,6 +23,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR, Result};
 
 use crate::buffer::Bytes;
+use crate::bytes::Blocks;
 use crate::com::{Agile, enter_apartment};
 use crate::gpu::Gpu;
 
@@ -274,6 +275,8 @@ impl Encoder {
             eprintln!("encoder: no event source");
             return;
         };
+        // Where the frames are kept: this thread alone writes them.
+        let mut blocks = Blocks::default();
         loop {
             let kind = unsafe {
                 match events
@@ -287,7 +290,7 @@ impl Encoder {
             if kind == METransformNeedInput.0 as u32 {
                 self.credits.fetch_add(1, Ordering::AcqRel);
             } else if kind == METransformHaveOutput.0 as u32 {
-                match self.take_output() {
+                match self.take_output(&mut blocks) {
                     Ok(Some(encoded)) => sink(encoded),
                     Ok(None) => {}
                     Err(e) => {
@@ -301,7 +304,7 @@ impl Encoder {
         }
     }
 
-    fn take_output(&self) -> Result<Option<Encoded>> {
+    fn take_output(&self, blocks: &mut Blocks) -> Result<Option<Encoded>> {
         unsafe {
             let transform = &self.transform.0;
             let info = transform.GetOutputStreamInfo(0)?;
@@ -342,13 +345,13 @@ impl Encoder {
             if keyframe {
                 self.seen.fetch_max(time, Ordering::AcqRel);
             }
-            // Kept as its bytes alone, and the encoder's sample given straight back: the
-            // replay buffer holds a frame for half a minute, and holds nothing of the
-            // encoder's for it.
+            // Kept as its bytes alone, in its keyframe interval's block, and the encoder's
+            // sample given straight back: the replay buffer holds a frame for half a
+            // minute, and holds nothing of the encoder's for it.
             let buffer = sample.ConvertToContiguousBuffer()?;
             let (mut from, mut length) = (std::ptr::null_mut(), 0);
             buffer.Lock(&mut from, None, Some(&mut length))?;
-            let bytes = Bytes::from(std::slice::from_raw_parts(from, length as usize));
+            let bytes = blocks.copy(std::slice::from_raw_parts(from, length as usize), keyframe);
             buffer.Unlock()?;
             Ok(Some(Encoded {
                 time,

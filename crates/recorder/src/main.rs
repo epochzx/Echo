@@ -3,6 +3,7 @@
 mod aac;
 mod audio;
 mod buffer;
+mod bytes;
 mod capture;
 mod clip;
 mod clock;
