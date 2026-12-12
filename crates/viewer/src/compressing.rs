@@ -332,33 +332,22 @@ impl Compressing {
     /// box: reckoned for the quality picked until it is done, then what it came to.
     fn sizes(&self) -> impl IntoElement {
         let now = self.clip.size;
-        // The words, their colour, what is written under them, and how much smaller.
+        // The words, their colour and what is written under them.
         let after = match (&self.stage, self.guess()) {
             (Stage::Failed { .. }, _) => None,
-            (Stage::Done { was, is }, _) => Some((
-                format::size(*is),
-                theme::smaller(),
-                "Compressed",
-                Some(smaller(*was, *is)),
-            )),
+            (Stage::Done { is, .. }, _) => {
+                Some((format::size(*is), theme::smaller(), "Compressed"))
+            }
             // Compress pressed before a size was reckoned: none is, and the size now
             // stands alone until the clip is done.
             (Stage::Waiting | Stage::Working(_), Guess::Reckoning | Guess::Unknown) => None,
-            (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating", None)),
-            (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate", None)),
-            (_, Guess::About(is)) if compress::worth_it(now, is) => Some((
-                format!("\u{2248} {}", format::size(is)),
-                theme::smaller(),
-                "Estimated",
-                Some(smaller(now, is)),
-            )),
+            (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating")),
+            (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate")),
+            (_, Guess::About(is)) if compress::worth_it(now, is) => {
+                Some((format::size(is), theme::smaller(), "Estimated"))
+            }
             // It would come out no smaller, and be left as it is.
-            (_, Guess::About(is)) => Some((
-                format!("\u{2248} {}", format::size(is)),
-                theme::muted(),
-                "No smaller",
-                None,
-            )),
+            (_, Guess::About(is)) => Some((format::size(is), theme::muted(), "No smaller")),
         };
         let was = match self.stage {
             Stage::Done { was, .. } => was,
@@ -374,28 +363,10 @@ impl Compressing {
             .border_color(theme::border())
             .bg(theme::raised())
             .child(figure(format::size(was), theme::text(), "Now"))
-            .when_some(after, |sizes, (words, colour, under, saved)| {
+            .when_some(after, |sizes, (words, colour, under)| {
                 sizes
                     .child(div().text_xl().text_color(theme::faint()).child("\u{2192}"))
                     .child(figure(words, colour, under))
-                    .child(div().flex_1())
-                    .when_some(saved, |sizes, saved| {
-                        sizes.child(
-                            div()
-                                .flex_none()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(Rgba {
-                                    a: 0.14,
-                                    ..theme::smaller()
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::smaller())
-                                .child(format!("{saved}% smaller")),
-                        )
-                    })
             })
     }
 
@@ -544,13 +515,6 @@ impl Compressing {
     }
 }
 
-/// How much smaller `is` is than `was`, to the nearest whole per cent.
-fn smaller(was: u64, is: u64) -> u64 {
-    (was.saturating_sub(is) * 100 + was / 2)
-        .checked_div(was)
-        .unwrap_or(0)
-}
-
 /// A size written large, with a word under it saying which size it is.
 fn figure(size: String, colour: Rgba, under: &'static str) -> gpui::Div {
     div()
@@ -689,17 +653,6 @@ impl Render for Compressing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_box_says_how_much_smaller_the_clip_is() {
-        let megabytes = |n: u64| n * 1024 * 1024;
-        assert_eq!(smaller(megabytes(400), megabytes(100)), 75);
-        // To the nearest whole per cent, and nothing odd of a clip of no size or of one
-        // that came out bigger.
-        assert_eq!(smaller(1000, 334), 67);
-        assert_eq!(smaller(0, 0), 0);
-        assert_eq!(smaller(100, 130), 0);
-    }
 
     #[test]
     fn the_bar_never_says_it_is_done_before_it_is() {
