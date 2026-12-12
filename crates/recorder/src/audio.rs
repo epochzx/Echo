@@ -28,9 +28,9 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE,
     EDataFlow, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
-    eRender,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
@@ -409,7 +409,7 @@ impl Source {
                 if self.open.is_some() {
                     return;
                 }
-                match unsafe { open_process(process) } {
+                match unsafe { open_process(process, true) } {
                     Ok(open) => {
                         self.open = Some(open);
                         self.timeline.resync();
@@ -480,13 +480,7 @@ impl Source {
                     None,
                     Some(&mut stamp),
                 )?;
-                // A stamp is trusted only if it says so and is on our clock: within a few
-                // seconds of now. One game's sound alone comes stamped by a different part
-                // of Windows, which is not taken on trust.
-                let time = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
-                    .then_some(stamp as i64)
-                    .filter(|stamp| (clock::now() - stamp).abs() < 5 * SECOND)
-                    .map(|stamp| stamp - origin);
+                let time = placed(flags, stamp, origin);
                 let samples = frames as usize * CHANNELS;
                 if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                     silence.resize(samples, 0);
@@ -509,6 +503,17 @@ impl Source {
             self.said = text;
         }
     }
+}
+
+/// Where on the clock that began at `origin` a packet starts, by the stamp Windows gave it.
+/// A stamp is trusted only if it says so and is on our clock: within a few seconds of now.
+/// One program's sound alone comes stamped by a different part of Windows, which is not
+/// taken on trust.
+fn placed(flags: u32, stamp: u64, origin: i64) -> Option<i64> {
+    (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+        .then_some(stamp as i64)
+        .filter(|stamp| (clock::now() - stamp).abs() < 5 * SECOND)
+        .map(|stamp| stamp - origin)
 }
 
 /// The device a source records, with Windows' id for it: the one chosen in the settings
@@ -568,10 +573,10 @@ unsafe fn start(client: IAudioClient, loopback: bool, id: String) -> Result<Open
     }
 }
 
-/// Starts a stream of what one process and the processes it started play, in the same
-/// format as a device's. Windows does the singling out, in its own audio engine: the
-/// process is named by id and never opened.
-unsafe fn open_process(process: u32) -> Result<Open> {
+/// Starts a stream of what one process and the processes it started play (`include`), or
+/// of what everything but them plays, in the same format as a device's. Windows does the
+/// singling out, in its own audio engine: the process is named by id and never opened.
+unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
     /// Told when Windows has the stream ready.
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct Ready(Mutex<Sender<()>>);
@@ -598,7 +603,11 @@ unsafe fn open_process(process: u32) -> Result<Open> {
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: process,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: if include {
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    } else {
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    },
                 },
             },
         };
@@ -664,5 +673,284 @@ unsafe fn take_string(text: PWSTR) -> String {
         let copy = text.to_string().unwrap_or_default();
         CoTaskMemFree(Some(text.0 as _));
         copy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One stream read for a measurement: laid on a timeline as the recorder lays it, with
+    /// what Windows said of each packet's time beside it.
+    struct Measured {
+        name: String,
+        open: Open,
+        timeline: Timeline,
+        /// Per packet: its stamp less the clock when it was read, in 100 ns units, and
+        /// whether the recorder believed the stamp.
+        stamps: Vec<(i64, bool)>,
+        /// The left channel with every packet put exactly where its stamp says.
+        exact: Vec<f32>,
+        /// Where the last packet ended by its stamp, and how many began more than 1 ms
+        /// away from there.
+        ended: Option<i64>,
+        jumps: usize,
+    }
+
+    impl Measured {
+        fn read(&mut self, origin: i64, now: i64) {
+            unsafe {
+                while self.open.capture.GetNextPacketSize().unwrap() > 0 {
+                    let mut data = std::ptr::null_mut();
+                    let (mut frames, mut flags, mut stamp) = (0, 0, 0);
+                    self.open
+                        .capture
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp))
+                        .unwrap();
+                    let time = placed(flags, stamp, origin);
+                    self.stamps
+                        .push((stamp as i64 - clock::now(), time.is_some()));
+                    let samples = frames as usize * CHANNELS;
+                    let silent = data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+                    let packet = if silent {
+                        vec![0; samples]
+                    } else {
+                        std::slice::from_raw_parts(data.cast::<i16>(), samples).to_vec()
+                    };
+                    if let Some(time) = time {
+                        let start = frame_at(time);
+                        if self
+                            .ended
+                            .is_some_and(|end| (start - end).abs() > RATE / 1000)
+                        {
+                            self.jumps += 1;
+                        }
+                        self.ended = Some(start + i64::from(frames));
+                        if start >= 0 {
+                            let start = start as usize;
+                            let end = start + frames as usize;
+                            if self.exact.len() < end {
+                                self.exact.resize(end, 0.);
+                            }
+                            for (slot, sample) in self.exact[start..end]
+                                .iter_mut()
+                                .zip(packet.iter().step_by(CHANNELS))
+                            {
+                                *slot = f32::from(*sample) / 32768.;
+                            }
+                        }
+                    }
+                    self.timeline.push(time, &packet);
+                    self.open.capture.ReleaseBuffer(frames).unwrap();
+                }
+            }
+            self.timeline.tick(now);
+        }
+
+        /// The left channel of everything laid down, as numbers from -1 to 1.
+        fn left(&mut self) -> Vec<f32> {
+            let mut all = vec![0; self.timeline.available() * CHANNELS];
+            self.timeline.pop(&mut all);
+            all.iter()
+                .step_by(CHANNELS)
+                .map(|&sample| f32::from(sample) / 32768.)
+                .collect()
+        }
+    }
+
+    /// How far `late` lags `early`, in sample frames, within `reach` either way, and how
+    /// alike the two are there (1 is the same sound).
+    fn lag(early: &[f32], late: &[f32], reach: usize) -> (i64, f32) {
+        // Without its average, so a steady offset in near silence does not look alike.
+        let centred = |part: &[f32]| {
+            let mean = part.iter().sum::<f32>() / part.len().max(1) as f32;
+            part.iter().map(|x| x - mean).collect::<Vec<f32>>()
+        };
+        let (early, late) = (&centred(early)[..], &centred(late)[..]);
+        let span = early.len().min(late.len()) - 2 * reach;
+        let a = &early[reach..reach + span];
+        let a_energy = a.iter().map(|x| f64::from(x * x)).sum::<f64>();
+        // Kept up as the window slides, rather than summed again at every shift.
+        let mut b_energy = late[..span].iter().map(|x| f64::from(x * x)).sum::<f64>();
+        let mut best = (0, f32::MIN);
+        for shift in 0..=2 * reach {
+            if shift > 0 {
+                b_energy +=
+                    f64::from(late[shift + span - 1].powi(2)) - f64::from(late[shift - 1].powi(2));
+            }
+            let b = &late[shift..shift + span];
+            let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let alike = (f64::from(dot) / (a_energy * b_energy).sqrt().max(1e-12)) as f32;
+            if alike > best.1 {
+                best = (shift as i64 - reach as i64, alike);
+            }
+        }
+        best
+    }
+
+    /// Ms in 100 ns units, for printing.
+    fn ms(time: i64) -> f64 {
+        time as f64 / 10_000.
+    }
+
+    /// The program other than this one that Windows' volume mixer shows loudest on
+    /// `speakers` this moment, by process id. Asked of the mixer: the program is never
+    /// opened.
+    unsafe fn playing(speakers: &IMMDevice) -> Option<u32> {
+        use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+        use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2};
+        unsafe {
+            let sessions = speakers
+                .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                .ok()?
+                .GetSessionEnumerator()
+                .ok()?;
+            (0..sessions.GetCount().ok()?)
+                .filter_map(|n| {
+                    let session = sessions.GetSession(n).ok()?;
+                    let process = session
+                        .cast::<IAudioSessionControl2>()
+                        .ok()?
+                        .GetProcessId()
+                        .ok()?;
+                    let peak = session
+                        .cast::<IAudioMeterInformation>()
+                        .ok()?
+                        .GetPeakValue()
+                        .ok()?;
+                    println!("mixer: process {process} at {peak:.4}");
+                    (process != 0 && process != std::process::id()).then_some((process, peak))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(process, _)| process)
+        }
+    }
+
+    fn measured(name: String, open: Open) -> Measured {
+        Measured {
+            name,
+            open,
+            timeline: Timeline::new(),
+            stamps: Vec::new(),
+            exact: Vec::new(),
+            ended: None,
+            jumps: 0,
+        }
+    }
+
+    /// Below this level (about -54 dB) a stream is too quiet for its lag to mean anything.
+    const QUIET: f32 = 0.002;
+
+    #[test]
+    #[ignore = "records what the PC plays, three ways at once, for 8 s, keeps none of it, and \
+                says nothing unless something is playing; ECHO_TEST_PROCESS names the program \
+                singled out, or the first one playing is"]
+    fn one_programs_sound_lands_where_the_devices_does() {
+        enter_apartment();
+        let origin = clock::now();
+        let mut streams = unsafe {
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let speakers = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+            let mut streams = vec![
+                measured(
+                    "device loopback".into(),
+                    open(&speakers, eRender, String::new()).unwrap(),
+                ),
+                measured(
+                    "all but this test".into(),
+                    open_process(std::process::id(), false).unwrap(),
+                ),
+            ];
+            let chosen = std::env::var("ECHO_TEST_PROCESS")
+                .ok()
+                .and_then(|process| process.parse().ok())
+                .or_else(|| playing(&speakers));
+            match chosen {
+                Some(process) => streams.push(measured(
+                    format!("process {process} alone"),
+                    open_process(process, true).unwrap(),
+                )),
+                None => println!("no program is playing, so none is singled out"),
+            }
+            streams
+        };
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            std::thread::sleep(POLL);
+            let now = frame_at(clock::now() - origin);
+            for stream in &mut streams {
+                stream.read(origin, now);
+            }
+        }
+
+        let mut lefts = Vec::new();
+        for stream in &mut streams {
+            let mut ahead: Vec<i64> = stream.stamps.iter().map(|(ahead, _)| *ahead).collect();
+            ahead.sort_unstable();
+            let left = stream.left();
+            let loud = (left.iter().map(|x| x * x).sum::<f32>() / left.len().max(1) as f32).sqrt();
+            println!(
+                "{}: {} packets, {} stamps believed, stamp less read time {:.1} / {:.1} / \
+                 {:.1} ms (least, middle, most), level {loud:.6}",
+                stream.name,
+                stream.stamps.len(),
+                stream
+                    .stamps
+                    .iter()
+                    .filter(|(_, believed)| *believed)
+                    .count(),
+                ahead.first().copied().map_or(f64::NAN, ms),
+                ahead.get(ahead.len() / 2).copied().map_or(f64::NAN, ms),
+                ahead.last().copied().map_or(f64::NAN, ms),
+            );
+            println!(
+                "  {} packets began more than 1 ms from where the last ended",
+                stream.jumps
+            );
+            lefts.push(left);
+        }
+        let level = |part: &[f32]| {
+            (part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32).sqrt()
+        };
+        let ms_of = |frames: i64| frames as f64 * 1000. / RATE as f64;
+        let compare = |name: &str, device: &[f32], other: &[f32]| {
+            // The middle 4 s: the first packets are placed before the timelines settle.
+            let middle = |left: &[f32]| left[2 * RATE as usize..6 * RATE as usize].to_vec();
+            if level(&middle(device)) < QUIET || level(&middle(other)) < QUIET {
+                println!("{name}: too quiet to say");
+                return;
+            }
+            let (frames, alike) = lag(&middle(device), &middle(other), RATE as usize / 5);
+            // The same in half seconds, for whether the lag holds still.
+            let half = RATE as usize / 2;
+            let windows: Vec<String> = (2..12)
+                .map(|n| {
+                    let part = |left: &[f32]| left[n * half..(n + 1) * half + half / 2].to_vec();
+                    let (a, b) = (part(device), part(other));
+                    if level(&a) < QUIET || level(&b) < QUIET {
+                        return "quiet".to_owned();
+                    }
+                    let (frames, alike) = lag(&a, &b, RATE as usize / 20);
+                    format!("{:.1} ({alike:.2})", ms_of(frames))
+                })
+                .collect();
+            println!(
+                "{name} lags the device by {:.1} ms, alike {alike:.3}; by half seconds: {}",
+                ms_of(frames),
+                windows.join(", ")
+            );
+        };
+        for stream in &mut streams {
+            stream.exact.resize(8 * RATE as usize, 0.);
+        }
+        for (stream, left) in streams.iter().zip(&lefts).skip(1) {
+            compare(&format!("{} on the timeline", stream.name), &lefts[0], left);
+            compare(
+                &format!("{} by stamp", stream.name),
+                &streams[0].exact,
+                &stream.exact,
+            );
+        }
     }
 }
