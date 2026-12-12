@@ -213,7 +213,8 @@ pub fn log_path() -> PathBuf {
 }
 
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
-/// the recorder runs while a game is open. Exit on its tray icon is what stops it.
+/// the recorder runs while a game is open. Exit on its tray icon stops it, and so does
+/// closing the viewer's window with Quit on Close on ([`stop`]).
 pub fn start() -> io::Result<()> {
     let program = recorder_program(&std::env::current_exe()?);
     let log = log_path();
