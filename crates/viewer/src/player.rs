@@ -636,13 +636,8 @@ impl Player {
         match written {
             Ok(clip) => {
                 cx.emit(Event::Changed(clip));
-                if over {
-                    self.note = Some("Saved".into());
-                } else {
-                    // A copy is a new clip, and the clips are where it is seen. Told after
-                    // the change: leaving is the last thing the window hears from here.
-                    cx.emit(Event::Closed);
-                }
+                // The clip a copy was made of stays open as it was, handles and all.
+                self.note = Some(if over { "Saved" } else { "Copy saved" }.into());
             }
             Err(e) => self.problem = Some(format!("The clip was not saved: {e}").into()),
         }
