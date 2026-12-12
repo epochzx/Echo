@@ -6,8 +6,8 @@
 //! end it.
 //!
 //! More than one game can be open. Each stays known until its process ends, and the one
-//! being played is the one whose window was last in front, or the one picked since then
-//! in the viewer.
+//! being played is the one whose window was last in front. One picked in the viewer is
+//! played instead, whichever is in front, until another is picked or it ends.
 
 use std::path::PathBuf;
 
@@ -36,6 +36,9 @@ struct Open {
     games: Vec<Game>,
     /// The process of the one being played.
     playing: Option<u32>,
+    /// The process of the one picked in the viewer, which is played whichever is in front
+    /// for as long as it is open.
+    picked: Option<u32>,
 }
 
 struct Seen {
@@ -97,8 +100,8 @@ impl Watch {
     }
 
     /// Has the open game with this process be the one played, as picked in the viewer. It
-    /// stays so until a game's window is next in front. True if that changed which game
-    /// is played.
+    /// stays so, whichever game is in front, until another is picked or it ends. True if
+    /// that changed which game is played.
     pub fn play(&mut self, process: u32) -> bool {
         self.open.play(process)
     }
@@ -167,7 +170,7 @@ impl Open {
     }
 
     /// Notes that the game `seen` has `window`, of this size, in front. The game in front
-    /// is the game being played.
+    /// is the game being played, unless one was picked.
     fn front(&mut self, seen: &Seen, window: isize, size: (i32, i32)) {
         match self
             .games
@@ -200,26 +203,38 @@ impl Open {
                 path: seen.path.clone(),
             }),
         }
-        self.playing = Some(seen.process);
+        if self.picked.is_none() {
+            self.playing = Some(seen.process);
+        }
     }
 
     fn play(&mut self, process: u32) -> bool {
-        let open = self.games.iter().any(|game| game.process == process);
-        if !open || self.playing == Some(process) {
+        if !self.games.iter().any(|game| game.process == process) {
             return false;
         }
+        // Held even when it is the one played already: it is then kept through another
+        // coming to the front.
+        self.picked = Some(process);
+        let changed = self.playing != Some(process);
         self.playing = Some(process);
-        true
+        changed
     }
 
     /// Lets go of the games that have ended and the windows that have closed. When the
-    /// game being played has ended, the one last in front of those still open is played.
+    /// game being played has ended, the one last in front of those still open is played,
+    /// and a pick ends with the game picked.
     fn tidy(&mut self, running: impl Fn(&Game) -> bool, is_window: impl Fn(isize) -> bool) {
         self.games.retain(running);
         for game in &mut self.games {
             if game.window.is_some_and(|window| !is_window(window)) {
                 game.window = None;
             }
+        }
+        if self
+            .picked
+            .is_some_and(|picked| self.games.iter().all(|game| game.process != picked))
+        {
+            self.picked = None;
         }
         if self.game().is_none() {
             self.playing = self.games.last().map(|game| game.process);
@@ -283,18 +298,39 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_holds_until_a_game_is_next_in_front() {
+    fn a_pick_holds_until_another_is_picked_or_it_ends() {
         let mut open = three();
         assert!(open.play(1));
         assert_eq!(played(&open), Some("Alpha"));
         // Already the one played, and one that is not open, change nothing.
         assert!(!open.play(1));
         assert!(!open.play(99));
-        // With something that is no game in front, the pick stands.
+        // Another game in front does not take over, and neither does a new one opening.
+        // Their windows are still followed.
+        open.front(&seen(2, "Beta"), 21, WHOLE);
+        open.front(&seen(4, "Delta"), 40, WHOLE);
         open.tidy(|_| true, |_| true);
         assert_eq!(played(&open), Some("Alpha"));
-        open.front(&seen(2, "Beta"), 20, WHOLE);
+        assert_eq!(open.games.len(), 4);
+        assert_eq!(open.games[2].window, Some(21));
+        // Another pick takes its place and holds the same way.
+        assert!(open.play(2));
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
         assert_eq!(played(&open), Some("Beta"));
+        // The pick ends with its game: the one last in front is played, and the game in
+        // front is the game played again.
+        open.tidy(|game| game.process != 2, |_| true);
+        assert_eq!(played(&open), Some("Alpha"));
+        open.front(&seen(3, "Gamma"), 30, WHOLE);
+        assert_eq!(played(&open), Some("Gamma"));
+    }
+
+    #[test]
+    fn picking_the_game_played_keeps_it_through_another_in_front() {
+        let mut open = three();
+        assert!(!open.play(3));
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        assert_eq!(played(&open), Some("Gamma"));
     }
 
     #[test]
