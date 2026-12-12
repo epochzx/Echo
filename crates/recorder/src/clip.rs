@@ -9,8 +9,8 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::Result;
 
 use echo_core::library::unfinished;
-use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
+use echo_core::{mp4, tracks};
 
 use crate::buffer::Frame;
 use crate::com::Agile;
@@ -43,11 +43,12 @@ pub fn stamped(frame: &Frame<Agile<IMFSample>>, time: i64, duration: i64) -> Res
 }
 
 /// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
-/// the recorder's clock that becomes zero in the file.
+/// the recorder's clock that becomes zero in the file. `held` is what each sound track
+/// holds (`echo_core::tracks`), written into the file; nothing for a file not to say it.
 ///
 /// The file is written under a temporary name and renamed when complete, so a half-written
-/// clip never appears in the library.
-pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
+/// clip never appears in the library, nor one without its marks.
+pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Result<()> {
     let partial = unfinished(path);
 
     // A file plays back best with its tracks interleaved, so frames are written in the order
@@ -89,6 +90,12 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
         return Err(e);
     }
     tracks::settle(&partial);
+    if !held.is_empty()
+        && let Err(e) = mp4::mark_sounds(&partial, held)
+    {
+        // The clip is whole and plays; only muting one of its sounds is lost.
+        eprintln!("what the clip's sound tracks hold was not written into it: {e}");
+    }
     std::fs::rename(&partial, path).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
         windows::core::Error::from(e)

@@ -222,6 +222,7 @@ mod tests {
                 frames: &frames,
                 last_duration: FRAME_TIME,
             }],
+            &[],
         )
         .unwrap();
         println!(

@@ -30,13 +30,15 @@ pub fn layout(sounds: u8) -> Vec<u8> {
     tracks
 }
 
-/// What each of a clip's `count` sound tracks holds: as its file says (`marked`), or for
-/// a clip from before files said, the three tracks of the game's sound and the microphone.
-/// `None` when it cannot be told, which a single track never needs.
+/// What each of a clip's `count` sound tracks holds: as its file says (`marked`). For a
+/// file that does not say, three are the game's sound and the microphone, as clips were
+/// before files said, and seven are all three sounds. `None` when it cannot be told,
+/// which a single track never needs.
 pub fn held(count: usize, marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
     match marked {
         Some(marked) if marked.len() == count => Some(marked),
         _ if count == 3 => Some(layout(GAME | MIC)),
+        _ if count == 7 => Some(layout(GAME | MIC | DISCORD)),
         _ => None,
     }
 }
@@ -223,8 +225,10 @@ mod tests {
         assert_eq!(held(1, None), None);
         let marked = layout(GAME | DISCORD);
         assert_eq!(held(3, Some(marked.clone())), Some(marked));
+        // Seven can only be all three, should a file not say.
+        assert_eq!(held(7, None), Some(layout(GAME | MIC | DISCORD)));
         // A mark that does not fit the file is not believed.
-        assert_eq!(held(7, Some(layout(GAME | MIC))), None);
+        assert_eq!(held(5, Some(layout(GAME | MIC))), None);
     }
 
     #[test]

@@ -559,8 +559,8 @@ impl Source {
         {
             return Ok(());
         }
-        // Dropped first: the old stream is stopped before a new one starts.
-        self.open = None;
+        // The stream recorded until now is kept until the new one is open, so one that
+        // will not open leaves no gap.
         let open = unsafe { open_process(process, include) }?;
         self.open = Some(open);
         self.timeline.resync();

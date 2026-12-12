@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use echo_core::{config, displays, mp4};
+use echo_core::{config, displays};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
@@ -365,13 +365,11 @@ impl Clip {
             frames: &track.frames,
             last_duration: FRAME_TIME,
         }));
-        write_mp4(path, start, &streams)?;
-        if let Some(tracks) = self.sound.as_ref().filter(|_| !sound.is_empty())
-            && let Err(e) = mp4::mark_sounds(path, &tracks.held())
-        {
-            // The clip is whole and plays; only muting one of its sounds is lost.
-            eprintln!("what the clip's sound tracks hold was not written into it: {e}");
-        }
+        let held = match &self.sound {
+            Some(tracks) if !sound.is_empty() => tracks.held(),
+            _ => Vec::new(),
+        };
+        write_mp4(path, start, &streams, &held)?;
         Ok(Written {
             duration: end - start,
             sound_tracks: sound.len(),
