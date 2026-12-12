@@ -88,17 +88,37 @@ pub fn clip_target(target: ClipTarget) -> &'static str {
 /// about itself: the words, and the game's name to follow them when it is a game's window.
 /// While the session is being written to a file whole, it says that is recorded instead.
 pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
-    let Some(status) = status.filter(|status| !status.app.is_empty()) else {
-        return ("Nothing to clip", None);
-    };
-    let whole_screen = status.config.capture.target == ClipTarget::Desktop;
-    match (status.session, status.whole_display, whole_screen) {
-        (false, false, _) => ("Clipping", Some(&status.app)),
-        (false, true, true) => ("Clipping entire screen", None),
-        (false, true, false) => ("Clipping desktop", None),
-        (true, false, _) => ("Recording", Some(&status.app)),
-        (true, true, true) => ("Recording entire screen", None),
-        (true, true, false) => ("Recording desktop", None),
+    let whole = status.is_some_and(|status| status.session);
+    match (shown(status), whole) {
+        (Shown::Nothing, _) => ("Nothing to clip", None),
+        (Shown::Game(game), false) => ("Clipping", Some(game)),
+        (Shown::Display { always: true }, false) => ("Clipping entire screen", None),
+        (Shown::Display { always: false }, false) => ("Clipping desktop", None),
+        (Shown::Game(game), true) => ("Recording", Some(game)),
+        (Shown::Display { always: true }, true) => ("Recording entire screen", None),
+        (Shown::Display { always: false }, true) => ("Recording desktop", None),
+    }
+}
+
+/// What the recorder is recording, as its note says it. The note's own way of saying each
+/// is read here and nowhere else in the viewer.
+enum Shown<'a> {
+    /// No recorder, or one with nothing to record: its note names no app.
+    Nothing,
+    /// A game's window, by the game's name.
+    Game(&'a str),
+    /// A whole display: `always`, by the settings, or only while no game is open.
+    Display { always: bool },
+}
+
+fn shown(status: Option<&Status>) -> Shown<'_> {
+    match status {
+        Some(status) if status.app.is_empty() => Shown::Nothing,
+        Some(status) if status.whole_display => Shown::Display {
+            always: status.config.capture.target == ClipTarget::Desktop,
+        },
+        Some(status) => Shown::Game(&status.app),
+        None => Shown::Nothing,
     }
 }
 
@@ -106,10 +126,9 @@ pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
 /// waits for the end of. A game recorded with the whole display is not named.
 pub fn played(status: Option<&Status>) -> Option<&str> {
     let status = status.filter(|status| status.game.is_some())?;
-    Some(if status.whole_display || status.app.is_empty() {
-        "A game"
-    } else {
-        &status.app
+    Some(match shown(Some(status)) {
+        Shown::Game(game) => game,
+        _ => "A game",
     })
 }
 
@@ -118,7 +137,10 @@ pub fn played(status: Option<&Status>) -> Option<&str> {
 /// key does while the record key is the clip key too. The clip key's own keys, one
 /// pressed and the other held, are two keys.
 pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
-    let status = status.filter(|status| status.session && !status.app.is_empty())?;
+    let status = status.filter(|status| status.session)?;
+    if matches!(shown(Some(status)), Shown::Nothing) {
+        return None;
+    }
     let Hotkeys { clip, record } = status.config.hotkeys;
     Some((&status.app, (record != clip).then_some(record)))
 }
@@ -137,7 +159,10 @@ pub fn how_to_stop(key: Option<Hotkey>) -> String {
 /// logo on; and none then with no game open.
 pub fn logo(status: Option<&Status>) -> &[String] {
     match status {
-        Some(status) if clipping(Some(status)).1.is_some() || recorded(Some(status)).is_some() => {
+        Some(status)
+            if matches!(shown(Some(status)), Shown::Game(_))
+                || recorded(Some(status)).is_some() =>
+        {
             &status.logo
         }
         _ => &[],
@@ -149,14 +174,16 @@ pub fn logo(status: Option<&Status>) -> &[String] {
 /// game.
 pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
     let status = status?;
-    let game = clipping(Some(status)).1?;
-    Some((game, &status.art))
+    match shown(Some(status)) {
+        Shown::Game(game) => Some((game, &status.art)),
+        _ => None,
+    }
 }
 
 /// Whether a red glow goes behind what the top bar says is clipped, where a game's art
 /// would be: while a whole display is clipped or recorded, which has no game's art.
 pub fn glows(status: Option<&Status>) -> bool {
-    status.is_some_and(|status| !status.app.is_empty() && status.whole_display)
+    matches!(shown(status), Shown::Display { .. })
 }
 
 /// The open games the top bar offers to switch between, in order of title. None unless
