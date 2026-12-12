@@ -615,24 +615,24 @@ fn level_word(with: Encoder) -> &'static str {
     }
 }
 
-/// The level each quality is for each encoder: lower keeps more. The H.265 ones are
-/// measured on real clips against the clip as it was (`measures_the_levels`; the numbers
-/// are in `docs/viewer.md`, Compressing): the best is the level the user compressed
-/// clips at by hand and was content with, and each step after it is about two thirds
-/// the size again. ⚠️ The H.264 ones are not measured: no clip here is H.264, and
-/// they are the H.265 ones, or x264's usual equals of them. ⚠️ Nor are AMD's and Intel's:
-/// they are NVIDIA's, on scales that run the same way.
+/// The level each quality is for each encoder: lower keeps more. NVIDIA's for H.265 are
+/// measured on real clips against the clip as it was (the numbers are in
+/// `docs/viewer.md`, Compressing): the user's pick, each step about two thirds the size
+/// of the one before. ⚠️ The rest are not measured. The H.264 ones are the H.265 ones,
+/// or x264's usual equals of them: no clip here is H.264. AMD's and Intel's are
+/// NVIDIA's, on scales that run the same way. The processor's are a middle, and its
+/// smallest is past what was measured of it.
 fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     match (with, kind, quality) {
-        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "27",
-        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smaller) => "30",
-        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smallest) => "33",
-        (Encoder::Processor, Picture::H265, Quality::Same) => "22",
-        (Encoder::Processor, Picture::H265, Quality::Smaller) => "26",
-        (Encoder::Processor, Picture::H265, Quality::Smallest) => "29",
-        (Encoder::Processor, Picture::H264, Quality::Same) => "20",
-        (Encoder::Processor, Picture::H264, Quality::Smaller) => "24",
-        (Encoder::Processor, Picture::H264, Quality::Smallest) => "27",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "30",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smaller) => "33",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smallest) => "36",
+        (Encoder::Processor, Picture::H265, Quality::Same) => "26",
+        (Encoder::Processor, Picture::H265, Quality::Smaller) => "29",
+        (Encoder::Processor, Picture::H265, Quality::Smallest) => "32",
+        (Encoder::Processor, Picture::H264, Quality::Same) => "24",
+        (Encoder::Processor, Picture::H264, Quality::Smaller) => "27",
+        (Encoder::Processor, Picture::H264, Quality::Smallest) => "30",
     }
 }
 
