@@ -523,4 +523,75 @@ mod tests {
         );
         video.close();
     }
+
+    /// Moves play while a clip plays the way the player does it: a pause, the move, and
+    /// play again at once, without waiting for the engine to answer any of them.
+    /// `REPLAY_TEST_CLIP=<silent clip of ten seconds or more> cargo test -p replay-viewer
+    /// moving_play -- --ignored --nocapture`. Nothing shows and nothing is heard.
+    #[test]
+    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    fn moving_play_while_it_plays_leaves_it_playing() {
+        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (events, mut happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, events).unwrap();
+        // Everything the engine reports until `wanted`, or in the time given.
+        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
+            let (since, mut seen) = (Instant::now(), Vec::new());
+            while since.elapsed() < at_most {
+                match happened.try_recv() {
+                    Ok(event) => {
+                        seen.push(event);
+                        if Some(event) == wanted {
+                            break;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            seen
+        };
+        // Whether the engine's last word on it is that the clip plays: the player shows
+        // and follows play by that.
+        let left_playing = |reported: &[Happened]| {
+            let last = reported
+                .iter()
+                .rev()
+                .find(|event| matches!(event, Happened::Playing | Happened::Paused));
+            last == Some(&Happened::Playing)
+        };
+        let a_while = Duration::from_millis(1500);
+
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        video.play();
+        wait(None, Duration::from_secs(1));
+
+        // A press and a release with nothing between them.
+        video.pause();
+        video.seek(6.0);
+        video.play();
+        let reported = wait(None, a_while);
+        let at = video.position();
+        println!("paused, moved to 6.0 s and played at once: at {at:.3} s; {reported:?}");
+        assert!(left_playing(&reported), "{reported:?}");
+        assert!(at > 7.0 && at < 7.8);
+
+        // A drag: held a moment, one move still in flight when the next is wanted, which
+        // then goes out after play has been asked for.
+        video.pause();
+        video.seek(2.0);
+        wait(None, Duration::from_millis(100));
+        video.seek(4.0);
+        video.play();
+        video.seek(3.0);
+        let reported = wait(None, a_while);
+        let at = video.position();
+        println!("paused, dragged to 3.0 s and played: at {at:.3} s; {reported:?}");
+        assert!(left_playing(&reported), "{reported:?}");
+        assert!(at > 4.0 && at < 4.8);
+        video.close();
+    }
 }

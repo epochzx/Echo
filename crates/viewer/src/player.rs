@@ -143,6 +143,9 @@ pub struct Player {
     /// The place to seek to once the one in flight lands.
     wanted: Option<f64>,
     holding: Option<Grip>,
+    /// The clip was playing when the line where play is was taken hold of, and plays on
+    /// from where the line is let go.
+    plays_on: bool,
     /// Where the trim bar's track is on the window.
     track: Rc<Cell<Bounds<Pixels>>>,
     /// Pictures of the clip along its length, each there once it has been made.
@@ -191,6 +194,7 @@ impl Player {
             seeking: None,
             wanted: None,
             holding: None,
+            plays_on: false,
             track: Default::default(),
             strip: Vec::new(),
             making: None,
@@ -222,6 +226,7 @@ impl Player {
         self.video = None;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
+        self.plays_on = false;
         // The clip's sound is set as it loads, whatever was waiting to be.
         (self.rolling, self.sound_due) = (false, false);
         // The pictures along the bar are of the file as it was.
@@ -470,6 +475,12 @@ impl Player {
         if self.length <= 0. {
             return;
         }
+        // While the line is held the clip stands still, to play on when it is let go:
+        // the button shows that as playing, and stops it.
+        if std::mem::take(&mut self.plays_on) {
+            cx.notify();
+            return;
+        }
         if self.playing {
             video.pause();
             self.playing = false;
@@ -541,8 +552,12 @@ impl Player {
         if self.playing
             && let Some(video) = &self.video
         {
+            // Still while it is held, so the picture is the one under the mouse and no
+            // sound comes between one place and the next.
             video.pause();
             self.playing = false;
+            // Moving play does not stop it; taking hold of a handle does.
+            self.plays_on = grip == Grip::Playhead;
         }
         self.holding = Some(grip);
         // A press between the handles moves play there at once; a press on a handle moves
@@ -572,6 +587,22 @@ impl Player {
             Grip::Playhead => self.seek(time),
         }
         self.note = None;
+        cx.notify();
+    }
+
+    /// Lets go of whatever on the bar the mouse had hold of. A clip that was playing when
+    /// its line was taken plays on from where the line was left.
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.holding.take().is_none() {
+            return;
+        }
+        let was_playing = std::mem::take(&mut self.plays_on);
+        if plays_on_from(was_playing, self.at, self.start, self.end)
+            && let Some(video) = &self.video
+        {
+            video.play();
+            self.playing = true;
+        }
         cx.notify();
     }
 
@@ -807,7 +838,14 @@ impl Player {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::hover()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
-                    .child(icon(if self.playing { PAUSE } else { PLAY }).text_size(px(13.))),
+                    .child(
+                        icon(if self.playing || self.plays_on {
+                            PAUSE
+                        } else {
+                            PLAY
+                        })
+                        .text_size(px(13.)),
+                    ),
             )
             .child(div().flex_none().text_sm().child(times))
             .when(self.apart, |row| {
@@ -1096,6 +1134,13 @@ fn grip_at(x: f32, start: f32, end: f32) -> Grip {
     }
 }
 
+/// Whether a clip plays on once the line where play is has been let go at `at`: one that
+/// was playing, left inside the part kept. Outside it play has nowhere to run: past the
+/// end handle it would stop at once and go back to the handle, losing the place picked.
+fn plays_on_from(was_playing: bool, at: f64, start: f64, end: f64) -> bool {
+    was_playing && at >= start - UNMOVED && at < end - UNMOVED
+}
+
 /// Where along the bar the part kept starts and ends, each from 0 to 1. A clip whose
 /// length is not known yet is shown whole: its pictures come before the engine has
 /// loaded it, and must not come in dimmed.
@@ -1149,13 +1194,13 @@ impl Render for Player {
                         this.drag_to(event.position.x, cx);
                     } else {
                         // Let go somewhere the window did not see.
-                        this.holding = None;
+                        this.let_go(cx);
                     }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.holding = None),
+                cx.listener(|this, _, _, cx| this.let_go(cx)),
             )
             .child(self.header(cx))
             .child(self.picture(cx))
@@ -1221,6 +1266,20 @@ mod tests {
         assert_eq!(kept(0., 30., 30.), (0., 1.));
         assert_eq!(kept(7.5, 22.5, 30.), (0.25, 0.75));
         assert_eq!(kept(-1., 40., 30.), (0., 1.));
+    }
+
+    #[test]
+    fn a_playing_clip_plays_on_from_where_its_line_is_let_go() {
+        // Handles at 5 s and 20 s.
+        assert!(plays_on_from(true, 12., 5., 20.));
+        assert!(plays_on_from(true, 5., 5., 20.));
+        // One that stood still stays still.
+        assert!(!plays_on_from(false, 12., 5., 20.));
+        // Left outside the part kept, it stays there: on or past the end handle play
+        // would stop at once, and before the start handle is what is cut off.
+        assert!(!plays_on_from(true, 20., 5., 20.));
+        assert!(!plays_on_from(true, 26., 5., 20.));
+        assert!(!plays_on_from(true, 2., 5., 20.));
     }
 
     #[test]
