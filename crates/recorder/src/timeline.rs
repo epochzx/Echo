@@ -296,6 +296,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sound_alone_is_at_its_level_too() {
+        let mut out = [0; 2];
+        mix(&[(&[1000, -1000], 0.5)], &mut out);
+        assert_eq!(out, [500, -500]);
+        mix(&[(&[30000, -30000], 2.0)], &mut out);
+        assert_eq!(out, [i16::MAX, i16::MIN]);
+    }
+
+    #[test]
     fn the_mix_takes_any_number_of_sources() {
         let mut out = [0; 2];
         mix(

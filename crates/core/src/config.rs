@@ -75,8 +75,8 @@ pub struct Audio {
     pub mic: bool,
     /// The microphone recorded: Windows' own id for it, or nothing for Windows' default.
     pub input_device: String,
-    /// How loud the microphone is in the mixed track, in percent of what the device
-    /// delivers. The microphone's own track is always at full level.
+    /// How loud the microphone is in every track that holds it, its own too, in percent
+    /// of what the device delivers.
     pub mic_volume: u32,
 }
 
