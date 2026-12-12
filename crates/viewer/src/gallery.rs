@@ -25,7 +25,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
-use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, headset_off};
+use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
@@ -1008,7 +1008,11 @@ impl Gallery {
                                     row.child(muted(glyph(MICROPHONE_OFF)))
                                 })
                                 .when(about.muted.discord, |row| {
-                                    row.child(muted(headset_off(11., theme::badge())))
+                                    row.child(muted(discord_off(
+                                        11.,
+                                        theme::recording(),
+                                        theme::badge(),
+                                    )))
                                 })
                                 .child(
                                     div()

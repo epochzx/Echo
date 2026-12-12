@@ -63,25 +63,45 @@ const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
 const MICROPHONE: &str = "\u{e720}";
 pub const MICROPHONE_OFF: &str = "\u{ec54}";
-/// A headset with a microphone, for Discord. Not Discord's own mark: the app is not
-/// Discord's, nor made to look it.
-const HEADSET: &str = "\u{e95b}";
-/// A circle crossed through, laid over the headset's corner when Discord is muted, as the
-/// microphone's own crossed-out icon has it. The font has no crossed-out headset.
+/// Discord's mark, one colour, for what Discord played (Simple Icons' drawing of it). It
+/// names Discord's sound, beside the font's own icons for the others.
+const DISCORD: &[u8] = include_bytes!("../assets/discord.svg");
+/// A circle crossed through, laid over the mark's corner when Discord is muted, as the
+/// microphone's own crossed-out icon has it.
 const CROSSED: &str = "\u{e733}";
 
-/// The headset crossed out, `size` high: the headset with a smaller crossed circle over
-/// its lower right corner, on `behind` so the headset's line stops short of it.
-pub fn headset_off(size: f32, behind: impl Into<gpui::Fill>) -> gpui::Div {
-    icon_by_words(HEADSET).text_size(px(size)).child(
-        div()
-            .absolute()
-            .right(px(-size * 0.1))
-            .bottom(px(-size * 0.1))
-            .rounded_full()
-            .bg(behind)
-            .child(icon(CROSSED).text_size(px(size * 0.55))),
-    )
+/// Discord's mark, `size` a side, in `color`: a drawing takes no colour from what it is
+/// in.
+pub fn discord_logo(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
+    gpui::svg()
+        .data(DISCORD)
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+}
+
+/// Discord's mark crossed out, `size` a side, in `color`: a smaller crossed circle over
+/// its lower right corner, on `behind` so the mark stops short of it.
+pub fn discord_off(
+    size: f32,
+    color: impl Into<gpui::Hsla>,
+    behind: impl Into<gpui::Fill>,
+) -> gpui::Div {
+    let color = color.into();
+    div()
+        .relative()
+        .flex_none()
+        .child(discord_logo(size, color))
+        .child(
+            div()
+                .absolute()
+                .right(px(-size * 0.15))
+                .bottom(px(-size * 0.15))
+                .rounded_full()
+                .bg(behind)
+                .text_color(color)
+                .child(icon(CROSSED).text_size(px(size * 0.55))),
+        )
 }
 /// How many times a mute is written into a clip's file, and how long between: whatever
 /// was reading the clip may take a moment to have let go of it.
@@ -1227,10 +1247,21 @@ impl Player {
     /// One of the clip's sounds in its list: a box ticked while it is heard, its icon and
     /// its name.
     fn sound_line(&self, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (id, glyph, label, on) = match source {
-            Source::Game => ("game-sound", SPEAKER, "Game", self.game),
-            Source::Mic => ("mic-sound", MICROPHONE, "Mic", self.mic),
-            Source::Discord => ("discord-sound", HEADSET, "Discord", self.discord),
+        let glyph = |glyph| {
+            icon_by_words(glyph)
+                .text_size(px(14.))
+                .text_color(theme::muted())
+                .into_any_element()
+        };
+        let (id, mark, label, on) = match source {
+            Source::Game => ("game-sound", glyph(SPEAKER), "Game", self.game),
+            Source::Mic => ("mic-sound", glyph(MICROPHONE), "Mic", self.mic),
+            Source::Discord => (
+                "discord-sound",
+                discord_logo(14., theme::muted()).into_any_element(),
+                "Discord",
+                self.discord,
+            ),
         };
         div()
             .id(id)
@@ -1245,11 +1276,7 @@ impl Player {
             .hover(|style| style.bg(theme::hover()))
             .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
             .child(checkbox(on))
-            .child(
-                icon_by_words(glyph)
-                    .text_size(px(14.))
-                    .text_color(theme::muted()),
-            )
+            .child(mark)
             .child(label)
     }
 
