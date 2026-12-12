@@ -819,12 +819,7 @@ impl Settings {
 
     fn length_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.clip_seconds;
-        // A length written into the file by hand is shown too, so it can be seen and kept.
-        let mut lengths = CLIP_LENGTHS.to_vec();
-        if !lengths.contains(&current) {
-            lengths.push(current);
-            lengths.sort_unstable();
-        }
+        let lengths = offered(&CLIP_LENGTHS, current);
         row(
             "Clip length",
             "",
@@ -891,11 +886,7 @@ impl Settings {
 
     fn resolution_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.height;
-        let mut heights = RESOLUTIONS.to_vec();
-        if !heights.contains(&current) {
-            heights.push(current);
-            heights.sort_unstable();
-        }
+        let heights = offered(&RESOLUTIONS, current);
         row(
             "Quality",
             "",
@@ -917,11 +908,7 @@ impl Settings {
 
     fn frame_rate_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.fps;
-        let mut rates = FRAME_RATES.to_vec();
-        if !rates.contains(&current) {
-            rates.push(current);
-            rates.sort_unstable();
-        }
+        let rates = offered(&FRAME_RATES, current);
         row(
             "Frame rate",
             "",
@@ -1583,6 +1570,18 @@ fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
     })
 }
 
+/// The values a row offers: the `usual` ones, and `current` among them in its place if
+/// it is none of those. A value written into the file by hand is shown too, so it can be
+/// seen and kept.
+fn offered(usual: &[u32], current: u32) -> Vec<u32> {
+    let mut all = usual.to_vec();
+    if !all.contains(&current) {
+        all.push(current);
+        all.sort_unstable();
+    }
+    all
+}
+
 /// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
 /// The knob's middle follows the mouse, so the ends are half a knob in from the slider's.
 fn fraction_at(along: f32) -> f32 {
@@ -1961,6 +1960,13 @@ mod tests {
             ["Call of Duty: Black Ops 7", "Battlefield 6"]
         );
         assert!(excludable(&[], &named(&["Desktop"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_value_written_by_hand_is_offered_in_its_place_among_the_usual_ones() {
+        assert_eq!(offered(&[15, 30, 60], 30), [15, 30, 60]);
+        assert_eq!(offered(&[15, 30, 60], 45), [15, 30, 45, 60]);
+        assert_eq!(offered(&[15, 30, 60], 120), [15, 30, 60, 120]);
     }
 
     #[test]
