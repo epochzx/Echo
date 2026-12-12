@@ -248,6 +248,17 @@ impl Gallery {
             reading_lengths: None,
             _pictures_made: pictures,
         };
+        // A menu stays where it was opened on the window, so the list moving away under it
+        // closes it.
+        let this = cx.entity().downgrade();
+        gallery.list.set_scroll_handler(move |_, _, cx| {
+            this.update(cx, |this: &mut Self, cx| {
+                if this.menu.take().is_some() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
         gallery.refresh(cx);
         gallery
     }
