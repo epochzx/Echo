@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use echo_core::config::Config;
 use echo_core::control::{
     INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, STOP, SWITCH, Status,
-    VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE,
+    VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE, newer_build,
 };
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use windows::Win32::Foundation::{
@@ -194,17 +194,7 @@ fn signal(event: &str) -> bool {
 /// `release` folder next to the viewer's own, whichever was built last. The viewer runs
 /// from the ordinary build and the recorder is at its best in the release build.
 fn recorder_program(viewer: &Path) -> PathBuf {
-    let file = format!("{RECORDER_EXE}.exe");
-    let beside = viewer.with_file_name(&file);
-    let release = viewer
-        .parent()
-        .and_then(Path::parent)
-        .map(|builds| builds.join("release").join(&file));
-    let built = |program: &Path| fs::metadata(program).and_then(|file| file.modified()).ok();
-    match release {
-        Some(release) if built(&release) > built(&beside) => release,
-        _ => beside,
-    }
+    newer_build(viewer, RECORDER_EXE, "release")
 }
 
 /// Where a recorder started from here writes what it would have printed.

@@ -2,7 +2,11 @@
 //! Windows objects the running recorder and the open viewer own, and the note the recorder
 //! keeps about itself.
 //!
-//! Only the names and the note's wording live here; each program does its own calls.
+//! Only the names, the note's wording and which build of the other program to start live
+//! here; each program does its own calls.
+
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +56,24 @@ pub const VIEWER_EXE: &str = "echo-viewer";
 /// True for a program that is part of this app. A clip is never filed under one.
 pub fn is_ours(app: &str) -> bool {
     app.eq_ignore_ascii_case(RECORDER_EXE) || app.eq_ignore_ascii_case(VIEWER_EXE)
+}
+
+/// The build of `program`, one of the two named above, to start from the program at
+/// `from`: the one beside it, or the one in the `profile` folder (`debug`, `release`)
+/// next to its own, whichever was built last. The recorder is at its best in the release
+/// build and the viewer runs from the ordinary one, so each looks for the other there.
+pub fn newer_build(from: &Path, program: &str, profile: &str) -> PathBuf {
+    let file = format!("{program}.exe");
+    let beside = from.with_file_name(&file);
+    let other = from
+        .parent()
+        .and_then(Path::parent)
+        .map(|builds| builds.join(profile).join(&file));
+    let built = |program: &Path| fs::metadata(program).and_then(|file| file.modified()).ok();
+    match other {
+        Some(other) if built(&other) > built(&beside) => other,
+        _ => beside,
+    }
 }
 
 /// What the running recorder says about itself.

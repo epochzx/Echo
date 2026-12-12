@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
-use echo_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW};
+use echo_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW, newer_build};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
@@ -345,21 +345,7 @@ fn exit() {
 /// the `debug` folder next to the recorder's own, whichever was built last. The recorder
 /// is at its best in the release build and the viewer runs from the ordinary one.
 fn viewer_program(recorder: &Path) -> PathBuf {
-    let file = format!("{VIEWER_EXE}.exe");
-    let beside = recorder.with_file_name(&file);
-    let ordinary = recorder
-        .parent()
-        .and_then(Path::parent)
-        .map(|builds| builds.join("debug").join(&file));
-    let built = |program: &Path| {
-        std::fs::metadata(program)
-            .and_then(|file| file.modified())
-            .ok()
-    };
-    match ordinary {
-        Some(ordinary) if built(&ordinary) > built(&beside) => ordinary,
-        _ => beside,
-    }
+    newer_build(recorder, VIEWER_EXE, "debug")
 }
 
 /// The picture in an `.ico` file nearest `size` pixels across: the smallest that is at
