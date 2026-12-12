@@ -842,6 +842,56 @@ mod tests {
         assert!(length >= most - Duration::from_millis(1200), "{length:?}");
     }
 
+    /// What a recording started before the last has stopped holds, against one started
+    /// after: the new one's start, beside the last one whole.
+    #[test]
+    #[ignore = "records the main display, without sound, into memory five times"]
+    fn a_recording_started_beside_the_last() {
+        start_media_foundation();
+        let adapter: IDXGIAdapter3 = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .unwrap()
+                .EnumAdapters1(0)
+                .unwrap()
+                .cast()
+                .unwrap()
+        };
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::Off,
+            mic: false,
+            ..Audio::default()
+        };
+        let start = || {
+            let recorder =
+                Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            recorder
+        };
+        // The first loads the encoder and the capture machinery for good.
+        start().stop();
+
+        let last = start();
+        let alone = held(&adapter);
+        last.stop();
+        let next = start();
+        let after = held(&adapter);
+        let beside = start();
+        let both = held(&adapter);
+        next.stop();
+        beside.stop();
+        for (label, (private, gpu, _)) in [
+            ("one recording", alone),
+            ("the next, started after", after),
+            ("the next, started beside", both),
+        ] {
+            println!("{label}: {private:.0} MB private, {gpu:.0} MB on the GPU");
+        }
+    }
+
     #[test]
     #[ignore = "records the main display, without sound, into memory ten times over"]
     fn a_stopped_recording_gives_its_memory_back() {

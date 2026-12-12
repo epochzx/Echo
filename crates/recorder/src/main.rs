@@ -539,6 +539,12 @@ impl Session {
         if !anew && self.refused.as_ref() == Some(&wanted) {
             return Ok(false);
         }
+        // Another game or window is recorded once the last recording has stopped, so the
+        // two are never held at once. Settings applied anew start the new one first, so
+        // that settings it cannot start with leave the last one running.
+        if !anew {
+            self.stop();
+        }
         let only = wanted.window.map(|window| HWND(window as _));
         match Recorder::start(
             &config.capture,
