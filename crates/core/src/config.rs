@@ -209,8 +209,7 @@ impl Default for Audio {
             output_device: String::new(),
             mic: true,
             input_device: String::new(),
-            // Where Medal puts the microphone in its mix, measured from the user's clips.
-            mic_volume: 32,
+            mic_volume: 50,
         }
     }
 }
@@ -614,6 +613,11 @@ mod tests {
     #[test]
     fn buffer_size_follows_quality_and_length() {
         assert_eq!(Capture::default().buffer_megabytes(), 187);
+    }
+
+    #[test]
+    fn the_microphone_starts_at_half_in_the_mix() {
+        assert_eq!(Audio::default().mic_volume, 50);
     }
 
     #[test]
