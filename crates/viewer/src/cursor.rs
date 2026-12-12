@@ -68,9 +68,10 @@ fn size_at(scale: f32) -> u32 {
 }
 
 /// The mark, `size` pixels square, top row first, each pixel blue, green, red and alpha,
-/// alpha not multiplied in. As a browser's scroll cursor is: a solid white round with a
-/// thin dark rim, a black dot in the middle and a black triangle above and below it,
-/// which shows on dark clips and light ones alike.
+/// alpha not multiplied in. As a browser's scroll cursor is: still, a solid white round
+/// with a thin dark rim, a black dot in the middle and a black triangle above and below
+/// it; moving, the dot alone and one triangle the way the page goes, dark inside a white
+/// line. Either shows on dark clips and light ones alike.
 fn picture(size: u32, heading: Heading) -> Vec<[u8; 4]> {
     let scale = (size - 2) as f32 / MARK;
     let middle = size as f32 / 2.;
@@ -80,31 +81,50 @@ fn picture(size: u32, heading: Heading) -> Vec<[u8; 4]> {
     // A triangle: half as wide as its base, where its point is and where its base is,
     // from the middle.
     let (half, point, base) = (4. * scale, 8. * scale, 3.6 * scale);
-    let up = matches!(heading, Heading::Still | Heading::Up);
-    let down = matches!(heading, Heading::Still | Heading::Down);
+    // Moving, it is a browser's too: no round, a dot where the mouse points and a
+    // triangle beside it the way the page goes, both dark inside a white line.
+    let (moving_dot, gap, moving_half, moving_tall) =
+        (3. * scale, 1. * scale, 5. * scale, 6. * scale);
+    let way = match heading {
+        Heading::Still => 0.,
+        Heading::Up => -1.,
+        Heading::Down => 1.,
+    };
     let mut pixels = Vec::with_capacity((size * size) as usize);
     for row in 0..size {
         for column in 0..size {
             let x = column as f32 + 0.5 - middle;
             let y = row as f32 + 0.5 - middle;
             let from_middle = (x * x + y * y).sqrt();
-            let all = covered(outer - from_middle);
-            let fill = covered(outer - rim - from_middle);
             let mut pixel = [0.; 4];
-            over(&mut pixel, WHITE, fill);
-            over(&mut pixel, RIM, all - fill);
-            let mut ink = covered(dot - from_middle);
-            if up {
-                ink = ink.max(triangle(
+            if heading == Heading::Still {
+                let all = covered(outer - from_middle);
+                let fill = covered(outer - rim - from_middle);
+                over(&mut pixel, WHITE, fill);
+                over(&mut pixel, RIM, all - fill);
+                let up = triangle(x, y, [(0., -point), (half, -base), (-half, -base)]);
+                let down = triangle(x, y, [(0., point), (-half, base), (half, base)]);
+                let ink = covered(dot - from_middle)
+                    .max(covered(up))
+                    .max(covered(down));
+                over(&mut pixel, BLACK, ink.min(fill));
+            } else {
+                // Drawn pointing down, and turned over for up.
+                let y = y * way;
+                let near = moving_dot + gap;
+                let arrow = triangle(
                     x,
                     y,
-                    [(0., -point), (half, -base), (-half, -base)],
-                ));
+                    [
+                        (0., near + moving_tall),
+                        (-moving_half, near),
+                        (moving_half, near),
+                    ],
+                );
+                let inside = (moving_dot - from_middle).max(arrow);
+                over(&mut pixel, WHITE, covered(inside));
+                over(&mut pixel, RIM, covered(inside - rim));
             }
-            if down {
-                ink = ink.max(triangle(x, y, [(0., point), (-half, base), (half, base)]));
-            }
-            over(&mut pixel, BLACK, ink.min(fill));
             let [r, g, b, a] = pixel.map(|channel| (channel * 255.).round() as u8);
             pixels.push([b, g, r, a]);
         }
@@ -137,8 +157,8 @@ fn covered(inside: f32) -> f32 {
     (inside + 0.5).clamp(0., 1.)
 }
 
-/// How much of the pixel at `x`, `y` a triangle covers, its corners given clockwise on
-/// the screen (y down): by how far inside its nearest edge the pixel is.
+/// How far inside a triangle the pixel at `x`, `y` is, by its nearest edge: less than
+/// nothing outside it. Its corners are given clockwise on the screen (y down).
 fn triangle(x: f32, y: f32, corners: [(f32, f32); 3]) -> f32 {
     let mut inside = f32::MAX;
     for edge in 0..3 {
@@ -147,7 +167,7 @@ fn triangle(x: f32, y: f32, corners: [(f32, f32); 3]) -> f32 {
         let length = (dx * dx + dy * dy).sqrt();
         inside = inside.min((dx * (y - from.1) - dy * (x - from.0)) / length);
     }
-    covered(inside)
+    inside
 }
 
 /// Lays `color`, covering `amount` of the pixel, over what the pixel holds.
@@ -268,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_shows_the_arrow_of_the_way_the_page_moves() {
+    fn still_the_cursor_is_a_white_round_with_both_arrows() {
         let size = size_at(1.);
         // Black on the white: a pixel in the middle of each triangle, and the dot.
         let black = |pixels: &[[u8; 4]], y: u32| at(pixels, size, size / 2, y)[1] < 0x40;
@@ -276,14 +296,35 @@ mod tests {
         let still = picture(size, Heading::Still);
         assert!(black(&still, top) && black(&still, bottom));
         assert!(black(&still, size / 2));
-        let up = picture(size, Heading::Up);
-        assert!(black(&up, top) && !black(&up, bottom));
-        let down = picture(size, Heading::Down);
-        assert!(!black(&down, top) && black(&down, bottom));
+        assert_ne!(picture(size, Heading::Up), still);
         // White between them.
         assert_eq!(
             at(&still, size, size / 2 + 6, size / 2),
             [255, 255, 255, 255]
         );
+    }
+
+    #[test]
+    fn moving_the_cursor_is_a_dot_and_one_arrow_dark_inside_a_white_line() {
+        let size = size_at(1.);
+        let middle = size / 2;
+        let alpha = |pixels: &[[u8; 4]], x: u32, y: u32| at(pixels, size, x, y)[3];
+        let dark = |pixels: &[[u8; 4]], x: u32, y: u32| {
+            let [b, g, r, a] = at(pixels, size, x, y);
+            a == 255 && r < 0x40 && g < 0x40 && b < 0x40
+        };
+        let down = picture(size, Heading::Down);
+        // The dot, and the arrow below it, each dark in the middle.
+        assert!(dark(&down, middle, middle));
+        assert!(dark(&down, middle, middle + 5));
+        // The arrow's top is its white line.
+        assert_eq!(at(&down, size, middle, middle + 4), [255, 255, 255, 255]);
+        // Nothing above, and no round round them.
+        assert_eq!(alpha(&down, middle, middle - 5), 0);
+        assert_eq!(alpha(&down, middle + 8, middle), 0);
+        // Up is the same turned over.
+        let up = picture(size, Heading::Up);
+        assert!(dark(&up, middle, middle - 6));
+        assert_eq!(alpha(&up, middle, middle + 6), 0);
     }
 }
