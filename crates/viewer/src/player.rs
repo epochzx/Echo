@@ -125,6 +125,11 @@ pub struct Player {
     /// Whether each is heard. Both are, until one is muted.
     game: bool,
     mic: bool,
+    /// The engine has said it is playing, and not since that it stopped.
+    rolling: bool,
+    /// One of them was muted or let be heard while the clip stood still, and the engine
+    /// has yet to be told.
+    sound_due: bool,
     /// When the seek still in flight was asked for. The engine takes one at a time.
     seeking: Option<Instant>,
     /// The place to seek to once the one in flight lands.
@@ -170,6 +175,8 @@ impl Player {
             apart: false,
             game: true,
             mic: true,
+            rolling: false,
+            sound_due: false,
             seeking: None,
             wanted: None,
             holding: None,
@@ -200,6 +207,8 @@ impl Player {
         self.video = None;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
+        // The clip's sound is set as it loads, whatever was waiting to be.
+        (self.rolling, self.sound_due) = (false, false);
         // The pictures along the bar are of the file as it was.
         self.making = None;
         self._pictures = Task::ready(());
@@ -280,9 +289,20 @@ impl Player {
                     self.playing = true;
                 }
             }
-            Happened::Playing => self.playing = true,
-            Happened::Paused => self.playing = false,
+            Happened::Playing => {
+                self.playing = true;
+                self.rolling = true;
+                // A mute made while the clip stood still is made now.
+                if std::mem::take(&mut self.sound_due) {
+                    self.sound(&video);
+                }
+            }
+            Happened::Paused => {
+                self.playing = false;
+                self.rolling = false;
+            }
             Happened::Ended => {
+                self.rolling = false;
                 self.playing = false;
                 self.at = self.length;
             }
@@ -336,7 +356,16 @@ impl Player {
             Source::Mic => self.mic = !self.mic,
         }
         if let Some(video) = &self.video {
-            self.sound(video);
+            if self.playing && self.rolling {
+                self.sound(video);
+            } else {
+                // ⚠️ Not while the clip stands still: the engine changes track, and then
+                // drops the moves asked of it (it answers, and stays where it was). The
+                // change waits for play, without sound until it is made, so nothing of
+                // what was muted is heard first.
+                video.mute(true);
+                self.sound_due = true;
+            }
         }
         cx.notify();
     }

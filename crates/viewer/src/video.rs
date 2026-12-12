@@ -392,6 +392,13 @@ mod tests {
         println!("as loaded: {:?}", sound_on(&video));
         video.play_sound_track(0);
         assert_eq!(sound_on(&video), [true, false, false]);
+        // Whether the first move after the change made on loading is kept.
+        video.seek(2.0);
+        let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
+        println!(
+            "loaded, changed, moved to 2.0 s: at {:.3} s; reported {reported:?}",
+            video.position()
+        );
         video.play();
         wait(None, Duration::from_secs(1));
         // What 1.5 s of play left alone moves by, to hold the changes against.
@@ -421,18 +428,76 @@ mod tests {
             assert!(!reported.contains(&Happened::Failed));
         }
 
-        // Paused, a change moves nothing.
+        let settle = Duration::from_millis(500);
+        let a_while = Duration::from_millis(1500);
+        let length = video.length().unwrap();
+
+        // Playing, a move made straight after a change is kept.
+        video.play_sound_track(1);
+        video.seek(8.0);
+        wait(None, a_while);
+        let at = video.position();
+        println!("playing, changed, moved to 8.0 s: at {at:.3} s after 1.5 s");
+        assert!(at > 9.0 && at < 9.7);
+
+        // What the player does with a change made while the clip stands still: nothing
+        // until it plays again, and then the change. Play starts where it was sent, and a
+        // move made after it, paused, is kept.
         video.pause();
-        wait(None, Duration::from_millis(500));
+        wait(None, settle);
+        video.seek(3.0);
+        video.play();
+        let reported = wait(Some(Happened::Playing), Duration::from_secs(2));
+        assert!(reported.contains(&Happened::Playing), "{reported:?}");
+        video.play_sound_track(2);
+        wait(None, a_while);
+        let at = video.position();
+        println!("paused, moved to 3.0 s, played, then changed: at {at:.3} s after 1.5 s");
+        assert_eq!(sound_on(&video), [false, false, true]);
+        assert!(at > 4.0 && at < 4.8);
+        video.pause();
+        wait(None, settle);
+        video.seek(6.0);
+        wait(None, settle);
+        let at = video.position();
+        println!("then paused and moved to 6.0 s: at {at:.3} s");
+        assert!((at - 6.0).abs() < 0.1);
+
+        // The same after the clip has played out.
+        video.seek(length - 1.0);
+        video.play();
+        let reported = wait(Some(Happened::Ended), Duration::from_secs(5));
+        assert!(reported.contains(&Happened::Ended), "{reported:?}");
+        wait(None, settle);
+        video.seek(1.0);
+        video.play();
+        let reported = wait(Some(Happened::Playing), Duration::from_secs(2));
+        assert!(reported.contains(&Happened::Playing), "{reported:?}");
+        video.play_sound_track(0);
+        wait(None, a_while);
+        let at = video.position();
+        println!("played out, moved to 1.0 s, played, then changed: at {at:.3} s after 1.5 s");
+        assert_eq!(sound_on(&video), [true, false, false]);
+        assert!(at > 2.0 && at < 2.8);
+
+        // ⚠️ Why the player waits: a change made while the clip stands still moves
+        // nothing, but the engine then drops moves asked of it. It answers, and stays.
+        video.pause();
+        wait(None, settle);
         let before = video.position();
         video.play_sound_track(1);
-        let reported = wait(None, Duration::from_millis(500));
+        let reported = wait(None, settle);
         let after = video.position();
         println!("paused: {before:.3} s, then {after:.3} s; reported {reported:?}");
         assert_eq!(sound_on(&video), [false, true, false]);
         assert!((after - before).abs() < 0.05);
         assert!(!reported.contains(&Happened::Loaded));
-        assert!(!reported.contains(&Happened::Playing));
+        video.seek(8.0);
+        let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
+        println!(
+            "paused, changed, moved to 8.0 s: at {:.3} s; reported {reported:?}",
+            video.position()
+        );
         video.close();
     }
 }
