@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EndMenu, GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -61,6 +61,10 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// When the mouse button last went down on the icon ([`now`]), until the click it began
 /// is heard: 0 with no press waiting.
 static PRESSED: AtomicU64 = AtomicU64::new(0);
+/// When the mouse came over the icon in its present visit there, and when it last moved
+/// over it ([`now`]): 0 before either.
+static HOVERED: AtomicU64 = AtomicU64::new(0);
+static MOVED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -235,6 +239,12 @@ unsafe extern "system" fn window_proc(
             if pressed(lparam.0) {
                 PRESSED.store(now(), Ordering::Release);
             }
+            if moved(lparam.0) {
+                let now = now();
+                if came_over(MOVED.swap(now, Ordering::AcqRel), now) {
+                    HOVERED.store(now, Ordering::Release);
+                }
+            }
             match asked(lparam.0) {
                 Some(Asked::Open) => {
                     let chosen = now();
@@ -292,6 +302,27 @@ fn pressed(lparam: isize) -> bool {
 fn press_before(pressed: u64, chosen: u64) -> Option<u64> {
     const A_CLICK: u64 = 5_000_000;
     (pressed != 0 && pressed <= chosen && chosen - pressed <= A_CLICK).then_some(pressed)
+}
+
+/// Whether a message from the icon says the mouse moved over it. Explorer sends one for
+/// each move there, and none while the mouse rests.
+fn moved(lparam: isize) -> bool {
+    lparam as u32 & 0xFFFF == WM_MOUSEMOVE
+}
+
+/// Whether a move over the icon at `now` is the mouse coming over it, the move before
+/// having been at `moved` (0 for none): it is when the mouse has not moved there for
+/// longer than it rests on an icon it is about to click.
+fn came_over(moved: u64, now: u64) -> bool {
+    const A_REST: u64 = 3_000_000;
+    moved == 0 || now.saturating_sub(moved) > A_REST
+}
+
+/// When the mouse came over the icon for what was asked of it at `chosen`, if `hovered`
+/// is that: not when it is none (0), or from a visit to the icon long before.
+fn hover_before(hovered: u64, chosen: u64) -> Option<u64> {
+    const A_VISIT: u64 = 60_000_000;
+    (hovered != 0 && hovered <= chosen && chosen - hovered <= A_VISIT).then_some(hovered)
 }
 
 /// Now, in microseconds since 1970: the clock the viewer counts its opening by.
@@ -361,6 +392,7 @@ fn open_viewer(pressed: Option<u64>, chosen: u64) {
         return;
     }
     let asked = AskedAt {
+        hovered: hover_before(HOVERED.load(Ordering::Acquire), chosen),
         pressed,
         chosen,
         started: now(),
@@ -553,6 +585,24 @@ mod tests {
         assert_eq!(asked(message(WM_LBUTTONDOWN)), None);
         assert!(pressed(message(WM_LBUTTONDOWN)));
         assert!(!pressed(message(NIN_SELECT)));
+        assert!(moved(message(WM_MOUSEMOVE)));
+        assert!(!moved(message(WM_LBUTTONDOWN)));
+    }
+
+    #[test]
+    fn the_mouse_comes_over_the_icon_once_a_visit() {
+        let now = 1_781_000_000_000_000;
+        // The first move there is, and one after the mouse has long been elsewhere.
+        assert!(came_over(0, now));
+        assert!(came_over(now - 10_000_000, now));
+        // A move on the way across the icon, and one after a rest on it.
+        assert!(!came_over(now - 8_000, now));
+        assert!(!came_over(now - 2_000_000, now));
+
+        assert_eq!(hover_before(now - 600_000, now), Some(now - 600_000));
+        assert_eq!(hover_before(0, now), None);
+        // A visit from minutes before, which another ended.
+        assert_eq!(hover_before(now - 300_000_000, now), None);
     }
 
     #[test]

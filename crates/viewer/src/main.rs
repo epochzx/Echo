@@ -44,7 +44,7 @@ fn shown(what: &str) -> bool {
 }
 
 fn main() {
-    opening::reached("main");
+    opening::began();
     let mut page = Page::Clips;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {

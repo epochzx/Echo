@@ -51,8 +51,12 @@ pub const VIEWER_ASKED: &str = "REPLAY_ASKED";
 /// When a viewer the tray icon starts was asked for, each time in microseconds since 1970.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AskedAt {
-    /// When the mouse button went down on the icon. None for a choice from its menu, or
-    /// with the keyboard.
+    /// When the mouse came over the icon, before it was clicked. None when it was not
+    /// seen to: the keyboard.
+    pub hovered: Option<u64>,
+    /// When the recorder heard the mouse button go down on the icon, which Explorer
+    /// tells it only as the button comes up. None for a choice from its menu, or with
+    /// the keyboard.
     pub pressed: Option<u64>,
     /// When the recorder heard that the viewer is wanted.
     pub chosen: u64,
@@ -61,11 +65,12 @@ pub struct AskedAt {
 }
 
 impl AskedAt {
-    /// As it is written in the viewer's environment: the three times with commas between,
-    /// 0 for a press there was none of.
+    /// As it is written in the viewer's environment: the four times with commas between,
+    /// 0 for one there was none of.
     pub fn written(&self) -> String {
         format!(
-            "{},{},{}",
+            "{},{},{},{}",
+            self.hovered.unwrap_or(0),
             self.pressed.unwrap_or(0),
             self.chosen,
             self.started
@@ -75,8 +80,10 @@ impl AskedAt {
     /// Reads what [`AskedAt::written`] wrote. `None` for anything else.
     pub fn read(text: &str) -> Option<Self> {
         let mut times = text.split(',').map(|time| time.parse::<u64>().ok());
-        let (pressed, chosen, started) = (times.next()??, times.next()??, times.next()??);
+        let mut next = || times.next().flatten();
+        let (hovered, pressed, chosen, started) = (next()?, next()?, next()?, next()?);
         times.next().is_none().then_some(Self {
+            hovered: (hovered != 0).then_some(hovered),
             pressed: (pressed != 0).then_some(pressed),
             chosen,
             started,
@@ -229,6 +236,7 @@ mod tests {
     #[test]
     fn when_a_viewer_was_asked_for_reads_back_as_written() {
         let clicked = AskedAt {
+            hovered: Some(1_780_999_999_400_000),
             pressed: Some(1_781_000_000_000_000),
             chosen: 1_781_000_000_090_000,
             started: 1_781_000_000_091_000,
@@ -238,9 +246,17 @@ mod tests {
             pressed: None,
             ..clicked
         };
-        assert_eq!(from_the_menu.written().split(',').next(), Some("0"));
+        assert_eq!(from_the_menu.written().split(',').nth(1), Some("0"));
         assert_eq!(AskedAt::read(&from_the_menu.written()), Some(from_the_menu));
-        for rubbish in ["", "1,2", "1,2,3,4", "1,two,3", "-1,2,3"] {
+        let with_the_keyboard = AskedAt {
+            hovered: None,
+            ..from_the_menu
+        };
+        assert_eq!(
+            AskedAt::read(&with_the_keyboard.written()),
+            Some(with_the_keyboard)
+        );
+        for rubbish in ["", "1,2,3", "1,2,3,4,5", "1,two,3,4", "-1,2,3,4"] {
             assert_eq!(AskedAt::read(rubbish), None, "{rubbish}");
         }
     }

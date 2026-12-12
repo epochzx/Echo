@@ -9,12 +9,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use replay_core::config::Config;
 use replay_core::control::{AskedAt, VIEWER_ASKED};
 use windows::Win32::Foundation::{FILETIME, HWND};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// The openings the log keeps: the newest.
@@ -29,6 +32,31 @@ const TO_1970: u64 = 11_644_473_600_000_000;
 
 /// The steps reached so far, each with when ([`now`]).
 static STEPS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// When a key or the mouse was last used before this program's first line ([`now`]): 0
+/// when Windows did not say.
+static INPUT: AtomicU64 = AtomicU64::new(0);
+
+/// Notes that the program's first line has been reached, and what was last done with
+/// the keyboard or mouse before it: the click that asked for the viewer, unless the
+/// mouse moved after it.
+pub fn began() {
+    reached("main");
+    INPUT.store(last_input().unwrap_or(0), Ordering::Release);
+}
+
+/// When a key or the mouse was last used, anywhere. Windows says only when, to its
+/// clock's tick of 10 to 16 ms, and nothing of what was done.
+fn last_input() -> Option<u64> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut last).ok().ok()? };
+    // Both count milliseconds since Windows started and go round after 49 days.
+    let ago = unsafe { GetTickCount() }.wrapping_sub(last.dwTime);
+    now().checked_sub(u64::from(ago) * 1000)
+}
 
 /// Notes that a step of opening has been reached.
 pub fn reached(step: &'static str) {
@@ -76,6 +104,7 @@ pub fn write(in_front: bool, recorder: bool) {
     let asked = std::env::var(VIEWER_ASKED)
         .ok()
         .and_then(|asked| AskedAt::read(&asked));
+    let input = Some(INPUT.load(Ordering::Acquire)).filter(|input| *input != 0);
     let when = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string();
     let _ = std::thread::Builder::new()
         .name("opening".into())
@@ -91,7 +120,7 @@ pub fn write(in_front: bool, recorder: bool) {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             };
-            let line = line(&when, asked, made, &steps, in_front, recorder);
+            let line = line(&when, asked, input, made, &steps, in_front, recorder);
             if let Err(e) = keep(&log_path(), &line) {
                 eprintln!("how long opening took was not written: {e}");
             }
@@ -99,10 +128,12 @@ pub fn write(in_front: bool, recorder: bool) {
 }
 
 /// One opening as a line: when, who asked, then each step in milliseconds from when the
-/// process was made. What the tray icon timed comes before that and reads as negative.
+/// process was made. What the tray icon timed comes before that and reads as negative, as
+/// does the last key or mouse button or move before a viewer started some other way.
 fn line(
     when: &str,
     asked: Option<AskedAt>,
+    input: Option<u64>,
     made: u64,
     steps: &[(&str, u64)],
     in_front: bool,
@@ -110,19 +141,22 @@ fn line(
 ) -> String {
     let from_made = |at: u64| (at as i64 - made as i64) / 1000;
     let mut parts = vec![when.to_owned()];
-    parts.push(match asked {
-        Some(asked) => {
-            let pressed = asked
-                .pressed
-                .map(|pressed| format!("pressed {}, ", from_made(pressed)))
-                .unwrap_or_default();
+    parts.push(match (asked, input) {
+        (Some(asked), _) => {
+            let before = |what: &str, at: Option<u64>| {
+                at.map(|at| format!("{what} {}, ", from_made(at)))
+                    .unwrap_or_default()
+            };
             format!(
-                "tray: {pressed}chosen {}, started {}",
+                "tray: {}{}chosen {}, started {}",
+                before("hovered", asked.hovered),
+                before("pressed", asked.pressed),
                 from_made(asked.chosen),
                 from_made(asked.started)
             )
         }
-        None => "not from the tray".to_owned(),
+        (None, Some(input)) => format!("not from the tray: last input {}", from_made(input)),
+        (None, None) => "not from the tray".to_owned(),
     });
     parts.push(
         steps
@@ -164,32 +198,56 @@ mod tests {
     #[test]
     fn an_opening_from_the_tray_is_counted_from_the_press() {
         let asked = AskedAt {
+            hovered: Some(MADE - 2_900_000),
             pressed: Some(MADE - 2_140_000),
             chosen: MADE - 2_050_000,
             started: MADE - 2_049_000,
         };
         let steps = [("main", MADE + 21_400), ("frame", MADE + 262_900)];
+        // The last input is not told of a viewer the tray started: the click is.
+        let input = Some(MADE - 2_055_000);
         assert_eq!(
-            line("2026-12-12 21:04:07", Some(asked), MADE, &steps, true, true),
-            "2026-12-12 21:04:07 | tray: pressed -2140, chosen -2050, started -2049 | \
-             main 21, frame 262 | in front | recorder running"
+            line(
+                "2026-12-12 21:04:07",
+                Some(asked),
+                input,
+                MADE,
+                &steps,
+                true,
+                true
+            ),
+            "2026-12-12 21:04:07 | tray: hovered -2900, pressed -2140, chosen -2050, \
+             started -2049 | main 21, frame 262 | in front | recorder running"
         );
     }
 
     #[test]
     fn an_opening_from_elsewhere_says_so() {
-        let from_the_menu = AskedAt {
+        let with_the_keyboard = AskedAt {
+            hovered: None,
             pressed: None,
             chosen: MADE - 30_000,
             started: MADE - 29_000,
         };
         let steps = [("main", MADE + 20_000)];
         assert_eq!(
-            line("then", Some(from_the_menu), MADE, &steps, false, false),
+            line(
+                "then",
+                Some(with_the_keyboard),
+                None,
+                MADE,
+                &steps,
+                false,
+                false
+            ),
             "then | tray: chosen -30, started -29 | main 20 | not in front | no recorder"
         );
         assert_eq!(
-            line("then", None, MADE, &steps, true, false),
+            line("then", None, Some(MADE - 47_000), MADE, &steps, true, false),
+            "then | not from the tray: last input -47 | main 20 | in front | no recorder"
+        );
+        assert_eq!(
+            line("then", None, None, MADE, &steps, true, false),
             "then | not from the tray | main 20 | in front | no recorder"
         );
     }
@@ -201,6 +259,15 @@ mod tests {
         assert!(made <= now, "{made} after {now}");
         // And not long before: the two clocks count from the same year.
         assert!(now - made < 3_600_000_000, "{made} long before {now}");
+    }
+
+    #[test]
+    fn the_last_input_was_before_now() {
+        // Windows may have none to tell of, as for a program with no desktop.
+        if let Some(input) = last_input() {
+            let now = now();
+            assert!(input <= now, "{input} after {now}");
+        }
     }
 
     /// How long GPUI takes to start, before any window is asked for: the `running` step,
