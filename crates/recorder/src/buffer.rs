@@ -308,6 +308,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&library);
     }
 
+    /// A 30 s buffer in memory, given frames of the sizes a game's are: a keyframe each
+    /// second five times the rest, the rest between a third and three times their mean, and
+    /// scenes that swing from calm to busy and back every 20 s, at 50 Mbps on the whole.
+    /// What the process holds beyond the frames themselves is what the heap loses to
+    /// frames of every size coming and going. `ECHO_TEST_MINUTES` of frames (10
+    /// otherwise), given as fast as they can be.
+    #[test]
+    #[ignore = "churns 30 s of 50 Mbps through memory for minutes of frames; prints numbers"]
+    fn what_frames_of_every_size_cost_the_heap() {
+        const FPS: i64 = 60;
+        const MEAN: f64 = 50_000_000.0 / 8.0 / FPS as f64;
+        const MB: f64 = 1024.0 * 1024.0;
+        let minutes: i64 = std::env::var("ECHO_TEST_MINUTES")
+            .ok()
+            .and_then(|minutes| minutes.parse().ok())
+            .unwrap_or(10);
+        let start = crate::memory::private();
+        let mut buffer = ReplayBuffer::new(30 * SECOND);
+        let scratch = vec![7_u8; (MEAN * 12.0) as usize];
+        // The same frames every run.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let (mut most_over, mut over_full, mut samples) = (0.0_f64, 0.0_f64, 0);
+        for number in 0..minutes * 60 * FPS {
+            let time = number * SECOND / FPS;
+            let keyframe = number % FPS == 0;
+            let scene =
+                1.0 + 0.7 * (time as f64 / (20 * SECOND) as f64 * std::f64::consts::TAU).sin();
+            // Keyframes come to a twelfth of the bits: the rest are spread around a mean
+            // that leaves 50 Mbps on the whole.
+            let size = if keyframe {
+                MEAN * 5.0 * scene * (0.8 + 0.4 * random())
+            } else {
+                MEAN * 55.0 / 59.0 * scene * (0.33 + 2.67 * random() * random())
+                    / (0.33 + 2.67 / 4.0)
+            };
+            buffer.push(time, keyframe, Bytes::from(&scratch[..size as usize]));
+            if number % FPS == FPS - 1 && time >= 35 * SECOND {
+                let held: usize = buffer.frames.iter().map(|frame| frame.payload.len()).sum();
+                let over = crate::memory::private() - start - held as f64 / MB;
+                most_over = most_over.max(over);
+                over_full += over;
+                samples += 1;
+            }
+        }
+        let held: usize = buffer.frames.iter().map(|frame| frame.payload.len()).sum();
+        let frames = buffer.frames.len();
+        println!(
+            "{minutes} min of frames: the buffer holds {frames} frames, {:.1} MB; the process \
+             {:.1} MB above that on average once full, {most_over:.1} MB at the most",
+            held as f64 / MB,
+            over_full / samples as f64
+        );
+    }
+
     /// A buffer of five minutes at 50 Mbps, of made-up frames given at ten times their
     /// pace, then saved as a clip: what the process holds while it is full and while the
     /// clip is written from the drive, and that the clip is whole. `ECHO_TEST_FOLDER`
