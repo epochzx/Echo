@@ -189,7 +189,7 @@ unsafe fn output_type(transform: &IMFTransform, bitrate: u32) -> Result<IMFMedia
 mod tests {
     use super::*;
     use crate::buffer::Frame;
-    use crate::clip::{Stream, write_mp4};
+    use crate::clip::{Frames, Stream, write_mp4};
     use crate::com::start_media_foundation;
 
     /// What an encoder holds for as long as it lives, whatever it is given: seven are
@@ -290,7 +290,7 @@ mod tests {
             start,
             &[Stream {
                 media: &stream,
-                frames: &frames,
+                frames: Frames::Kept(&frames),
                 last_duration: FRAME_TIME,
             }],
             &[],

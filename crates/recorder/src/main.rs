@@ -19,6 +19,7 @@ mod listen;
 mod memory;
 mod recorder;
 mod session;
+mod spill;
 mod timeline;
 mod tray;
 mod watch;
@@ -111,6 +112,8 @@ fn record() -> Result<(), Box<dyn Error>> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
     let mut library = Library::new(&config.library_dir);
+    // What a recorder that was killed may have left of a long buffer.
+    spill::sweep(&config.library_dir);
     let [clip_key, record_key] = hotkeys(&config);
     keys::listen(&[(clip_key, control.clip), (record_key, control.record)])?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
@@ -533,7 +536,13 @@ impl Session {
             return Ok(false);
         }
         let only = wanted.window.map(|window| HWND(window as _));
-        match Recorder::start(&config.capture, &config.audio, only, wanted.process) {
+        match Recorder::start(
+            &config.capture,
+            &config.audio,
+            only,
+            wanted.process,
+            &config.library_dir,
+        ) {
             Ok(recorder) => {
                 println!("recording {}: {}", wanted.title, recorder.describe());
                 println!("sound: {}", recorder.sound());

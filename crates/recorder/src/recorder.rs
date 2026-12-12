@@ -18,15 +18,16 @@ use windows::core::Result;
 
 use crate::aac::FRAME_TIME;
 use crate::audio::{Audio, Tracks};
-use crate::buffer::{Bytes, Frame, ReplayBuffer};
+use crate::buffer::{Frame, MEMORY, ReplayBuffer};
 use crate::capture::{Capture, Source};
-use crate::clip::{Stream, write_mp4};
+use crate::clip::{Frames, Stream, write_mp4};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
 use crate::convert::Converter;
 use crate::encoder::{Encoder, EncoderSettings};
 use crate::gpu::Gpu;
 use crate::session::{self, SessionFile};
+use crate::spill::{Folder, Held, Spill};
 
 /// How early a frame may be and still count as on time. Frames arrive on the display's
 /// refresh, which never lines up exactly with the capture rate.
@@ -60,7 +61,7 @@ pub struct Recorder {
     pacer: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     encoder: Arc<Encoder>,
     audio: Option<Audio>,
-    buffer: Arc<Mutex<ReplayBuffer<Bytes>>>,
+    buffer: Arc<Mutex<ReplayBuffer>>,
     /// The file the session is being written to whole, while it is.
     file: Option<SessionFile>,
     stats: Arc<Stats>,
@@ -75,17 +76,34 @@ impl Recorder {
     /// Starts recording picture and sound into the replay buffers. The picture is `only`,
     /// one window alone, or the whole primary monitor when there is none. `game` is the
     /// process whose sound is wanted when the settings ask for the game's sound alone.
+    /// What a buffer longer than memory holds is kept on the drive of the capture folder
+    /// `library`.
     pub fn start(
         capture: &config::Capture,
         audio: &config::Audio,
         only: Option<HWND>,
         game: Option<u32>,
+        library: &Path,
     ) -> Result<Self> {
         // Zero for every timestamp, picture and sound alike.
         let origin = clock::now();
-        let window = i64::from(capture.clip_seconds) * SECOND;
+        let mut window = i64::from(capture.clip_seconds) * SECOND;
+        let folder = if window > MEMORY {
+            Folder::make(library)
+                .inspect_err(|e| {
+                    eprintln!(
+                        "buffer: nothing can be kept in {} ({e}), so clips are {} s long",
+                        library.display(),
+                        MEMORY / SECOND
+                    );
+                    window = MEMORY;
+                })
+                .ok()
+        } else {
+            None
+        };
         let mut starting = Starting {
-            audio: Audio::start(audio, game, origin, window)?,
+            audio: Audio::start(audio, game, origin, window, folder.as_ref())?,
             encoder: None,
         };
         let gpu = Gpu::new()?;
@@ -111,7 +129,10 @@ impl Recorder {
         let interval = SECOND / i64::from(capture.fps);
 
         let stats = Arc::new(Stats::default());
-        let buffer = Arc::new(Mutex::new(ReplayBuffer::new(window)));
+        let buffer = Arc::new(Mutex::new(match &folder {
+            Some(folder) => ReplayBuffer::spilling(window, MEMORY, Spill::start(folder, "video")),
+            None => ReplayBuffer::new(window),
+        }));
 
         let encoder = {
             let buffer = Arc::clone(&buffer);
@@ -205,8 +226,9 @@ impl Recorder {
     }
 
     /// Takes what the replay buffer holds right now. Cheap: the frames are shared with the
-    /// buffer, not copied, so the slow part, writing the file, can happen elsewhere. The
-    /// sound is collected when the clip is written, once it has caught up with the picture.
+    /// buffer, not copied, and those on the drive stay there until the file is written,
+    /// so the slow part can happen elsewhere. The sound is collected when the clip is
+    /// written, once it has caught up with the picture.
     pub fn clip(&self) -> Result<Clip> {
         Ok(Clip {
             frames: self.buffer.lock().unwrap().snapshot(),
@@ -328,7 +350,7 @@ impl Drop for Starting {
 /// The picture of one clip, and where to get its sound, ready to be written to a file on
 /// any thread.
 pub struct Clip {
-    pub frames: Vec<Frame<Bytes>>,
+    pub frames: Vec<Frame<Held>>,
     stream: Agile<IMFMediaType>,
     last_duration: i64,
     sound: Option<Arc<Tracks>>,
@@ -357,12 +379,12 @@ impl Clip {
 
         let mut streams = vec![Stream {
             media: &self.stream.0,
-            frames: &self.frames,
+            frames: Frames::Held(&self.frames),
             last_duration: self.last_duration,
         }];
         streams.extend(sound.iter().map(|track| Stream {
             media: &track.stream.0,
-            frames: &track.frames,
+            frames: Frames::Kept(&track.frames),
             last_duration: FRAME_TIME,
         }));
         let held = match &self.sound {
@@ -588,7 +610,16 @@ mod tests {
         // first, already has.
         let nowhere = HWND(1 as _);
         for _ in 0..3 {
-            assert!(Recorder::start(&Capture::default(), &audio, Some(nowhere), None).is_err());
+            assert!(
+                Recorder::start(
+                    &Capture::default(),
+                    &audio,
+                    Some(nowhere),
+                    None,
+                    &std::env::temp_dir()
+                )
+                .is_err()
+            );
         }
         assert_eq!(threads_named("audio"), 0);
         assert_eq!(threads_named("encoder events"), 0);
@@ -623,7 +654,8 @@ mod tests {
             .join("echo-recorded-test.mp4");
         let _ = std::fs::remove_file(&path);
 
-        let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+        let mut recorder =
+            Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
         assert!(recorder.recording().is_none());
         recorder.record(&path, None);
@@ -721,7 +753,8 @@ mod tests {
             .join("echo-held-off-test.mp4");
         let _ = std::fs::remove_file(&path);
 
-        let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+        let mut recorder =
+            Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
         std::thread::sleep(Duration::from_millis(2300));
         recorder.record(&path, Some(HOLD));
         std::thread::sleep(ASKED);
@@ -766,7 +799,8 @@ mod tests {
             ..Audio::default()
         };
         let record = |label: &str| {
-            let recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+            let recorder =
+                Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
             std::thread::sleep(Duration::from_secs(2));
             recorder.stop();
             // The GPU lets go of what was released a moment later.

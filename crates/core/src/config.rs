@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::displays;
 use crate::hotkey::Hotkey;
 
+/// Seconds of the replay buffer held in memory. A clip length past it keeps the older
+/// part on the drive of the capture folder.
+pub const MEMORY_SECONDS: u32 = 30;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -136,7 +140,8 @@ pub struct Capture {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: Codec,
-    /// Seconds of gameplay the clip hotkey saves.
+    /// Seconds of gameplay the clip hotkey saves. Past [`MEMORY_SECONDS`], the rest is
+    /// kept on the drive of the capture folder.
     pub clip_seconds: u32,
     /// What is recorded: `"game"`, `"hybrid"` or `"desktop"`.
     pub target: ClipTarget,
@@ -409,7 +414,7 @@ impl Config {
         }
         within("capture.fps", self.capture.fps, 1..=240)?;
         within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
-        within("capture.clip_seconds", self.capture.clip_seconds, 5..=600)?;
+        within("capture.clip_seconds", self.capture.clip_seconds, 5..=1800)?;
         within("audio.mic_volume", self.audio.mic_volume, 0..=200)?;
         within("sounds.volume", self.sounds.volume, 0..=100)
     }
@@ -428,9 +433,10 @@ impl Config {
 }
 
 impl Capture {
-    /// Memory the replay buffer needs for the picture at these settings, in megabytes.
+    /// Memory the replay buffer needs for the picture at these settings, in megabytes: no
+    /// more than [`MEMORY_SECONDS`] of it, whatever the clip length.
     pub fn buffer_megabytes(&self) -> u32 {
-        self.bitrate_mbps * self.clip_seconds / 8
+        self.bitrate_mbps * self.clip_seconds.min(MEMORY_SECONDS) / 8
     }
 
     /// The size of the recorded picture for a window or display of this size: scaled down
@@ -600,6 +606,8 @@ mod tests {
             "capture.fps is 0; it must be from 1 to 240"
         );
         assert!(Config::parse("[capture]\nclip_seconds = 4\n").is_err());
+        assert!(Config::parse("[capture]\nclip_seconds = 1800\n").is_ok());
+        assert!(Config::parse("[capture]\nclip_seconds = 1801\n").is_err());
         assert!(Config::parse("[capture]\nbitrate_mbps = 301\n").is_err());
         assert!(Config::parse("[audio]\nmic_volume = 201\n").is_err());
         assert!(Config::parse("[audio]\nmic_volume = 0\n").is_ok());
@@ -753,6 +761,11 @@ mod tests {
     fn buffer_size_follows_quality_and_length() {
         assert_eq!(Capture::for_display(1440).buffer_megabytes(), 187);
         assert_eq!(Capture::for_display(1080).buffer_megabytes(), 93);
+        let long = Capture {
+            clip_seconds: 1800,
+            ..Capture::for_display(1440)
+        };
+        assert_eq!(long.buffer_megabytes(), 187);
     }
 
     #[test]

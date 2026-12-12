@@ -14,6 +14,10 @@
 //! seven tracks is three times what the sound itself takes uncompressed. So an encoder
 //! lives only while a file is being made with it.
 //!
+//! Memory keeps as much sound as the picture's memory does, and a little more; a longer
+//! buffer keeps the older sound on the drive (`spill`), and a clip's tracks are made of
+//! it a stretch at a time, so making them holds no more for a long clip than a short one.
+//!
 //! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
 //! and Discord's own stream beside it; both change together when Discord starts, ends or
 //! starts again.
@@ -25,7 +29,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -54,10 +58,11 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, Interface, PWSTR, Ref, Result, implement};
 
 use crate::aac::{Aac, FRAME, FRAME_TIME};
-use crate::buffer::{Bytes, Frame, Tap as FileTap};
+use crate::buffer::{Bytes, Frame, MEMORY, Tap as FileTap};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
 use crate::listen::Listening;
+use crate::spill::{Folder, Held, Spill};
 use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix, time_of};
 
 /// Bits a second for a track with game sound in it: the encoder's highest setting.
@@ -87,6 +92,8 @@ const RUN_UP: usize = 4;
 /// The file starts on a picture up to a keyframe interval old and leaves out what is
 /// from before it.
 const BACKLOG: i64 = 2 * RATE;
+/// Blocks a clip's tracks are made of at a time, read from where they are kept: 10 s.
+const STRETCH: usize = 469;
 
 pub struct Audio {
     tracks: Arc<Tracks>,
@@ -105,6 +112,10 @@ pub struct Tracks {
     /// The microphone's level in every track that holds it, its own too.
     mic_gain: f32,
     kept: Mutex<Kept>,
+    /// The blocks older than memory holds, while more is kept than that, and how far back
+    /// in sample frames everything kept reaches.
+    older: Option<Spill>,
+    reach: i64,
 }
 
 struct Track {
@@ -173,6 +184,61 @@ impl History {
         let at = (self.first + index) % self.most * BLOCK;
         &self.sound[source][at..at + BLOCK]
     }
+
+    /// The block `index` blocks after the oldest kept, every source's, as bytes: one
+    /// source after another, each sample little end first.
+    fn bytes(&self, index: usize) -> Frame<Bytes> {
+        let mut bytes = Vec::with_capacity(self.sound.len() * BLOCK * 2);
+        for source in 0..self.sound.len() {
+            for sample in self.block(source, index) {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        Frame {
+            time: self.positions[index],
+            keyframe: true,
+            payload: bytes.into(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.positions.len() == self.most
+    }
+}
+
+/// Blocks of every source, one after another: each source's sound, and the sample frame
+/// each block starts at.
+struct Stretch {
+    positions: Vec<i64>,
+    sound: Vec<Vec<i16>>,
+}
+
+impl Stretch {
+    /// Reads `blocks` of `sources` sources, as [`History::bytes`] lays them out, from
+    /// wherever each is kept.
+    fn read(blocks: &[Frame<Held>], sources: usize) -> std::io::Result<Self> {
+        let mut stretch = Self {
+            positions: Vec::with_capacity(blocks.len()),
+            sound: vec![Vec::with_capacity(blocks.len() * BLOCK); sources],
+        };
+        for block in blocks {
+            let bytes = block.payload.bytes()?;
+            if bytes.len() != sources * BLOCK * 2 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            for (source, sound) in stretch.sound.iter_mut().enumerate() {
+                let of = &bytes[source * BLOCK * 2..(source + 1) * BLOCK * 2];
+                sound.extend(
+                    of.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|sample| i16::from_le_bytes(*sample)),
+                );
+            }
+            stretch.positions.push(block.time);
+        }
+        Ok(stretch)
+    }
 }
 
 /// One track's share of a clip.
@@ -193,11 +259,14 @@ impl Audio {
     /// tracks of its own, silent while it is not running. Not with a playback device named
     /// in the settings: Windows' stream of everything but one program holds what every
     /// device plays.
+    ///
+    /// Sound older than the picture's memory holds is kept in `folder`, on the drive.
     pub fn start(
         settings: &config::Audio,
         game: Option<u32>,
         origin: i64,
         window: i64,
+        folder: Option<&Arc<Folder>>,
     ) -> Result<Option<Self>> {
         let game = game.filter(|_| settings.pc == PcAudio::Game);
         let apart = settings.pc != PcAudio::Off && settings.output_device.is_empty();
@@ -249,6 +318,7 @@ impl Audio {
             sources.iter().map(|source| source.sound).collect(),
             settings.mic_volume as f32 / 100.0,
             window + SLACK,
+            folder,
         )?);
         let stop = Arc::new(AtomicBool::new(false));
         let engine = Agile(Engine {
@@ -298,8 +368,14 @@ impl Audio {
 impl Tracks {
     /// Keeps the sound of `sources`, each named by its sound's bit, for `window` back, and
     /// makes files a track for every way of hearing them together, the microphone at
-    /// `mic_gain` in each.
-    fn new(sources: Vec<u8>, mic_gain: f32, window: i64) -> Result<Self> {
+    /// `mic_gain` in each. Memory holds as much as the picture's memory and a little
+    /// more; past that, the rest is kept in `folder`, or not at all with none.
+    fn new(
+        sources: Vec<u8>,
+        mic_gain: f32,
+        window: i64,
+        folder: Option<&Arc<Folder>>,
+    ) -> Result<Self> {
         let sounds = sources.iter().fold(0, |all, sound| all | sound);
         let mut tracks = Vec::new();
         for holds in tracks::layout(sounds) {
@@ -316,7 +392,12 @@ impl Tracks {
                 bitrate,
             });
         }
-        let most = (window / FRAME_TIME) as usize + 1;
+        let memory = MEMORY + SLACK;
+        let older = folder
+            .filter(|_| window > memory)
+            .map(|folder| Spill::start(folder, "sound"));
+        let held = if older.is_some() { memory } else { window };
+        let most = (held / FRAME_TIME) as usize + 1;
         Ok(Self {
             tracks,
             kept: Mutex::new(Kept {
@@ -327,6 +408,8 @@ impl Tracks {
             }),
             sources,
             mic_gain,
+            older,
+            reach: frame_at(window),
         })
     }
 
@@ -364,6 +447,12 @@ impl Tracks {
             live,
             failures,
         } = &mut *kept;
+        if let Some(older) = &self.older
+            && history.full()
+        {
+            // The oldest in memory goes to the drive before its place is taken.
+            older.push(history.bytes(0), position - self.reach);
+        }
         history.push(blocks, position);
         let newest = history.positions.len() - 1;
         let mut from = newest;
@@ -457,48 +546,48 @@ impl Tracks {
     /// for it to get there.
     ///
     /// The tracks are made side by side, each on a thread that gives way to anything
-    /// else wanting a processor: half a minute of seven tracks is two seconds' work.
+    /// else wanting a processor: half a minute of seven tracks is two seconds' work. They
+    /// are given the sound a stretch at a time, read in turn from where it is kept.
     pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
         let deadline = Instant::now() + patience;
         while self.reach() < end && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // Copied out, so that the sound thread is not kept waiting while tracks are made.
-        let (positions, sound) = {
-            let kept = self.kept.lock().unwrap();
-            let history = &kept.history;
-            let wanted = history.positions.partition_point(|at| time_of(*at) < start);
-            let until = history.positions.partition_point(|at| time_of(*at) < end);
-            let from = wanted.saturating_sub(RUN_UP);
-            let positions: Vec<i64> = history.positions.range(from..until).copied().collect();
-            let sound: Vec<Vec<i16>> = (0..self.sources.len())
-                .map(|source| {
-                    let mut all = Vec::with_capacity(positions.len() * BLOCK);
-                    for index in from..until {
-                        all.extend_from_slice(history.block(source, index));
-                    }
-                    all
-                })
-                .collect();
-            (positions, sound)
-        };
+        let blocks = self.blocks(start, end);
         std::thread::scope(|scope| {
-            let making: Vec<_> = self
+            let (stretches, making): (Vec<_>, Vec<_>) = self
                 .tracks
                 .iter()
                 .map(|track| {
-                    let (positions, sound) = (&positions, &sound);
-                    scope.spawn(move || {
+                    let (send, stretches) = mpsc::sync_channel::<Arc<Stretch>>(1);
+                    let making = scope.spawn(move || {
                         enter_apartment();
                         give_way();
-                        self.track(track, positions, sound, start..end)
+                        self.track(track, &stretches, start..end)
                             .unwrap_or_else(|e| {
                                 eprintln!("audio: a track of the clip is empty: {e}");
                                 Vec::new()
                             })
-                    })
+                    });
+                    (send, making)
                 })
-                .collect();
+                .unzip();
+            for part in blocks.chunks(STRETCH) {
+                let stretch = match Stretch::read(part, self.sources.len()) {
+                    Ok(stretch) => Arc::new(stretch),
+                    Err(e) => {
+                        eprintln!(
+                            "audio: the clip's sound ends early, as it could not be read: {e}"
+                        );
+                        break;
+                    }
+                };
+                // A track that has failed has stopped listening, and is empty anyway.
+                for send in &stretches {
+                    let _ = send.send(Arc::clone(&stretch));
+                }
+            }
+            drop(stretches);
             self.tracks
                 .iter()
                 .zip(making)
@@ -510,18 +599,60 @@ impl Tracks {
         })
     }
 
-    /// The frames of one track that start within `wanted`, made of the blocks at
-    /// `positions`: `sound` is each source's, one after another. The blocks before the
-    /// first one wanted are the encoder's run-up.
+    /// The blocks a clip from `start` up to `end` is made of, oldest first, with the
+    /// encoder's run-up before them: where on the drive those that are there are, and
+    /// the rest copied out, so the sound thread is not kept waiting while tracks are made.
+    fn blocks(&self, start: i64, end: i64) -> Vec<Frame<Held>> {
+        let kept = self.kept.lock().unwrap();
+        let history = &kept.history;
+        let older = self.older.as_ref().map_or_else(Vec::new, Spill::held);
+        let at = |index: usize| {
+            older.get(index).map_or_else(
+                || history.positions[index - older.len()],
+                |block| block.time,
+            )
+        };
+        let count = older.len() + history.positions.len();
+        let first = |time: i64| {
+            let (mut low, mut high) = (0, count);
+            while low < high {
+                let middle = usize::midpoint(low, high);
+                if time_of(at(middle)) < time {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let (wanted, until) = (first(start), first(end));
+        let from = wanted.saturating_sub(RUN_UP);
+        (from..until)
+            .map(|index| match older.get(index) {
+                Some(block) => block.clone(),
+                None => {
+                    let block = history.bytes(index - older.len());
+                    Frame {
+                        time: block.time,
+                        keyframe: true,
+                        payload: Held::Memory(block.payload),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The frames of one track that start within `wanted`, made of the stretches of
+    /// blocks it is given until there are no more. The blocks before the first one
+    /// wanted are the encoder's run-up.
     fn track(
         &self,
         track: &Track,
-        positions: &[i64],
-        sound: &[Vec<i16>],
+        stretches: &Receiver<Arc<Stretch>>,
         wanted: std::ops::Range<i64>,
     ) -> Result<Vec<Frame<Bytes>>> {
         let mut encoder = Aac::new(track.bitrate)?;
-        let mut frames = Vec::with_capacity(positions.len());
+        let mut frames = Vec::new();
         let mut keep = |payload, time| {
             if wanted.contains(&time) {
                 frames.push(Frame {
@@ -532,13 +663,16 @@ impl Tracks {
             }
         };
         let mut mixed = [0; BLOCK];
-        for (index, position) in positions.iter().enumerate() {
-            let sources: Vec<&[i16]> = sound
-                .iter()
-                .map(|all| &all[index * BLOCK..(index + 1) * BLOCK])
-                .collect();
-            let pcm = self.mixed(track.holds, &sources, &mut mixed);
-            encoder.encode(pcm, *position, &mut keep)?;
+        for stretch in stretches {
+            for (index, position) in stretch.positions.iter().enumerate() {
+                let sources: Vec<&[i16]> = stretch
+                    .sound
+                    .iter()
+                    .map(|all| &all[index * BLOCK..(index + 1) * BLOCK])
+                    .collect();
+                let pcm = self.mixed(track.holds, &sources, &mut mixed);
+                encoder.encode(pcm, *position, &mut keep)?;
+            }
         }
         // The encoder keeps its last frames back for sound that is not coming.
         encoder.finish(&mut keep)?;
@@ -1245,7 +1379,7 @@ mod tests {
     #[test]
     fn the_microphone_is_at_its_level_alone_as_in_a_mix() {
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
         let (game, mic) = ([1000; BLOCK], [400; BLOCK]);
         let sources = [&game[..], &mic[..]];
         let mut mixed = [0; BLOCK];
@@ -1260,7 +1394,7 @@ mod tests {
     #[test]
     fn a_clip_has_a_frame_of_every_track_for_every_block_in_its_span() {
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 200);
 
@@ -1294,9 +1428,73 @@ mod tests {
     }
 
     #[test]
+    fn a_long_clip_is_made_of_the_drive_and_memory_alike() {
+        crate::com::start_media_foundation();
+        let library = std::env::temp_dir().join(format!("echo-long-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&library);
+        let folder = Folder::make(&library).unwrap();
+        // 50 s, of which memory holds 33.
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 50 * SECOND, Some(&folder)).unwrap();
+        drop(folder);
+        // Every sample says which block and which source it is of.
+        let said = |block: i64, source: usize| block as i16 + 5000 * source as i16;
+        for block in 0..3000 {
+            let sound: Vec<[i16; BLOCK]> =
+                (0..2).map(|source| [said(block, source); BLOCK]).collect();
+            tracks.keep(&sound, block * FRAME as i64);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+
+        let blocks = tracks.blocks(i64::MIN, i64::MAX);
+        // From the newest block a full 50 s (2343.75 blocks) back, to the last.
+        let first = 3000 - 2345;
+        let positions: Vec<i64> = blocks.iter().map(|block| block.time).collect();
+        assert_eq!(
+            positions,
+            (first..3000)
+                .map(|block| block * FRAME as i64)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(blocks[0].payload, Held::Disk(_)),
+            "the oldest is on the drive"
+        );
+        assert!(matches!(blocks.last().unwrap().payload, Held::Memory(_)));
+        let stretch = Stretch::read(&blocks, 2).unwrap();
+        for (index, block) in (first..3000).enumerate() {
+            for (source, sound) in stretch.sound.iter().enumerate() {
+                assert!(
+                    sound[index * BLOCK..(index + 1) * BLOCK]
+                        .iter()
+                        .all(|sample| *sample == said(block, source)),
+                    "block {block} of source {source}"
+                );
+            }
+        }
+
+        // Its tracks have a frame for every block, across the stretches they are made of.
+        let clip = tracks.between(
+            time_of(first * FRAME as i64),
+            time_of(3000 * FRAME as i64),
+            Duration::ZERO,
+        );
+        assert_eq!(clip.len(), 3);
+        for track in &clip {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(first..3000));
+        }
+        drop((blocks, clip, tracks));
+        assert!(
+            !library.join(crate::spill::FOLDER).exists(),
+            "nothing is left on the drive"
+        );
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
     fn a_sessions_file_is_given_every_frame_once_from_the_last_moments_on() {
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 300);
         assert!(tracks.kept.lock().unwrap().live.is_none());
@@ -1340,7 +1538,7 @@ mod tests {
         let blocks = (window / FRAME_TIME) as usize + 1;
 
         let (start, start_set) = (private(), working_set());
-        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window).unwrap();
+        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window, None).unwrap();
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 2 * blocks);
         let (kept, kept_set) = (private(), working_set());
@@ -1407,7 +1605,7 @@ mod tests {
             ..config::Audio::default()
         };
         let origin = clock::now();
-        let audio = Audio::start(&settings, None, origin, 5 * SECOND)
+        let audio = Audio::start(&settings, None, origin, 5 * SECOND, None)
             .unwrap()
             .expect("the PC's sound is on");
         println!("recording {}", audio.describe());
@@ -1473,7 +1671,7 @@ mod tests {
         // In the clip's last block, whose frame the encoder gives only when asked to finish.
         const DISCORD_CLICK: i64 = 190 * FRAME as i64 - 500;
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, 10 * SECOND).unwrap();
+        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, 10 * SECOND, None).unwrap();
         for block in 0..200 {
             let position = block * FRAME as i64;
             let mut sound = vec![[0i16; BLOCK]; 3];
@@ -1491,7 +1689,7 @@ mod tests {
             .iter()
             .map(|track| crate::clip::Stream {
                 media: &track.stream.0,
-                frames: &track.frames,
+                frames: crate::clip::Frames::Kept(&track.frames),
                 last_duration: FRAME_TIME,
             })
             .collect();

@@ -5,7 +5,8 @@ use std::path::Path;
 
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaBuffer, IMFMediaBuffer_Impl, IMFMediaType, IMFSample, MFCreateSample,
+    IMFMediaBuffer, IMFMediaBuffer_Impl, IMFMediaType, IMFSample, IMFSinkWriter,
+    MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_STATISTICS, MFCreateSample,
     MFSampleExtension_CleanPoint,
 };
 use windows::core::{Result, implement};
@@ -15,14 +16,54 @@ use echo_core::writer::{add_copied, mp4_writer};
 use echo_core::{mp4, tracks};
 
 use crate::buffer::{Bytes, Frame};
+use crate::spill::Held;
 
 /// One track of a clip: the picture, or one of the sound tracks.
 pub struct Stream<'a> {
     /// The encoder's output type, which carries the headers the file needs.
     pub media: &'a IMFMediaType,
-    pub frames: &'a [Frame<Bytes>],
+    pub frames: Frames<'a>,
     /// How long the final frame lasts, which no later frame can tell us.
     pub last_duration: i64,
+}
+
+/// A track's frames: in memory, or the replay buffer's, some of which may be on the drive
+/// and are read as they are written.
+#[derive(Clone, Copy)]
+pub enum Frames<'a> {
+    Kept(&'a [Frame<Bytes>]),
+    Held(&'a [Frame<Held>]),
+}
+
+impl Frames<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Kept(frames) => frames.len(),
+            Self::Held(frames) => frames.len(),
+        }
+    }
+
+    fn time(self, index: usize) -> i64 {
+        match self {
+            Self::Kept(frames) => frames[index].time,
+            Self::Held(frames) => frames[index].time,
+        }
+    }
+
+    /// The frame at `index` with its bytes, read from the drive if it is there.
+    fn frame(self, index: usize) -> Result<Frame<Bytes>> {
+        match self {
+            Self::Kept(frames) => Ok(frames[index].clone()),
+            Self::Held(frames) => {
+                let frame = &frames[index];
+                Ok(Frame {
+                    time: frame.time,
+                    keyframe: frame.keyframe,
+                    payload: frame.payload.bytes().map_err(windows::core::Error::from)?,
+                })
+            }
+        }
+    }
 }
 
 /// A buffered frame's bytes as Media Foundation reads them, without a copy: the replay
@@ -93,6 +134,26 @@ pub fn stamped(frame: &Frame<Bytes>, time: i64, duration: i64) -> Result<IMFSamp
     }
 }
 
+/// The most bytes a file's writer is let hold waiting to be written.
+const QUEUED_MOST: u32 = 64 << 20;
+
+/// Waits while `writer` has more than [`QUEUED_MOST`] waiting to be written. It takes
+/// frames as fast as it is given them and writes them when it can, which for frames read
+/// from the drive, each of them memory of its own, held a clip of five minutes at once.
+fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
+    loop {
+        let mut statistics = MF_SINK_WRITER_STATISTICS {
+            cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+            ..Default::default()
+        };
+        unsafe { writer.GetStatistics(MF_SINK_WRITER_ALL_STREAMS.0, &mut statistics)? };
+        if statistics.dwByteCountQueued <= QUEUED_MOST {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
 /// the recorder's clock that becomes zero in the file. `held` is what each sound track
 /// holds (`echo_core::tracks`), written into the file; nothing for a file not to say it.
@@ -108,10 +169,8 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Re
         .iter()
         .enumerate()
         .flat_map(|(stream, each)| {
-            each.frames
-                .iter()
-                .enumerate()
-                .map(move |(position, frame)| (frame.time, stream, position))
+            (0..each.frames.len())
+                .map(move |position| (each.frames.time(position), stream, position))
         })
         .collect();
     order.sort_unstable();
@@ -126,11 +185,16 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Re
 
         for (_, stream, position) in order {
             let frames = streams[stream].frames;
-            let frame = &frames[position];
-            let duration = frames
-                .get(position + 1)
-                .map_or(streams[stream].last_duration, |next| next.time - frame.time);
-            let sample = stamped(frame, frame.time - start, duration)?;
+            if matches!(frames, Frames::Held(_)) {
+                keep_up(&writer)?;
+            }
+            let frame = frames.frame(position)?;
+            let duration = if position + 1 < frames.len() {
+                frames.time(position + 1) - frame.time
+            } else {
+                streams[stream].last_duration
+            };
+            let sample = stamped(&frame, frame.time - start, duration)?;
             writer.WriteSample(indexes[stream], &sample)?;
         }
         writer.Finalize()
