@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use replay_core::config::Config;
 use replay_core::control::{AskedAt, VIEWER_ASKED};
@@ -19,7 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// The openings the log keeps: the newest.
 const KEPT: usize = 50;
-/// How long after the window is first shown the line is written.
+/// The step that comes last, or with the first frame: the clips being listed
+/// (`Gallery::show`). The line is written when it is reached.
+const LAST_STEP: &str = "clips";
+/// How long after the window is first shown the line is written without that step.
 const LATER_STEPS: Duration = Duration::from_millis(1500);
 /// Microseconds from 1601, where Windows counts from, to 1970.
 const TO_1970: u64 = 11_644_473_600_000_000;
@@ -62,8 +65,8 @@ fn log_path() -> PathBuf {
     Config::path().with_file_name("opening.log")
 }
 
-/// Writes this opening's line, off the thread that calls it and a moment later, so the
-/// steps that come after the window is first shown (the clips being listed) are in it.
+/// Writes this opening's line, off the thread that calls it, once the step that can come
+/// after the window is first shown (the clips being listed) has been reached.
 /// `in_front` is whether the window was in front when it was first shown, and `recorder`
 /// whether one was running when the viewer started.
 pub fn write(in_front: bool, recorder: bool) {
@@ -77,8 +80,17 @@ pub fn write(in_front: bool, recorder: bool) {
     let _ = std::thread::Builder::new()
         .name("opening".into())
         .spawn(move || {
-            std::thread::sleep(LATER_STEPS);
-            let steps = STEPS.lock().map(|steps| steps.clone()).unwrap_or_default();
+            // A window closed before the line is written leaves none, so it waits no
+            // longer than the last step takes.
+            let began = Instant::now();
+            let steps = loop {
+                let steps = STEPS.lock().map(|steps| steps.clone()).unwrap_or_default();
+                let all = steps.iter().any(|(step, _)| *step == LAST_STEP);
+                if all || began.elapsed() >= LATER_STEPS {
+                    break steps;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
             let line = line(&when, asked, made, &steps, in_front, recorder);
             if let Err(e) = keep(&log_path(), &line) {
                 eprintln!("how long opening took was not written: {e}");
