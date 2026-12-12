@@ -245,7 +245,10 @@ mod tests {
 
     #[test]
     fn a_volume_kept_in_a_file_is_read_from_it() {
-        let folder = std::env::temp_dir().join("replay-volume-test");
+        // A folder of this run's own: two runs of the tests at once would otherwise
+        // write and delete each other's file.
+        let folder =
+            std::env::temp_dir().join(format!("replay-volume-test-{}", std::process::id()));
         let file = folder.join("volume.txt");
         let _ = fs::remove_dir_all(&folder);
         // No file yet: full volume.
