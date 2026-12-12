@@ -289,7 +289,8 @@ impl Player {
             cx.drop_image(picture, Some(window));
         }
         // Read each time: the file may be another, compressed since or a cut of this one.
-        self.compressed = echo_core::mp4::about(&self.clip.path).compressed;
+        let about = echo_core::mp4::about(&self.clip.path);
+        self.compressed = about.compressed;
         // And a cut saved over the file has only the bookmarks still in it.
         self.bookmarks = echo_core::mp4::bookmarks(&self.clip.path)
             .iter()
@@ -298,7 +299,7 @@ impl Player {
         // Started here, not when the engine has loaded the clip: the file says how long
         // it is at once. The bar has not been drawn the first time, so its width is
         // taken from the window's; it only decides which pictures are made first.
-        if let Some(length) = echo_core::mp4::duration(&self.clip.path) {
+        if let Some(length) = about.duration {
             let drawn = f32::from(self.track.get().size.width);
             let width = if drawn > 0. {
                 drawn
@@ -447,12 +448,32 @@ impl Player {
             return None;
         }
         self.said = muted;
+        self.release_file();
+        Some((self.clip.path.clone(), muted))
+    }
+
+    /// Lets go of the clip's file: it cannot be written, moved or replaced while it is
+    /// held open to play, or while pictures are being made of it.
+    fn release_file(&mut self) {
         if let Some(video) = self.video.take() {
             video.close();
         }
         self.making = None;
         self.playing = false;
-        Some((self.clip.path.clone(), muted))
+    }
+
+    /// Stands still while the clip is saved or compressed, letting go of its file if
+    /// that is to replace it.
+    fn stand_still(&mut self, let_go: bool) {
+        if let Some(video) = &self.video {
+            video.pause();
+        }
+        if let_go {
+            self.release_file();
+        }
+        self.playing = false;
+        self.saving = true;
+        self.problem = None;
     }
 
     /// Has the engine play that, once the clip is loaded. A window opened to be looked at
@@ -698,13 +719,7 @@ impl Player {
         if self.busy() {
             return;
         }
-        // The clip cannot be moved while it is held open to play, or while pictures are
-        // being made of it.
-        if let Some(video) = self.video.take() {
-            video.close();
-        }
-        self.making = None;
-        self.playing = false;
+        self.release_file();
         self.deleting = true;
         self.problem = None;
         let clip = self.clip.path.clone();
@@ -832,21 +847,7 @@ impl Player {
         }
         let start = Duration::from_secs_f64(self.start);
         let end = Duration::from_secs_f64(self.end);
-        if let Some(video) = &self.video {
-            video.pause();
-            // The clip cannot be replaced while it is held open to play.
-            if over {
-                video.close();
-            }
-        }
-        if over {
-            self.video = None;
-            // Nor while pictures are still being made of it.
-            self.making = None;
-        }
-        self.playing = false;
-        self.saving = true;
-        self.problem = None;
+        self.stand_still(over);
         let clip = self.clip.clone();
         let library = self.library.clone();
         // The cut is muted as the clip is here.
@@ -876,20 +877,8 @@ impl Player {
     /// the clip is then let go of as for a Save, since it cannot be replaced while it is
     /// held open to play or pictures are being made of it.
     pub fn compressing_began(&mut self, let_go: bool, cx: &mut Context<Self>) {
-        if let Some(video) = &self.video {
-            video.pause();
-            if let_go {
-                video.close();
-            }
-        }
-        if let_go {
-            self.video = None;
-            self.making = None;
-        }
-        self.playing = false;
-        self.saving = true;
+        self.stand_still(let_go);
         self.compressing = true;
-        self.problem = None;
         cx.notify();
     }
 
