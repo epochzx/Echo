@@ -325,7 +325,8 @@ mod tests {
     }
 
     /// The mouse registered for on the real window, and taken off again: nothing is sent,
-    /// and nothing heard meanwhile is kept.
+    /// and nothing heard meanwhile is kept. ⚠️ It shares the listeners and the window with
+    /// the ignored test below: run together (`--include-ignored`), the two disturb each other.
     #[test]
     fn the_mouse_is_registered_for_only_while_a_hotkey_is_on_it() {
         let registered = || {
