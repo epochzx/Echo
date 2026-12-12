@@ -55,11 +55,14 @@ pub struct Video {
     window: HWND,
     /// Where the window was last put: left, top, width, height.
     placed: Cell<(i32, i32, i32, i32)>,
-    /// The part of the parent window the picture is left out of, if any: left, top,
-    /// right, bottom.
-    hole: Cell<Option<(i32, i32, i32, i32)>>,
+    /// The part of the parent window the picture is left out of, if any.
+    hole: Cell<Option<Hole>>,
     closed: Cell<bool>,
 }
+
+/// A part of the parent window: left, top, right and bottom in the screen's own pixels,
+/// and how round its corners are in them.
+pub type Hole = ((i32, i32, i32, i32), i32);
 
 #[implement(IMFMediaEngineNotify)]
 struct Notify(UnboundedSender<Happened>);
@@ -187,28 +190,39 @@ impl Video {
     }
 
     /// Leaves the picture out of one part of the parent window (left, top, right and
-    /// bottom, in the screen's own pixels), so that what the viewer draws there shows
-    /// through: a menu that hangs over the picture. `None` makes the picture whole again.
-    /// The picture goes on showing everywhere else.
-    pub fn cut(&self, hole: Option<(i32, i32, i32, i32)>) {
+    /// bottom, in the screen's own pixels, and how round its corners are in them), so that
+    /// what the viewer draws there shows through: a menu that hangs over the picture, with
+    /// the clip showing round its corners. `None` makes the picture whole again. The
+    /// picture goes on showing everywhere else.
+    pub fn cut(&self, hole: Option<Hole>) {
         if self.hole.replace(hole) != hole {
             self.shape();
         }
     }
 
-    /// Gives the picture's window its shape: all of it, or all but the hole.
+    /// Gives the picture's window its shape: all of it, or all but the hole. The hole is
+    /// rounded where it lies whole and then cut off at the picture's edges, so a corner of
+    /// it is round only where it is the hole's own.
     fn shape(&self) {
         let placed = self.placed.get();
-        let hole = self.hole.get().and_then(|hole| hole_in(placed, hole));
+        let hole = self
+            .hole
+            .get()
+            .filter(|&(hole, _)| hole_in(placed, hole).is_some());
         unsafe {
-            let Some((left, top, right, bottom)) = hole else {
+            let Some(((left, top, right, bottom), corner)) = hole else {
                 let _ = SetWindowRgn(self.window, None, true);
                 return;
             };
             let shape = CreateRectRgn(0, 0, placed.2, placed.3);
-            let out = CreateRectRgn(left, top, right, bottom);
-            CombineRgn(Some(shape), Some(shape), Some(out), RGN_DIFF);
-            let _ = DeleteObject(out.into());
+            let (x, y) = (placed.0, placed.1);
+            for (left, top, right, bottom) in
+                rounded((left - x, top - y, right - x, bottom - y), corner)
+            {
+                let out = CreateRectRgn(left, top, right, bottom);
+                CombineRgn(Some(shape), Some(shape), Some(out), RGN_DIFF);
+                let _ = DeleteObject(out.into());
+            }
             // Windows keeps a shape it has taken; one it refused is still ours.
             if SetWindowRgn(self.window, Some(shape), true) == 0 {
                 let _ = DeleteObject(shape.into());
@@ -371,6 +385,29 @@ fn hole_in(
     (cut.0 < cut.2 && cut.1 < cut.3).then_some(cut)
 }
 
+/// A hole (left, top, right and bottom) with its corners rounded `corner` pixels, as the
+/// rows a window's shape is made of: its middle whole, and each row of its rounded top
+/// and bottom alone. A pixel is in it when its centre is. A window's shape has no
+/// shading, so the corner is a staircase where GPUI's are smooth.
+fn rounded(hole: (i32, i32, i32, i32), corner: i32) -> Vec<(i32, i32, i32, i32)> {
+    let (left, top, right, bottom) = hole;
+    let corner = corner
+        .min((right - left) / 2)
+        .min((bottom - top) / 2)
+        .max(0);
+    let mut rows = vec![(left, top + corner, right, bottom - corner)];
+    let round = corner as f32;
+    for row in 0..corner {
+        let up = round - (row as f32 + 0.5);
+        let inset = (round - (round * round - up * up).sqrt() - 0.5)
+            .ceil()
+            .max(0.) as i32;
+        rows.push((left + inset, top + row, right - inset, top + row + 1));
+        rows.push((left + inset, bottom - row - 1, right - inset, bottom - row));
+    }
+    rows
+}
+
 /// The window the engine paints in, inside `parent`, with no size yet. It paints nothing
 /// of its own: the viewer draws the black around and under it.
 unsafe fn picture_window(parent: HWND) -> Result<HWND> {
@@ -477,6 +514,30 @@ mod tests {
         assert_eq!(hole_in(placed, (300, 0, 500, 50)), None);
         // A picture not yet placed has no size.
         assert_eq!(hole_in((0, 0, 0, 0), (300, 100, 500, 200)), None);
+    }
+
+    #[test]
+    fn a_hole_has_round_corners() {
+        // Square corners: the hole whole.
+        assert_eq!(rounded((10, 20, 110, 70), 0), vec![(10, 20, 110, 70)]);
+        // Corners of 8: the middle whole, then the rounded rows in pairs, top and bottom.
+        let rows = rounded((10, 20, 110, 70), 8);
+        assert_eq!(rows[0], (10, 28, 110, 62));
+        assert_eq!(rows.len(), 1 + 2 * 8);
+        // Every row of the hole once, and none outside it.
+        let mut tops: Vec<_> = rows.iter().flat_map(|row| row.1..row.3).collect();
+        tops.sort_unstable();
+        assert_eq!(tops, (20..70).collect::<Vec<_>>());
+        let insets: Vec<_> = rows[1..].chunks(2).map(|pair| pair[0].0 - 10).collect();
+        // The top and bottom alike, each row the same in from both sides.
+        for pair in rows[1..].chunks(2) {
+            assert_eq!((pair[0].0, pair[0].2), (pair[1].0, pair[1].2));
+            assert_eq!(pair[0].0 - 10, 110 - pair[0].2);
+        }
+        // Farthest in at the edge, and none in at the row next to the middle.
+        assert_eq!(insets, vec![5, 3, 2, 1, 1, 0, 0, 0]);
+        // A corner rounder than half the hole is half of it.
+        assert_eq!(rounded((0, 0, 20, 10), 100)[0], (0, 5, 20, 5));
     }
 
     /// Changes which sound track plays while a clip plays, and prints what the engine

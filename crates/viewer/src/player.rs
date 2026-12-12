@@ -1774,6 +1774,11 @@ pub fn own_window(window: &Window) -> Option<HWND> {
     }
 }
 
+/// How round a list box's corners are (`rounded_md`), and a box's (`rounded_lg`): a hole
+/// cut for one is as round, so the clip shows round its corners.
+const LIST_CORNER: f32 = 6.;
+const BOX_CORNER: f32 = 8.;
+
 /// Laid over a list that hangs over the picture, the size of the list. The picture is a
 /// window over this one, so the list shows only through a hole cut in it: where the list
 /// has come to lie.
@@ -1781,7 +1786,7 @@ fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
             if let Some(video) = &video {
-                video.cut(Some(in_pixels(bounds, window.scale_factor())));
+                video.cut(Some(in_pixels(bounds, LIST_CORNER, window.scale_factor())));
             }
         },
         |_, _, _, _| {},
@@ -1803,7 +1808,7 @@ pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
                 .and_then(|player| player.upgrade())
                 .and_then(|player| player.read(cx).video.clone());
             if let Some(video) = video {
-                video.cut(Some(in_pixels(bounds, window.scale_factor())));
+                video.cut(Some(in_pixels(bounds, BOX_CORNER, window.scale_factor())));
             }
         },
         |_, _, _, _| {},
@@ -1814,14 +1819,18 @@ pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
     .size_full()
 }
 
-/// A box drawn in the window as left, top, right and bottom in the screen's own pixels,
-/// taking in every pixel the box touches.
-fn in_pixels(space: Bounds<Pixels>, scale: f32) -> (i32, i32, i32, i32) {
+/// A box drawn in the window with corners `corner` round as left, top, right and bottom
+/// in the screen's own pixels, taking in every pixel the box touches, and its corners in
+/// them.
+fn in_pixels(space: Bounds<Pixels>, corner: f32, scale: f32) -> crate::video::Hole {
     (
-        (f32::from(space.left()) * scale).floor() as i32,
-        (f32::from(space.top()) * scale).floor() as i32,
-        (f32::from(space.right()) * scale).ceil() as i32,
-        (f32::from(space.bottom()) * scale).ceil() as i32,
+        (
+            (f32::from(space.left()) * scale).floor() as i32,
+            (f32::from(space.top()) * scale).floor() as i32,
+            (f32::from(space.right()) * scale).ceil() as i32,
+            (f32::from(space.bottom()) * scale).ceil() as i32,
+        ),
+        (corner * scale).round() as i32,
     )
 }
 
@@ -1990,9 +1999,10 @@ mod tests {
     #[test]
     fn a_box_in_the_screens_pixels_takes_in_every_pixel_it_touches() {
         let space = Bounds::new(point(px(10.), px(20.)), size(px(210.), px(106.)));
-        assert_eq!(in_pixels(space, 1.), (10, 20, 220, 126));
-        // At 125% its edges fall inside pixels: 12.5 to 275, 25 to 157.5.
-        assert_eq!(in_pixels(space, 1.25), (12, 25, 275, 158));
+        assert_eq!(in_pixels(space, 8., 1.), ((10, 20, 220, 126), 8));
+        // At 125% its edges fall inside pixels: 12.5 to 275, 25 to 157.5. Its corners
+        // are rounded to whole ones.
+        assert_eq!(in_pixels(space, 6., 1.25), ((12, 25, 275, 158), 8));
     }
 
     #[test]
