@@ -1542,7 +1542,7 @@ mod tests {
         assert!(!is_key(down, "alt"));
         assert!(!is_key(down, "backspace"));
         // Kept down, it is the same keys with the mark after them.
-        assert_eq!(down.held().to_string(), "Alt+F7 (hold)");
+        assert_eq!(down.held().to_string(), "Alt+F7 (Hold)");
     }
 
     #[test]

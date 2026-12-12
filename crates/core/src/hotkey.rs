@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 pub const HOLD: Duration = Duration::from_secs(2);
 
 /// How a key that is held is marked, after its name.
-const HELD: &str = "(hold)";
+const HELD: &str = "(Hold)";
 
 /// A key with the modifiers that must be held, written like `F7` or `Ctrl+Shift+C`, or
-/// `F7 (hold)` for one that acts only once it has been kept down for `HOLD`.
+/// `F7 (Hold)` for one that acts only once it has been kept down for `HOLD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Hotkey {
@@ -122,7 +122,7 @@ impl Hotkey {
         Ok(hotkey)
     }
 
-    /// The keys alone, as written for one that is pressed: `F7` for `F7 (hold)`.
+    /// The keys alone, as written for one that is pressed: `F7` for `F7 (Hold)`.
     pub fn keys(self) -> Self {
         Self {
             hold: false,
@@ -293,8 +293,8 @@ mod tests {
             "Shift+Win+PageUp",
             "Numpad5",
             "Alt+9",
-            "F7 (hold)",
-            "Ctrl+Alt+F10 (hold)",
+            "F7 (Hold)",
+            "Ctrl+Alt+F10 (Hold)",
         ] {
             assert_eq!(Hotkey::parse(text).unwrap().to_string(), text);
         }
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_held_key_is_the_key_with_a_mark_after_it() {
-        let held = Hotkey::parse("Alt+F7 (hold)").unwrap();
+        let held = Hotkey::parse("Alt+F7 (Hold)").unwrap();
         assert!(held.hold && held.alt);
         assert_eq!(held.key, F7);
         let pressed = Hotkey::parse("Alt+F7").unwrap();
@@ -311,13 +311,13 @@ mod tests {
         assert!(held.same_keys(pressed) && pressed.same_keys(held));
         assert_eq!(held.keys(), pressed);
         assert_eq!(pressed.held(), held);
-        assert!(!held.same_keys(Hotkey::parse("F7 (hold)").unwrap()));
+        assert!(!held.same_keys(Hotkey::parse("F7 (Hold)").unwrap()));
         // However it is spaced and cased, and only at the end.
-        for text in ["alt+f7(HOLD)", " Alt + F7  (Hold) "] {
+        for text in ["alt+f7(HOLD)", " Alt + F7  (Hold) ", "Alt+F7 (hold)"] {
             assert_eq!(Hotkey::parse(text).unwrap(), held);
         }
-        assert!(Hotkey::parse("(hold)").is_err());
-        assert!(Hotkey::parse("(hold) F7").is_err());
+        assert!(Hotkey::parse("(Hold)").is_err());
+        assert!(Hotkey::parse("(Hold) F7").is_err());
         assert!(Hotkey::parse("F7 (held)").is_err());
     }
 
@@ -360,7 +360,7 @@ mod tests {
     fn a_held_key_fires_once_it_has_been_down_long_enough() {
         let start = Instant::now();
         let short = HOLD - Duration::from_millis(1);
-        let mut tracker = Tracker::new(Hotkey::parse("F7 (hold)").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
         assert!(
             !tracker.key(F7, true, start),
             "the press alone does nothing"
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn a_held_key_let_go_early_does_nothing() {
         let start = Instant::now();
-        let mut tracker = Tracker::new(Hotkey::parse("F7 (hold)").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
         tracker.key(F7, true, start);
         tracker.key(F7, false, start + Duration::from_millis(300));
         assert_eq!(tracker.due(), None);
@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn a_held_key_needs_its_modifiers_all_the_way() {
         let start = Instant::now();
-        let mut plain = Tracker::new(Hotkey::parse("F7 (hold)").unwrap());
+        let mut plain = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
         plain.key(F7, true, start);
         plain.key(SHIFT, true, start + Duration::from_secs(1));
         assert_eq!(plain.due(), None, "a modifier joined");
@@ -411,7 +411,7 @@ mod tests {
             "and leaving does not bring it back"
         );
 
-        let mut combo = Tracker::new(Hotkey::parse("Alt+F7 (hold)").unwrap());
+        let mut combo = Tracker::new(Hotkey::parse("Alt+F7 (Hold)").unwrap());
         combo.key(F7, true, start);
         assert_eq!(combo.due(), None, "modifier missing");
         combo.key(ALT, true, start);
@@ -435,10 +435,10 @@ mod tests {
         assert!(tracker.key(F7, true, now));
         // The same for one that is held, and a wait under way ends with the old key.
         tracker.key(F7, false, now);
-        tracker.rebind(Hotkey::parse("F7 (hold)").unwrap());
+        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap());
         tracker.key(F7, true, now);
         assert!(tracker.due().is_some());
-        tracker.rebind(Hotkey::parse("F7 (hold)").unwrap());
+        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap());
         assert_eq!(tracker.due(), None);
         assert!(!tracker.key(F7, true, now));
         assert_eq!(tracker.due(), None);

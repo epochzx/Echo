@@ -2,7 +2,7 @@
 //! on a hidden window, which Windows delivers to it alongside the foreground app: the key
 //! still reaches the game and any other program listening for it, and nothing is hooked.
 //!
-//! A hotkey that is held (`F7 (hold)`) is heard by a timer on the same window, started as
+//! A hotkey that is held (`F7 (Hold)`) is heard by a timer on the same window, started as
 //! its keys go down and stopped as they are let go: a key that is down sends nothing
 //! dependable in between, as its repeating stops when another key is pressed.
 
@@ -253,7 +253,7 @@ mod tests {
     fn a_key_held_sets_its_event_once_and_one_let_go_early_does_not() {
         let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
         let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
-        let held = Hotkey::parse("F24 (hold)").unwrap();
+        let held = Hotkey::parse("F24 (Hold)").unwrap();
         listen(&[(Some(held), event)]).unwrap();
         let short = HOLD - Duration::from_millis(300);
         let over = Duration::from_millis(600);
@@ -279,7 +279,7 @@ mod tests {
 
         // Set as another key while it is down: the hold ends with the key it was of.
         heard(F24, true);
-        rebind(&[Some(Hotkey::parse("F23 (hold)").unwrap())]);
+        rebind(&[Some(Hotkey::parse("F23 (Hold)").unwrap())]);
         run_messages(HOLD + over);
         assert!(!set(), "no longer the key");
         unsafe { CloseHandle(event) }.unwrap();
