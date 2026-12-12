@@ -1530,12 +1530,16 @@ impl Render for Gallery {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .flex()
+                    .flex_col()
                     .child(
                         list(
                             self.list.clone(),
                             cx.processor(|this, index: usize, _window, cx| this.row(index, cx)),
                         )
-                        .size_full(),
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
                     )
                     .when_some(bar, |area, bar| {
                         let offset = bar.offset;

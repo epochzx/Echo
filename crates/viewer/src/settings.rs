@@ -1255,12 +1255,22 @@ impl Render for Settings {
         {
             window.request_animation_frame();
         }
-        // The bar is worked out from where the page was last laid out: one not laid out yet
-        // has nothing to show it by, so it is drawn again next frame.
-        if self.scroll.bounds().size.height <= px(0.) {
-            window.request_animation_frame();
-        }
+        // The bar is worked out from where the page was last laid out. Laying it out can
+        // move it after that (the first frame, a jump from the sidebar, which GPUI makes
+        // then, a resize): `moved` sees it and has the page drawn again.
         let bar = self.scrollbar();
+        let drawn = page_place(&self.scroll);
+        let handle = self.scroll.clone();
+        let moved = canvas(
+            move |_, window, _| {
+                if page_place(&handle) != drawn {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         div()
             .relative()
             .size_full()
@@ -1443,6 +1453,8 @@ impl Render for Settings {
                     // The page's foot: the air under the last section.
                     .child(div().h_6()),
             )
+            // After the scrolling box, so it is laid out by the time this looks.
+            .child(moved)
             // Over the page's right edge, which is the window's, from the first card's top
             // down: outside the scrolling box, so it neither scrolls away nor counts among
             // its boxes.
@@ -1637,6 +1649,15 @@ fn warning(what: impl Into<SharedString>) -> gpui::Div {
             .border_color(theme::problem())
             .text_sm()
             .child(what.into()),
+    )
+}
+
+/// How tall the scrolling page is, how far down and how far it can go, as last laid out.
+fn page_place(scroll: &ScrollHandle) -> (Pixels, Pixels, Pixels) {
+    (
+        scroll.bounds().size.height,
+        scroll.offset().y,
+        scroll.max_offset().y,
     )
 }
 
