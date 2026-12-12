@@ -84,8 +84,8 @@ pub fn is_window_of(window: isize, process: u32) -> bool {
 /// by process id, which needs no handle to the process.
 ///
 /// ⚠️ No sign that the process is running: Windows goes on answering for one that has
-/// ended for as long as anything holds on to it, which a launcher, a shop or another
-/// clipper does for hours. [`running`] is what says so.
+/// ended for as long as anything holds on to it, which can be hours. [`running`] is
+/// what says so.
 pub fn path_of(process: u32) -> Option<PathBuf> {
     #[repr(C)]
     struct Text {
@@ -383,8 +383,7 @@ mod tests {
     }
 
     /// Prints the programs that have ended and that Windows still gives a path for, because
-    /// something holds on to them (a launcher, a shop, another clipper): why a path is no
-    /// sign that a program is running.
+    /// something holds on to them: why a path is no sign that a program is running.
     /// `cargo test -p replay-recorder ended_but_still_named -- --ignored --nocapture`.
     #[test]
     #[ignore = "prints the programs that have ended on this PC"]
