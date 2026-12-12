@@ -515,9 +515,9 @@ impl Player {
             video.pause();
             self.playing = false;
         } else {
-            // Play runs between the handles: from anywhere else it starts at the first.
-            if self.at < self.start - UNMOVED || self.at >= self.end - UNMOVED {
-                self.seek(self.start);
+            // From where the line is, on the part kept or not.
+            if let Some(start) = starts_again_at(self.at, self.start, self.end, self.length) {
+                self.seek(start);
             }
             video.play();
             self.playing = true;
@@ -525,7 +525,8 @@ impl Player {
         cx.notify();
     }
 
-    /// Follows play while it runs, and stops it at the end handle.
+    /// Follows play while it runs, and stops it at the end handle when it runs into it.
+    /// Play begun past the handle runs to the clip's end.
     fn follow(&mut self) {
         let Some(video) = &self.video else {
             return;
@@ -533,8 +534,8 @@ impl Player {
         if !self.playing || self.seek_in_flight() || self.holding.is_some() {
             return;
         }
-        self.at = video.position();
-        if self.at >= self.end {
+        let before = std::mem::replace(&mut self.at, video.position());
+        if runs_into(before, self.at, self.end) {
             video.pause();
             self.playing = false;
             // Play runs a few frames on before it hears the pause: back to the handle.
@@ -719,8 +720,7 @@ impl Player {
         if self.holding.take().is_none() {
             return;
         }
-        let was_playing = std::mem::take(&mut self.plays_on);
-        if plays_on_from(was_playing, self.at, self.start, self.end)
+        if std::mem::take(&mut self.plays_on)
             && let Some(video) = &self.video
         {
             video.play();
@@ -1373,11 +1373,18 @@ fn grip_at(x: f32, start: f32, end: f32) -> Grip {
     }
 }
 
-/// Whether a clip plays on once the line where play is has been let go at `at`: one that
-/// was playing, left inside the part kept. Outside it play has nowhere to run: past the
-/// end handle it would stop at once and go back to the handle, losing the place picked.
-fn plays_on_from(was_playing: bool, at: f64, start: f64, end: f64) -> bool {
-    was_playing && at >= start - UNMOVED && at < end - UNMOVED
+/// Where play goes back to before it starts, with the line at `at`: the start handle,
+/// when the line rests on the end handle (where play stopped, so the part kept plays
+/// again) or at the clip's end. From anywhere else, on the part kept or not, play starts
+/// where the line is.
+fn starts_again_at(at: f64, start: f64, end: f64, length: f64) -> Option<f64> {
+    ((at - end).abs() < UNMOVED || at >= length - UNMOVED).then_some(start)
+}
+
+/// Whether play has run into the end handle since it was last looked at: it was before
+/// the handle and is now on or past it. Play that was past it already goes on.
+fn runs_into(before: f64, now: f64, end: f64) -> bool {
+    before < end && now >= end
 }
 
 /// Where along the bar the part kept starts and ends, each from 0 to 1. A clip whose
@@ -1542,17 +1549,24 @@ mod tests {
     }
 
     #[test]
-    fn a_playing_clip_plays_on_from_where_its_line_is_let_go() {
-        // Handles at 5 s and 20 s.
-        assert!(plays_on_from(true, 12., 5., 20.));
-        assert!(plays_on_from(true, 5., 5., 20.));
-        // One that stood still stays still.
-        assert!(!plays_on_from(false, 12., 5., 20.));
-        // Left outside the part kept, it stays there: on or past the end handle play
-        // would stop at once, and before the start handle is what is cut off.
-        assert!(!plays_on_from(true, 20., 5., 20.));
-        assert!(!plays_on_from(true, 26., 5., 20.));
-        assert!(!plays_on_from(true, 2., 5., 20.));
+    fn play_starts_where_the_line_is_and_stops_at_the_end_handle_it_runs_into() {
+        // Handles at 5 s and 20 s of a 30 s clip. Play starts where the line is: on the
+        // part kept, before it, past it.
+        assert_eq!(starts_again_at(12., 5., 20., 30.), None);
+        assert_eq!(starts_again_at(2., 5., 20., 30.), None);
+        assert_eq!(starts_again_at(26., 5., 20., 30.), None);
+        // On the end handle, where play stopped, the part kept plays again; so it does
+        // from the clip's end, where there is nothing left to play.
+        assert_eq!(starts_again_at(20., 5., 20., 30.), Some(5.));
+        assert_eq!(starts_again_at(30., 5., 20., 30.), Some(5.));
+        assert_eq!(starts_again_at(30., 0., 30., 30.), Some(0.));
+
+        // Play stops at the end handle when it comes to it, from before the start
+        // handle too, and not when it was past it already.
+        assert!(runs_into(19.99, 20.01, 20.));
+        assert!(!runs_into(12., 12.02, 20.));
+        assert!(!runs_into(2., 2.02, 20.));
+        assert!(!runs_into(26., 26.02, 20.));
     }
 
     #[test]
