@@ -667,30 +667,55 @@ impl Gallery {
 
     fn heading(&self, day: usize, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.day_selected(day);
+        let hovered: SharedString = format!("day-{day}").into();
+        let room = px(DAY_CIRCLE + DAY_CIRCLE_GAP);
+        // Selects the whole day. It has room only once one of the day's clips is selected,
+        // or while the mouse is over the heading's words, which it moves along. The room
+        // is what changes, not whether the circle is drawn, and the mouse opens it always,
+        // so that what this box knows of the mouse is never left over from before a
+        // selection.
+        let circle = div()
+            .id(("day-circle", day))
+            .flex_none()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .w(if selected == Picked::None {
+                px(0.)
+            } else {
+                room
+            })
+            .group_hover(hovered.clone(), move |style| style.w(room))
+            .child(
+                select_circle(
+                    ("select-day", day),
+                    DAY_CIRCLE,
+                    selected == Picked::All,
+                    theme::faint(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx))),
+            );
         div()
             .w_full()
             .h(px(HEADING))
             .px(px(EDGE))
             .flex()
             .items_center()
-            .gap_2()
-            // Selects the whole day. Only there once one of the day's clips is selected.
-            .when(selected != Picked::None, |heading| {
-                heading.child(
-                    select_circle(
-                        ("select-day", day),
-                        DAY_CIRCLE,
-                        selected == Picked::All,
-                        theme::faint(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx))),
-                )
-            })
             .child(
                 div()
+                    .group(hovered)
                     .flex_none()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.days[day].label.clone()),
+                    .flex()
+                    .items_center()
+                    // A heading with no clip under it (a session being recorded) has
+                    // nothing to select.
+                    .when(self.days[day].clips > 0, |words| words.child(circle))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(self.days[day].label.clone()),
+                    ),
             )
             .into_any_element()
     }
@@ -1297,9 +1322,11 @@ fn live(game: &str, narrowed_to: Option<&str>, sort: Sort) -> Option<Live> {
     })
 }
 
-/// How wide the select circle is on a card, and the smaller one beside a heading.
+/// How wide the select circle is on a card, and the smaller one beside a heading, and the
+/// gap between that one and the heading's words.
 const CARD_CIRCLE: f32 = 22.;
 const DAY_CIRCLE: f32 = 16.;
+const DAY_CIRCLE_GAP: f32 = 8.;
 
 /// How many of some clips are selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
