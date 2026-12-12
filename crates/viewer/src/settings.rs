@@ -529,8 +529,8 @@ impl Settings {
 
     fn folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         row(
-            "Clip folder",
-            "Where clips will be saved",
+            "Capture folder",
+            "Where clips and recordings will be saved",
             div()
                 .flex()
                 .items_center()
@@ -1035,13 +1035,13 @@ impl Render for Settings {
                                                 });
                                             },
                                         )),
-                                    )),
+                                    ))
+                                    .child(self.folder_row(cx)),
                             )
                             .child(
                                 section("Clips")
                                     .child(self.hotkey_row(Key::Clip, cx))
-                                    .child(self.length_row(cx))
-                                    .child(self.folder_row(cx)),
+                                    .child(self.length_row(cx)),
                             )
                             .child(
                                 section("Recording")
