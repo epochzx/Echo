@@ -2,6 +2,13 @@
 //! clip of what just happened can be written at any moment.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// A compressed frame as it is kept and passed about: its bytes and nothing else, shared
+/// with any file being written from it. A file is given a Media Foundation sample around
+/// them, made when it is written (`clip::stamped`); kept for as long as a frame is, one
+/// measured about 0.4 KB a frame of sound more than the bytes alone.
+pub type Bytes = Arc<[u8]>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame<T> {
@@ -78,11 +85,6 @@ impl<T: Clone> ReplayBuffer<T> {
         if let Some(start) = start {
             self.frames.drain(..start);
         }
-    }
-
-    /// The time of the newest frame held.
-    pub fn newest(&self) -> Option<i64> {
-        self.frames.back().map(|frame| frame.time)
     }
 
     /// The frames a clip saved now would hold, oldest first, starting on a keyframe.

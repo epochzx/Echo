@@ -13,12 +13,12 @@ use echo_core::{config, displays};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
+use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::core::Result;
 
 use crate::aac::FRAME_TIME;
 use crate::audio::{Audio, Tracks};
-use crate::buffer::{Frame, ReplayBuffer};
+use crate::buffer::{Bytes, Frame, ReplayBuffer};
 use crate::capture::{Capture, Source};
 use crate::clip::{Stream, write_mp4};
 use crate::clock::{self, SECOND};
@@ -60,7 +60,7 @@ pub struct Recorder {
     pacer: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     encoder: Arc<Encoder>,
     audio: Option<Audio>,
-    buffer: Arc<Mutex<ReplayBuffer<Agile<IMFSample>>>>,
+    buffer: Arc<Mutex<ReplayBuffer<Bytes>>>,
     /// The file the session is being written to whole, while it is.
     file: Option<SessionFile>,
     stats: Arc<Stats>,
@@ -121,7 +121,7 @@ impl Recorder {
                 buffer
                     .lock()
                     .unwrap()
-                    .push(frame.time, frame.keyframe, frame.sample);
+                    .push(frame.time, frame.keyframe, frame.bytes);
             })?
         };
         starting.encoder = Some(Arc::clone(&encoder));
@@ -328,7 +328,7 @@ impl Drop for Starting {
 /// The picture of one clip, and where to get its sound, ready to be written to a file on
 /// any thread.
 pub struct Clip {
-    pub frames: Vec<Frame<Agile<IMFSample>>>,
+    pub frames: Vec<Frame<Bytes>>,
     stream: Agile<IMFMediaType>,
     last_duration: i64,
     sound: Option<Arc<Tracks>>,
@@ -487,7 +487,7 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use echo_core::config::{Audio, Capture, ClipTarget, Codec, PcAudio};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
         IDXGIAdapter3, IDXGIFactory1,
@@ -499,30 +499,10 @@ mod tests {
         GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount, GetThreadDescription,
         OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
     };
-    use windows::core::{BOOL, Interface};
+    use windows::core::Interface;
 
     use super::*;
     use crate::com::start_media_foundation;
-
-    /// Windows' `PROCESS_MEMORY_COUNTERS_EX`, which the bindings keep behind a feature
-    /// nothing else here needs.
-    #[repr(C)]
-    #[derive(Default)]
-    struct MemoryCounters {
-        size: u32,
-        page_faults: u32,
-        peak_working_set: usize,
-        working_set: usize,
-        quota_peak_paged_pool: usize,
-        quota_paged_pool: usize,
-        quota_peak_non_paged_pool: usize,
-        quota_non_paged_pool: usize,
-        pagefile: usize,
-        peak_pagefile: usize,
-        private: usize,
-    }
-
-    windows_core::link!("kernel32.dll" "system" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut MemoryCounters, size: u32) -> BOOL);
 
     /// What this process holds: private bytes and GPU memory in MB, and open handles.
     ///
@@ -532,20 +512,14 @@ mod tests {
     fn held(adapter: &IDXGIAdapter3) -> (f64, f64, u32) {
         const MB: f64 = 1024.0 * 1024.0;
         unsafe {
-            let process = GetCurrentProcess();
-            let mut counters = MemoryCounters::default();
-            let size = size_of::<MemoryCounters>() as u32;
-            K32GetProcessMemoryInfo(process, &mut counters, size)
-                .ok()
-                .unwrap();
             let mut gpu = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut gpu)
                 .unwrap();
             let mut handles = 0;
-            GetProcessHandleCount(process, &mut handles).unwrap();
+            GetProcessHandleCount(GetCurrentProcess(), &mut handles).unwrap();
             (
-                counters.private as f64 / MB,
+                crate::memory::private(),
                 gpu.CurrentUsage as f64 / MB,
                 handles,
             )

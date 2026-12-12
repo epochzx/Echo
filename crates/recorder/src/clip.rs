@@ -3,36 +3,87 @@
 
 use std::path::Path;
 
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, MFCreateSample, MFSampleExtension_CleanPoint,
+    IMFMediaBuffer, IMFMediaBuffer_Impl, IMFMediaType, IMFSample, MFCreateSample,
+    MFSampleExtension_CleanPoint,
 };
-use windows::core::Result;
+use windows::core::{Result, implement};
 
 use echo_core::library::unfinished;
 use echo_core::writer::{add_copied, mp4_writer};
 use echo_core::{mp4, tracks};
 
-use crate::buffer::Frame;
-use crate::com::Agile;
+use crate::buffer::{Bytes, Frame};
 
 /// One track of a clip: the picture, or one of the sound tracks.
 pub struct Stream<'a> {
     /// The encoder's output type, which carries the headers the file needs.
     pub media: &'a IMFMediaType,
-    pub frames: &'a [Frame<Agile<IMFSample>>],
+    pub frames: &'a [Frame<Bytes>],
     /// How long the final frame lasts, which no later frame can tell us.
     pub last_duration: i64,
 }
 
+/// A buffered frame's bytes as Media Foundation reads them, without a copy: the replay
+/// buffer and every file being written from it share the one allocation. A file's writer
+/// only reads a frame it is given to copy into the file as it is.
+#[implement(IMFMediaBuffer)]
+struct Shared(Bytes);
+
+impl Shared {
+    fn length(&self) -> u32 {
+        u32::try_from(self.0.len()).expect("a compressed frame is far under 4 GB")
+    }
+}
+
+impl IMFMediaBuffer_Impl for Shared_Impl {
+    fn Lock(&self, bytes: *mut *mut u8, most: *mut u32, current: *mut u32) -> Result<()> {
+        if bytes.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            *bytes = self.0.as_ptr().cast_mut();
+            if !most.is_null() {
+                *most = self.length();
+            }
+            if !current.is_null() {
+                *current = self.length();
+            }
+        }
+        Ok(())
+    }
+
+    fn Unlock(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetCurrentLength(&self) -> Result<u32> {
+        Ok(self.length())
+    }
+
+    /// The bytes are the frame, whole: there is no shorter or longer one to make of them.
+    fn SetCurrentLength(&self, length: u32) -> Result<()> {
+        if length == self.length() {
+            Ok(())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetMaxLength(&self) -> Result<u32> {
+        Ok(self.length())
+    }
+}
+
 /// A sample for a file, made from a buffered frame: at `time` in the file, lasting
-/// `duration`. The buffer still owns the original and may be writing another file from
-/// it, so the timestamps go on a copy that shares the same bytes.
-pub fn stamped(frame: &Frame<Agile<IMFSample>>, time: i64, duration: i64) -> Result<IMFSample> {
+/// `duration`. The buffer still owns the frame and may be writing another file from it,
+/// so the sample is new and only shares the bytes.
+pub fn stamped(frame: &Frame<Bytes>, time: i64, duration: i64) -> Result<IMFSample> {
     unsafe {
         let sample = MFCreateSample()?;
-        for buffer in 0..frame.payload.0.GetBufferCount()? {
-            sample.AddBuffer(&frame.payload.0.GetBufferByIndex(buffer)?)?;
-        }
+        let bytes: IMFMediaBuffer = Shared(Bytes::clone(&frame.payload)).into();
+        sample.AddBuffer(&bytes)?;
         sample.SetSampleTime(time)?;
         sample.SetSampleDuration(duration)?;
         if frame.keyframe {

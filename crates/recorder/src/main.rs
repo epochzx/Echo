@@ -14,6 +14,8 @@ mod encoder;
 mod foreground;
 mod gpu;
 mod keys;
+#[cfg(test)]
+mod memory;
 mod recorder;
 mod session;
 mod timeline;

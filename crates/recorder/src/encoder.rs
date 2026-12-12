@@ -22,6 +22,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR, Result};
 
+use crate::buffer::Bytes;
 use crate::com::{Agile, enter_apartment};
 use crate::gpu::Gpu;
 
@@ -45,7 +46,7 @@ pub struct EncoderSettings {
 /// One compressed frame.
 #[derive(Clone)]
 pub struct Encoded {
-    pub sample: Agile<IMFSample>,
+    pub bytes: Bytes,
     /// Presentation time in 100 ns units, on the clock the frames were submitted with.
     pub time: i64,
     pub keyframe: bool,
@@ -341,10 +342,18 @@ impl Encoder {
             if keyframe {
                 self.seen.fetch_max(time, Ordering::AcqRel);
             }
+            // Kept as its bytes alone, and the encoder's sample given straight back: the
+            // replay buffer holds a frame for half a minute, and holds nothing of the
+            // encoder's for it.
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let (mut from, mut length) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut from, None, Some(&mut length))?;
+            let bytes = Bytes::from(std::slice::from_raw_parts(from, length as usize));
+            buffer.Unlock()?;
             Ok(Some(Encoded {
                 time,
                 keyframe,
-                sample: Agile(sample),
+                bytes,
             }))
         }
     }

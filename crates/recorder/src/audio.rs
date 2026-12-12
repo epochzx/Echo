@@ -1,11 +1,17 @@
 //! Sound: what the PC plays, what the microphone hears and, apart, what Discord plays,
-//! compressed and kept in replay buffers beside the video.
+//! kept beside the video for the length of a clip.
 //!
-//! One thread does all of it. It reads every source, lays each on a gapless timeline (see
-//! `timeline`), and whenever every timeline has a block ready it writes the tracks: one for
-//! every way of hearing the sources together (`echo_core::tracks::layout`), all of them
-//! mixed first because most players only play a file's first track, so the viewer can
-//! mute any of them by playing another.
+//! One thread reads every source and lays each on a gapless timeline (see `timeline`).
+//! Whenever every timeline has a block ready, each source's block is kept as it is, not
+//! compressed. A file's tracks are made of those blocks when the file is: one for every
+//! way of hearing the sources together (`echo_core::tracks::layout`), all of them mixed
+//! first because most players only play a file's first track, so the viewer can mute any
+//! of them by playing another. A clip's are made as it is saved; a session's file is
+//! given its tracks block by block for as long as it is written.
+//!
+//! Windows' encoder holds 8.5 MB for every track it is making, used or not, which for
+//! seven tracks is three times what the sound itself takes uncompressed. So an encoder
+//! lives only while a file is being made with it.
 //!
 //! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
 //! and Discord's own stream beside it; both change together when Discord starts, ends or
@@ -15,6 +21,7 @@
 //! carries silence and the device is tried again every few seconds. A device chosen in the
 //! settings that cannot be used gives way to Windows' default until it is back.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -38,15 +45,18 @@ use windows::Win32::Media::Audio::{
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
-use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
+use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows::core::{HSTRING, Interface, PWSTR, Ref, Result, implement};
 
 use crate::aac::{Aac, FRAME, FRAME_TIME};
-use crate::buffer::{Frame, ReplayBuffer, Tap as FileTap};
+use crate::buffer::{Bytes, Frame, Tap as FileTap};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
-use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix};
+use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix, time_of};
 
 /// Bits a second for a track with game sound in it: the encoder's highest setting.
 const FULL_BITRATE: u32 = 192_000;
@@ -60,9 +70,19 @@ const POLL: Duration = Duration::from_millis(20);
 const DEVICE_BUFFER: i64 = SECOND / 2;
 /// How often a missing device is tried again, and a working one checked against the default.
 const RECHECK: Duration = Duration::from_secs(2);
-/// The sound buffers reach this much further back than the video's, which starts on a
+/// The sound kept reaches this much further back than the video's, which starts on a
 /// keyframe up to a keyframe interval before the clip length.
 const SLACK: i64 = 3 * SECOND;
+/// The samples in one block of one source: `FRAME` sample frames of every channel.
+const BLOCK: usize = FRAME * CHANNELS;
+/// Blocks an encoder is given before the first one a clip wants of it. A frame is made of
+/// its own block and the one before, and the encoder settles how it spends its bits over
+/// a few more, so a clip's first frame is made as it would be in the middle of a stream.
+const RUN_UP: usize = 4;
+/// How far back a session's file is given sound from when it starts, in sample frames.
+/// The file starts on a picture up to a keyframe interval old and leaves out what is
+/// from before it.
+const BACKLOG: i64 = 2 * RATE;
 
 pub struct Audio {
     tracks: Arc<Tracks>,
@@ -71,20 +91,90 @@ pub struct Audio {
     summary: String,
 }
 
-/// The sound replay buffers, one per track, in the order the tracks go in a file.
-pub struct Tracks(Vec<Track>);
+/// The sound kept for clips, source by source, and the tracks a file is given of it.
+pub struct Tracks {
+    /// The tracks, in the order they go in a file.
+    tracks: Vec<Track>,
+    /// Which sound each source is, as `echo_core::tracks` names them, in the order their
+    /// blocks are kept in.
+    sources: Vec<u8>,
+    /// The microphone's level in every track that holds it, its own too.
+    mic_gain: f32,
+    kept: Mutex<Kept>,
+}
 
 struct Track {
     stream: Agile<IMFMediaType>,
     /// The sounds the track holds, as `echo_core::tracks` writes them.
     holds: u8,
-    buffer: Mutex<ReplayBuffer<Agile<IMFSample>>>,
+    bitrate: u32,
+}
+
+/// What the sound thread keeps and whom it gives it to.
+struct Kept {
+    history: History,
+    /// The taps of a session's file that wants the sound, one for each track, until the
+    /// sound thread starts on it at its next block.
+    wanted: Option<Vec<FileTap<Bytes>>>,
+    /// The encoders making a session's file its tracks, while one is being written.
+    live: Option<Agile<Vec<Output>>>,
+    failures: u64,
+}
+
+/// One track of a session's file being made.
+struct Output {
+    encoder: Aac,
+    tap: FileTap<Bytes>,
+}
+
+/// The newest blocks of every source, uncompressed: enough for a clip.
+struct History {
+    /// The most blocks kept.
+    most: usize,
+    /// The slot the oldest block kept is in. Slots are used round and round.
+    first: usize,
+    /// The sample frame each block kept starts at, counted from the origin, oldest first.
+    /// They follow on from each other but where the clock has leapt.
+    positions: VecDeque<i64>,
+    /// Each source's blocks: `most` slots of `BLOCK` samples.
+    sound: Vec<Vec<i16>>,
+}
+
+impl History {
+    fn new(sources: usize, most: usize) -> Self {
+        Self {
+            most,
+            first: 0,
+            positions: VecDeque::with_capacity(most),
+            sound: vec![vec![0; most * BLOCK]; sources],
+        }
+    }
+
+    /// Keeps one block of every source, which starts at sample frame `position`, in
+    /// place of the oldest once full.
+    fn push(&mut self, blocks: &[[i16; BLOCK]], position: i64) {
+        if self.positions.len() == self.most {
+            self.positions.pop_front();
+            self.first = (self.first + 1) % self.most;
+        }
+        let at = (self.first + self.positions.len()) % self.most * BLOCK;
+        for (sound, block) in self.sound.iter_mut().zip(blocks) {
+            sound[at..at + BLOCK].copy_from_slice(block);
+        }
+        self.positions.push_back(position);
+    }
+
+    /// The block of `source` that is `index` blocks after the oldest kept.
+    fn block(&self, source: usize, index: usize) -> &[i16] {
+        let at = (self.first + index) % self.most * BLOCK;
+        &self.sound[source][at..at + BLOCK]
+    }
 }
 
 /// One track's share of a clip.
 pub struct TrackClip {
     pub stream: Agile<IMFMediaType>,
-    pub frames: Vec<Frame<Agile<IMFSample>>>,
+    pub frames: Vec<Frame<Bytes>>,
 }
 
 impl Audio {
@@ -151,34 +241,18 @@ impl Audio {
             [] => unreachable!("a sound is on"),
         };
 
-        let mut tracks = Vec::new();
-        let mut outputs = Vec::new();
-        for holds in tracks::layout(sounds) {
-            let bitrate = if holds & GAME != 0 {
-                FULL_BITRATE
-            } else {
-                VOICE_BITRATE
-            };
-            let encoder = Aac::new(bitrate)?;
-            tracks.push(Track {
-                stream: Agile(encoder.stream()?),
-                holds,
-                buffer: Mutex::new(ReplayBuffer::new(window + SLACK)),
-            });
-            outputs.push(Output { holds, encoder });
-        }
-
-        let tracks = Arc::new(Tracks(tracks));
+        let tracks = Arc::new(Tracks::new(
+            sources.iter().map(|source| source.sound).collect(),
+            settings.mic_volume as f32 / 100.0,
+            window + SLACK,
+        )?);
         let stop = Arc::new(AtomicBool::new(false));
         let engine = Agile(Engine {
             origin,
-            blocks: vec![[0; FRAME * CHANNELS]; sources.len()],
+            blocks: vec![[0; BLOCK]; sources.len()],
             sources,
-            outputs,
             position: 0,
-            mic_gain: settings.mic_volume as f32 / 100.0,
             tracks: Arc::clone(&tracks),
-            failures: 0,
             apart,
             discord: None,
             look_for_discord: Instant::now(),
@@ -218,83 +292,283 @@ impl Audio {
 }
 
 impl Tracks {
+    /// Keeps the sound of `sources`, each named by its sound's bit, for `window` back, and
+    /// makes files a track for every way of hearing them together, the microphone at
+    /// `mic_gain` in each.
+    fn new(sources: Vec<u8>, mic_gain: f32, window: i64) -> Result<Self> {
+        let sounds = sources.iter().fold(0, |all, sound| all | sound);
+        let mut tracks = Vec::new();
+        for holds in tracks::layout(sounds) {
+            let bitrate = if holds & GAME != 0 {
+                FULL_BITRATE
+            } else {
+                VOICE_BITRATE
+            };
+            tracks.push(Track {
+                // Every encoder at this setting says the same of its stream, so one made
+                // only to ask speaks for those that make the frames.
+                stream: Agile(Aac::new(bitrate)?.stream()?),
+                holds,
+                bitrate,
+            });
+        }
+        let most = (window / FRAME_TIME) as usize + 1;
+        Ok(Self {
+            tracks,
+            kept: Mutex::new(Kept {
+                history: History::new(sources.len(), most),
+                wanted: None,
+                live: None,
+                failures: 0,
+            }),
+            sources,
+            mic_gain,
+        })
+    }
+
     /// Each track's stream type, in the order the tracks go in a file.
     pub fn streams(&self) -> Vec<Agile<IMFMediaType>> {
-        self.0.iter().map(|track| track.stream.clone()).collect()
+        self.tracks
+            .iter()
+            .map(|track| track.stream.clone())
+            .collect()
     }
 
     /// What each track holds, in the order the tracks go in a file: the sounds' bits as
     /// `echo_core::mp4::mark_sounds` writes them.
     pub fn held(&self) -> Vec<u8> {
-        self.0.iter().map(|track| track.holds).collect()
+        self.tracks.iter().map(|track| track.holds).collect()
     }
 
-    /// Has every track's frames go to a session's file too: the ones held now, then each
-    /// as it is made. `tap` gives the tap for the track with this number, counted from 0.
-    /// The file leaves out what is from before its picture starts.
-    pub fn tap(&self, tap: impl Fn(usize) -> FileTap<Agile<IMFSample>>) {
-        for (number, track) in self.0.iter().enumerate() {
-            let mut tap = tap(number);
-            // Under the one lock, so no frame is missed and none goes twice.
-            let mut buffer = track.buffer.lock().unwrap();
-            if buffer.snapshot().iter().all(&mut tap) {
-                buffer.tap(tap);
+    /// Has every track's frames go to a session's file as they are made, from the sound
+    /// of the last moments on, in place of any file before it. `tap` gives the tap for
+    /// the track with this number, counted from 0. The file leaves out what is from
+    /// before its picture starts. The sound thread starts on it at its next block, and
+    /// lets go of it once the file has ended.
+    pub fn tap(&self, tap: impl Fn(usize) -> FileTap<Bytes>) {
+        let taps = (0..self.tracks.len()).map(tap).collect();
+        self.kept.lock().unwrap().wanted = Some(taps);
+    }
+
+    /// Keeps one block of every source, which starts at sample frame `position`, and
+    /// gives a session's file being written its tracks of it. The sound thread's.
+    fn keep(&self, blocks: &[[i16; BLOCK]], position: i64) {
+        let mut kept = self.kept.lock().unwrap();
+        let Kept {
+            history,
+            wanted,
+            live,
+            failures,
+        } = &mut *kept;
+        history.push(blocks, position);
+        let newest = history.positions.len() - 1;
+        let mut from = newest;
+        if let Some(taps) = wanted.take() {
+            // The file before it is let go of first, and its encoders with it.
+            *live = None;
+            let outputs: Result<Vec<Output>> = self
+                .tracks
+                .iter()
+                .zip(taps)
+                .map(|(track, tap)| {
+                    Ok(Output {
+                        encoder: Aac::new(track.bitrate)?,
+                        tap,
+                    })
+                })
+                .collect();
+            match outputs {
+                Ok(outputs) => {
+                    *live = Some(Agile(outputs));
+                    // Under the one lock with the blocks to come, so the file misses
+                    // none and gets none twice.
+                    from = history
+                        .positions
+                        .partition_point(|at| *at < position - BACKLOG);
+                }
+                Err(e) => eprintln!("audio: the recording gets no sound: {e}"),
+            }
+        }
+        let Some(outputs) = live else {
+            return;
+        };
+        let mut mixed = [0; BLOCK];
+        let mut open = true;
+        for index in from..=newest {
+            let sources: Vec<&[i16]> = (0..self.sources.len())
+                .map(|source| history.block(source, index))
+                .collect();
+            for (output, track) in outputs.0.iter_mut().zip(&self.tracks) {
+                let Output { encoder, tap } = output;
+                let pcm = self.mixed(track.holds, &sources, &mut mixed);
+                let encoded = encoder.encode(pcm, history.positions[index], |payload, time| {
+                    // Every frame of sound can start a file, so each counts as a keyframe.
+                    open &= tap(&Frame {
+                        time,
+                        keyframe: true,
+                        payload,
+                    });
+                });
+                if let Err(e) = encoded {
+                    *failures += 1;
+                    if failures.is_power_of_two() {
+                        eprintln!("audio: frame {failures} failed: {e}");
+                    }
+                }
+            }
+        }
+        if !open {
+            // The file has ended: the encoders hold 8.5 MB each for nothing.
+            *live = None;
+        }
+    }
+
+    /// One block of the track holding `holds`, made of each source's block: a sound
+    /// alone as it is, and the microphone at its level, alone or with others, made in
+    /// `mixed`.
+    fn mixed<'a>(
+        &self,
+        holds: u8,
+        sources: &[&'a [i16]],
+        mixed: &'a mut [i16; BLOCK],
+    ) -> &'a [i16] {
+        let mut parts = Vec::with_capacity(sources.len());
+        for (sound, block) in self.sources.iter().zip(sources) {
+            if holds & sound != 0 {
+                let level = if *sound == MIC { self.mic_gain } else { 1.0 };
+                parts.push((*block, level));
+            }
+        }
+        match parts.as_slice() {
+            [(alone, level)] if *level == 1.0 => alone,
+            _ => {
+                mix(&parts, mixed);
+                &mixed[..]
             }
         }
     }
 
-    /// Each track's frames from `start` up to `end`. Sound reaches its buffer a moment after
-    /// the picture it belongs to, so this waits up to `patience` for the buffers to get there.
+    /// Each track's frames from `start` up to `end`, made now of the sound kept. Sound
+    /// is kept a moment after the picture it belongs to, so this waits up to `patience`
+    /// for it to get there.
+    ///
+    /// The tracks are made side by side, each on a thread that gives way to anything
+    /// else wanting a processor: half a minute of seven tracks is two seconds' work.
     pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
         let deadline = Instant::now() + patience;
         while self.reach() < end && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.0
-            .iter()
-            .map(|track| TrackClip {
-                stream: track.stream.clone(),
-                frames: track
-                    .buffer
-                    .lock()
-                    .unwrap()
-                    .snapshot()
-                    .into_iter()
-                    .filter(|frame| frame.time >= start && frame.time < end)
-                    .collect(),
-            })
-            .collect()
+        // Copied out, so that the sound thread is not kept waiting while tracks are made.
+        let (positions, sound) = {
+            let kept = self.kept.lock().unwrap();
+            let history = &kept.history;
+            let wanted = history.positions.partition_point(|at| time_of(*at) < start);
+            let until = history.positions.partition_point(|at| time_of(*at) < end);
+            let from = wanted.saturating_sub(RUN_UP);
+            let positions: Vec<i64> = history.positions.range(from..until).copied().collect();
+            let sound: Vec<Vec<i16>> = (0..self.sources.len())
+                .map(|source| {
+                    let mut all = Vec::with_capacity(positions.len() * BLOCK);
+                    for index in from..until {
+                        all.extend_from_slice(history.block(source, index));
+                    }
+                    all
+                })
+                .collect();
+            (positions, sound)
+        };
+        std::thread::scope(|scope| {
+            let making: Vec<_> = self
+                .tracks
+                .iter()
+                .map(|track| {
+                    let (positions, sound) = (&positions, &sound);
+                    scope.spawn(move || {
+                        enter_apartment();
+                        give_way();
+                        self.track(track, positions, sound, start..end)
+                            .unwrap_or_else(|e| {
+                                eprintln!("audio: a track of the clip is empty: {e}");
+                                Vec::new()
+                            })
+                    })
+                })
+                .collect();
+            self.tracks
+                .iter()
+                .zip(making)
+                .map(|(track, making)| TrackClip {
+                    stream: track.stream.clone(),
+                    frames: making.join().unwrap_or_default(),
+                })
+                .collect()
+        })
     }
 
-    /// The time the buffers are filled up to. The last track is written last.
+    /// The frames of one track that start within `wanted`, made of the blocks at
+    /// `positions`: `sound` is each source's, one after another. The blocks before the
+    /// first one wanted are the encoder's run-up.
+    fn track(
+        &self,
+        track: &Track,
+        positions: &[i64],
+        sound: &[Vec<i16>],
+        wanted: std::ops::Range<i64>,
+    ) -> Result<Vec<Frame<Bytes>>> {
+        let mut encoder = Aac::new(track.bitrate)?;
+        let mut frames = Vec::with_capacity(positions.len());
+        let mut keep = |payload, time| {
+            if wanted.contains(&time) {
+                frames.push(Frame {
+                    time,
+                    keyframe: true,
+                    payload,
+                });
+            }
+        };
+        let mut mixed = [0; BLOCK];
+        for (index, position) in positions.iter().enumerate() {
+            let sources: Vec<&[i16]> = sound
+                .iter()
+                .map(|all| &all[index * BLOCK..(index + 1) * BLOCK])
+                .collect();
+            let pcm = self.mixed(track.holds, &sources, &mut mixed);
+            encoder.encode(pcm, *position, &mut keep)?;
+        }
+        // The encoder keeps its last frames back for sound that is not coming.
+        encoder.finish(&mut keep)?;
+        Ok(frames)
+    }
+
+    /// The time the sound is kept up to.
     fn reach(&self) -> i64 {
-        self.0
-            .last()
-            .and_then(|track| track.buffer.lock().unwrap().newest())
-            .map_or(i64::MIN, |time| time + FRAME_TIME)
+        let kept = self.kept.lock().unwrap();
+        kept.history
+            .positions
+            .back()
+            .map_or(i64::MIN, |at| time_of(at + FRAME as i64))
     }
 }
 
-struct Output {
-    /// The sounds the track is made of: one alone as it is, or several mixed with the
-    /// microphone at its level.
-    holds: u8,
-    encoder: Aac,
+/// Has the calling thread give way to any other that wants a processor: a game's above
+/// all. For work that is in no hurry.
+fn give_way() {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }
 
 struct Engine {
     origin: i64,
     /// Those on, in this order: the PC, the microphone, Discord.
     sources: Vec<Source>,
-    /// One block per source, taken from its timeline for the tracks to be made from.
-    blocks: Vec<[i16; FRAME * CHANNELS]>,
-    outputs: Vec<Output>,
+    /// One block per source, taken from its timeline to be kept.
+    blocks: Vec<[i16; BLOCK]>,
     /// The sample frame, counted from `origin`, that the next block starts at. Every
     /// source's timeline has been taken up to here.
     position: i64,
-    mic_gain: f32,
     tracks: Arc<Tracks>,
-    failures: u64,
     /// Discord is kept apart, and looked for.
     apart: bool,
     /// Discord's first process, while it runs.
@@ -354,42 +628,8 @@ impl Engine {
             for (source, block) in self.sources.iter_mut().zip(&mut self.blocks) {
                 source.timeline.pop(block);
             }
-            self.write_tracks();
+            self.tracks.keep(&self.blocks, self.position);
             self.position += FRAME as i64;
-        }
-    }
-
-    fn write_tracks(&mut self) {
-        let mut mixed = [0; FRAME * CHANNELS];
-        for (output, track) in self.outputs.iter_mut().zip(&self.tracks.0) {
-            let mut parts = Vec::with_capacity(self.sources.len());
-            for (source, block) in self.sources.iter().zip(&self.blocks) {
-                if output.holds & source.sound != 0 {
-                    let level = if source.sound == MIC {
-                        self.mic_gain
-                    } else {
-                        1.0
-                    };
-                    parts.push((&block[..], level));
-                }
-            }
-            // A sound alone is as it is, the microphone at full level too.
-            let pcm = if let [(alone, _)] = parts.as_slice() {
-                *alone
-            } else {
-                mix(&parts, &mut mixed);
-                &mixed[..]
-            };
-            let encoded = output.encoder.encode(pcm, self.position, |frame, time| {
-                // Every frame of sound can start a clip, so each counts as a keyframe.
-                track.buffer.lock().unwrap().push(time, true, Agile(frame));
-            });
-            if let Err(e) = encoded {
-                self.failures += 1;
-                if self.failures.is_power_of_two() {
-                    eprintln!("audio: frame {} failed: {e}", self.failures);
-                }
-            }
         }
     }
 }
@@ -954,6 +1194,306 @@ mod tests {
             ended: None,
             jumps: 0,
         }
+    }
+
+    /// Noise that is the same every run, so that every frame made of it is as big as its
+    /// bitrate lets it be.
+    struct Noise(u64);
+
+    impl Noise {
+        fn block(&mut self) -> [i16; BLOCK] {
+            let mut block = [0; BLOCK];
+            for sample in &mut block {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                *sample = (self.0 >> 48) as i16 / 4;
+            }
+            block
+        }
+    }
+
+    /// Keeps `blocks` more blocks of noise in every source, following on from `position`.
+    fn feed(tracks: &Tracks, noise: &mut Noise, position: &mut i64, blocks: usize) {
+        for _ in 0..blocks {
+            let sound: Vec<[i16; BLOCK]> = tracks.sources.iter().map(|_| noise.block()).collect();
+            tracks.keep(&sound, *position);
+            *position += FRAME as i64;
+        }
+    }
+
+    /// Taps for a file of `tracks` that note the time of every frame they are shown, by
+    /// track, and want more for as long as `open` says so.
+    fn noting(
+        seen: &Arc<Mutex<Vec<Vec<i64>>>>,
+        open: &Arc<AtomicBool>,
+    ) -> impl Fn(usize) -> FileTap<Bytes> {
+        let (seen, open) = (Arc::clone(seen), Arc::clone(open));
+        move |track| {
+            let (seen, open) = (Arc::clone(&seen), Arc::clone(&open));
+            Box::new(move |frame: &Frame<Bytes>| {
+                let mut seen = seen.lock().unwrap();
+                if seen.len() <= track {
+                    seen.resize(track + 1, Vec::new());
+                }
+                seen[track].push(frame.time);
+                open.load(Ordering::Acquire)
+            })
+        }
+    }
+
+    /// The times of the frames made of blocks `from` up to `until`.
+    fn times(blocks: std::ops::Range<i64>) -> Vec<i64> {
+        blocks.map(|block| time_of(block * FRAME as i64)).collect()
+    }
+
+    #[test]
+    fn a_clip_has_a_frame_of_every_track_for_every_block_in_its_span() {
+        crate::com::start_media_foundation();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, 200);
+
+        // From the middle of what is kept, where the encoders have a run-up, to before
+        // its end, and the frames the encoders keep back are had of them too.
+        let span = |from: i64, until: i64| {
+            tracks.between(
+                time_of(from * FRAME as i64),
+                time_of(until * FRAME as i64),
+                Duration::ZERO,
+            )
+        };
+        let clip = span(50, 150);
+        assert_eq!(clip.len(), 3);
+        for track in &clip {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(50..150));
+            assert!(track.frames.iter().all(|frame| !frame.payload.is_empty()));
+        }
+        // From the first block kept, where there is none to run up on, to the last.
+        for track in span(0, 500) {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(0..200));
+        }
+        // Only the newest are kept: 10 s is 469 blocks.
+        feed(&tracks, &mut noise, &mut position, 400);
+        for track in span(0, 1000) {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(600 - 469..600));
+        }
+    }
+
+    #[test]
+    fn a_sessions_file_is_given_every_frame_once_from_the_last_moments_on() {
+        crate::com::start_media_foundation();
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND).unwrap();
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, 300);
+        assert!(tracks.kept.lock().unwrap().live.is_none());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(true));
+        tracks.tap(noting(&seen, &open));
+        feed(&tracks, &mut noise, &mut position, 100);
+        // From 2 s before the block it started on, block 300, which is 93.75 blocks: so
+        // from block 207. The encoders keep their last two frames until more sound comes.
+        for track in seen.lock().unwrap().iter() {
+            assert_eq!(*track, times(207..398));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        // A second file takes the first one's place, and starts from its own last moments.
+        let again = Arc::new(Mutex::new(Vec::new()));
+        tracks.tap(noting(&again, &open));
+        feed(&tracks, &mut noise, &mut position, 10);
+        assert_eq!(seen.lock().unwrap()[0], times(207..398));
+        assert_eq!(again.lock().unwrap()[0], times(307..408));
+
+        // A file that has ended is let go of, and its encoders with it.
+        open.store(false, Ordering::Release);
+        feed(&tracks, &mut noise, &mut position, 1);
+        assert!(tracks.kept.lock().unwrap().live.is_none());
+        feed(&tracks, &mut noise, &mut position, 10);
+        assert_eq!(again.lock().unwrap()[0], times(307..409));
+    }
+
+    /// What a clip's sound costs to keep, and to make tracks of: the three sources and
+    /// seven tracks of the settings as they ship, given noise for twice the time kept.
+    /// No device is read and nothing is played.
+    #[test]
+    #[ignore = "keeps a minute of noise and compresses it seven times over; no device"]
+    fn what_a_clips_sound_costs() {
+        const MB: f64 = 1024.0 * 1024.0;
+        crate::com::start_media_foundation();
+        let (private, working_set) = (crate::memory::private, crate::memory::working_set);
+        let window = 30 * SECOND + SLACK;
+        let blocks = (window / FRAME_TIME) as usize + 1;
+
+        let (start, start_set) = (private(), working_set());
+        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window).unwrap();
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, 2 * blocks);
+        let (kept, kept_set) = (private(), working_set());
+
+        // A clip of the last half minute and a second more, as the key would save.
+        let end = time_of(position);
+        let began = Instant::now();
+        let clip = tracks.between(end - 31 * SECOND, end, Duration::ZERO);
+        let took = began.elapsed();
+        let frames: usize = clip.iter().map(|track| track.frames.len()).sum();
+        let bytes: usize = clip
+            .iter()
+            .flat_map(|track| &track.frames)
+            .map(|frame| frame.payload.len())
+            .sum();
+        drop(clip);
+        let saved = private();
+
+        // A session's file being written, and then ended.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(true));
+        tracks.tap(noting(&seen, &open));
+        feed(&tracks, &mut noise, &mut position, 200);
+        let recording = private();
+        open.store(false, Ordering::Release);
+        feed(&tracks, &mut noise, &mut position, 200);
+        let ended = private();
+
+        println!(
+            "{} sources kept for {} s: {:.1} MB private, {:.1} MB of working set",
+            tracks.sources.len(),
+            window / SECOND,
+            kept - start,
+            kept_set - start_set
+        );
+        println!(
+            "a clip's {} tracks took {took:?} to make: {frames} frames, {:.1} MB; {:.1} MB \
+             private once it was let go",
+            tracks.tracks.len(),
+            bytes as f64 / MB,
+            saved - start
+        );
+        println!(
+            "{:.1} MB private while a session's file is written, {:.1} MB once it has ended",
+            recording - start,
+            ended - start
+        );
+    }
+
+    /// The whole of it against the PC's own sound: what is playing is kept for a few
+    /// seconds, a clip's tracks are made of the middle of it and a session's file is
+    /// given its tracks, each with a frame for every block and none twice. Nothing is
+    /// written anywhere and nothing is listened to.
+    #[test]
+    #[ignore = "records what the PC and Discord play, not the microphone, for 4 s, and \
+                keeps none of it"]
+    fn the_pcs_sound_is_kept_and_made_into_tracks() {
+        crate::com::start_media_foundation();
+        let settings = config::Audio {
+            pc: PcAudio::All,
+            mic: false,
+            ..config::Audio::default()
+        };
+        let origin = clock::now();
+        let audio = Audio::start(&settings, None, origin, 5 * SECOND)
+            .unwrap()
+            .expect("the PC's sound is on");
+        println!("recording {}", audio.describe());
+        let tracks = audio.tracks();
+        std::thread::sleep(Duration::from_secs(3));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(true));
+        tracks.tap(noting(&seen, &open));
+        // A clip of the second before last, asked for as its picture would end: the
+        // sound of its last moment is still on its way.
+        let end = clock::now() - origin;
+        let clip = tracks.between(end - SECOND, end, Duration::from_millis(600));
+        std::thread::sleep(Duration::from_secs(1));
+        open.store(false, Ordering::Release);
+        audio.stop();
+
+        // The PC's sound with Discord kept apart: the two mixed, then each alone.
+        assert_eq!(tracks.held(), [GAME | DISCORD, GAME, DISCORD]);
+        let follow_on = |times: &[i64]| {
+            times
+                .windows(2)
+                .all(|pair| frame_at(pair[1]) - frame_at(pair[0]) == FRAME as i64)
+        };
+        for track in &clip {
+            let times: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            println!(
+                "a clip's track: {} frames, {} bytes",
+                times.len(),
+                track
+                    .frames
+                    .iter()
+                    .map(|frame| frame.payload.len())
+                    .sum::<usize>()
+            );
+            // A second is 46.9 blocks.
+            assert!((46..=47).contains(&times.len()), "{} frames", times.len());
+            assert!(follow_on(&times));
+            assert!(times[0] >= end - SECOND && *times.last().unwrap() < end);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for times in seen.iter() {
+            println!("a file's track: {} frames", times.len());
+            // From 2 s before it was asked for until it ended, 1 s to 1.6 s after by how
+            // long the clip waited for its sound, less the two frames the encoder holds.
+            assert!((135..=172).contains(&times.len()), "{} frames", times.len());
+            assert!(follow_on(times));
+        }
+    }
+
+    /// Writes a clip of three seconds of silence with a click in each source's sound, for
+    /// measuring where a decoder puts them in each track:
+    /// `ffmpeg -i <file> -map 0:a:<track> -f s16le -` and find the loudest sample. The
+    /// file's path is printed, and where each click belongs.
+    #[test]
+    #[ignore = "writes a file for ffmpeg to measure where a clip's sound lands"]
+    fn clicks_are_where_they_were_in_the_tracks_that_hold_them() {
+        // Sample frames from the origin: one in the clip's first block but one, one late.
+        const START: i64 = 40 * FRAME as i64;
+        const PC_CLICK: i64 = START + 1500;
+        const MIC_CLICK: i64 = START + 100_000;
+        // In the clip's last block, whose frame the encoder gives only when asked to finish.
+        const DISCORD_CLICK: i64 = 190 * FRAME as i64 - 500;
+        crate::com::start_media_foundation();
+        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, 10 * SECOND).unwrap();
+        for block in 0..200 {
+            let position = block * FRAME as i64;
+            let mut sound = vec![[0i16; BLOCK]; 3];
+            for (source, click) in [(0, PC_CLICK), (1, MIC_CLICK), (2, DISCORD_CLICK)] {
+                if (position..position + FRAME as i64).contains(&click) {
+                    let at = (click - position) as usize * CHANNELS;
+                    sound[source][at..at + CHANNELS].fill(i16::MAX);
+                }
+            }
+            tracks.keep(&sound, position);
+        }
+        let (start, end) = (time_of(START), time_of(190 * FRAME as i64));
+        let clip = tracks.between(start, end, Duration::ZERO);
+        let streams: Vec<_> = clip
+            .iter()
+            .map(|track| crate::clip::Stream {
+                media: &track.stream.0,
+                frames: &track.frames,
+                last_duration: FRAME_TIME,
+            })
+            .collect();
+        let path = std::env::temp_dir().join("echo-clip-clicks.mp4");
+        crate::clip::write_mp4(&path, start, &streams, &tracks.held()).unwrap();
+        println!(
+            "{}: tracks hold {:?} (1 the PC, 2 the microphone, 4 Discord); the PC's click \
+             belongs at sample frame {}, the microphone's at {}, Discord's at {}",
+            path.display(),
+            tracks.held(),
+            PC_CLICK - START,
+            MIC_CLICK - START,
+            DISCORD_CLICK - START
+        );
     }
 
     /// Below this level (about -54 dB) a stream is too quiet for its lag to mean anything.

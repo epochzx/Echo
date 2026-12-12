@@ -1,7 +1,8 @@
 //! A session recorded whole: one MP4 written while the game is played, holding everything
-//! from when recording began to when it ended. It is given the same compressed frames the
-//! replay buffers are, picture and sound, so nothing is encoded twice and a clip can still
-//! be saved while it is written.
+//! from when recording began to when it ended. It is given the same compressed pictures
+//! the replay buffer is, so the picture is not encoded twice, and sound tracks made for
+//! it as the sound comes (`audio::Tracks::tap`); a clip can still be saved while it is
+//! written.
 //!
 //! One thread writes each file. Frames reach it through a channel from the threads that
 //! make them (see [`SessionFile::tap`]), so a slow disk holds up neither the encoder nor
@@ -19,11 +20,11 @@ use echo_core::library::unfinished;
 use echo_core::mp4::{self, Bookmark};
 use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
-use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample, IMFSinkWriter};
+use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSinkWriter};
 use windows::core::Result;
 
 use crate::aac::FRAME_TIME;
-use crate::buffer::{Frame, Tap};
+use crate::buffer::{Bytes, Frame, Tap};
 use crate::clip::stamped;
 use crate::clock::SECOND;
 use crate::com::{Agile, enter_apartment};
@@ -44,7 +45,7 @@ const WAITING_MOST: usize = 1500;
 /// a gap there. Sound trails the picture by a fifth of a second at most while it runs.
 const STARVED: i64 = 2 * SECOND;
 
-type Sample = Frame<Agile<IMFSample>>;
+type Sample = Frame<Bytes>;
 
 enum Message {
     /// A frame of the stream with this number.
@@ -125,7 +126,7 @@ impl SessionFile {
 
     /// What the buffer holding stream `stream`'s frames is tapped with, to have its frames
     /// go to the file too. It lets go by itself once the file has ended.
-    pub fn tap(&self, stream: usize) -> Tap<Agile<IMFSample>> {
+    pub fn tap(&self, stream: usize) -> Tap<Bytes> {
         let to = self.to.clone();
         Box::new(move |frame| to.send(Message::Frame(stream, frame.clone())).is_ok())
     }
@@ -459,8 +460,6 @@ fn length_in_words(ticks: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
-
     use super::*;
     use crate::aac::Aac;
     use crate::com::start_media_foundation;
@@ -476,17 +475,25 @@ mod tests {
     /// A frame of `bytes` zeros at frame number `at`, a frame of sound apart. Nothing
     /// decodes it; a file is made of it all the same.
     fn frame(at: i64, bytes: u32) -> Sample {
-        unsafe {
-            let buffer = MFCreateMemoryBuffer(bytes).unwrap();
-            buffer.SetCurrentLength(bytes).unwrap();
-            let sample = MFCreateSample().unwrap();
-            sample.AddBuffer(&buffer).unwrap();
-            Frame {
-                time: at * FRAME_TIME,
-                keyframe: true,
-                payload: Agile(sample),
-            }
+        Frame {
+            time: at * FRAME_TIME,
+            keyframe: true,
+            payload: (0..bytes).map(filler).collect(),
         }
+    }
+
+    /// The byte a made-up frame holds at `position`.
+    fn filler(position: u32) -> u8 {
+        (position % 251) as u8
+    }
+
+    /// Whether a made-up frame still holds what it was made with. A file is given the
+    /// very bytes the buffers keep, to read: one that wrote to them would spoil the next
+    /// clip made of the same frames.
+    fn untouched(frame: &Sample) -> bool {
+        (0..)
+            .zip(frame.payload.iter())
+            .all(|(position, byte)| *byte == filler(position))
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -552,6 +559,7 @@ mod tests {
         let collected = file.end();
         collected.recv_timeout(Duration::from_secs(60)).unwrap();
         finish();
+        assert!(untouched(&large) && untouched(&small));
 
         let size = std::fs::metadata(&path).unwrap().len();
         let about = mp4::about(&path);
@@ -634,6 +642,7 @@ mod tests {
         let collected = file.end();
         collected.recv_timeout(Duration::from_secs(30)).unwrap();
         finish();
+        assert!(untouched(&small));
         let length = mp4::about(&path).duration.unwrap();
         std::fs::remove_file(&path).unwrap();
         length.as_secs_f64() * SECOND as f64 / FRAME_TIME as f64

@@ -7,6 +7,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Error, GUID, Result};
 
+use crate::buffer::Bytes;
 use crate::timeline::{CHANNELS, RATE, time_of};
 
 /// Sample frames in one compressed frame. Sound goes in in blocks of exactly this.
@@ -79,7 +80,7 @@ impl Aac {
         &mut self,
         pcm: &[i16],
         position: i64,
-        mut sink: impl FnMut(IMFSample, i64),
+        mut sink: impl FnMut(Bytes, i64),
     ) -> Result<()> {
         unsafe {
             let time = time_of(position);
@@ -99,8 +100,22 @@ impl Aac {
 
             while let Some(frame) = self.take()? {
                 if let Some(time) = self.pending.pop_front() {
-                    frame.SetSampleTime(time)?;
-                    frame.SetSampleDuration(FRAME_TIME)?;
+                    sink(frame, time);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Has the encoder give up the frames it still holds, for when no more sound is to
+    /// come: it keeps the last blocks back until it has seen what follows them. Each goes
+    /// to `sink` as from `encode`. The encoder is not given sound again afterwards.
+    pub fn finish(&mut self, mut sink: impl FnMut(Bytes, i64)) -> Result<()> {
+        unsafe {
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            while let Some(frame) = self.take()? {
+                if let Some(time) = self.pending.pop_front() {
                     sink(frame, time);
                 }
             }
@@ -109,7 +124,7 @@ impl Aac {
     }
 
     /// The next compressed frame, if the encoder has one ready.
-    unsafe fn take(&mut self) -> Result<Option<IMFSample>> {
+    unsafe fn take(&mut self) -> Result<Option<Bytes>> {
         unsafe {
             self.scratch.SetCurrentLength(0)?;
             let holder = MFCreateSample()?;
@@ -131,18 +146,11 @@ impl Aac {
             }
 
             // The scratch buffer is sized for the worst case. The frame is kept for as long
-            // as the replay buffer holds it, so it gets a buffer of exactly its own size.
-            let length = self.scratch.GetCurrentLength()?;
-            let exact = MFCreateMemoryBuffer(length)?;
-            let (mut from, mut to) = (std::ptr::null_mut(), std::ptr::null_mut());
-            self.scratch.Lock(&mut from, None, None)?;
-            exact.Lock(&mut to, None, None)?;
-            std::ptr::copy_nonoverlapping(from, to, length as usize);
-            exact.Unlock()?;
+            // as the replay buffer holds it, so it is kept as its own bytes and no more.
+            let (mut from, mut length) = (std::ptr::null_mut(), 0);
+            self.scratch.Lock(&mut from, None, Some(&mut length))?;
+            let frame = Bytes::from(std::slice::from_raw_parts(from, length as usize));
             self.scratch.Unlock()?;
-            exact.SetCurrentLength(length)?;
-            let frame = MFCreateSample()?;
-            frame.AddBuffer(&exact)?;
             Ok(Some(frame))
         }
     }
@@ -182,7 +190,70 @@ mod tests {
     use super::*;
     use crate::buffer::Frame;
     use crate::clip::{Stream, write_mp4};
-    use crate::com::{Agile, start_media_foundation};
+    use crate::com::start_media_foundation;
+
+    /// What an encoder holds for as long as it lives, whatever it is given: seven are
+    /// made, each given a few blocks, and let go, twenty times over. Prints what the
+    /// seven held and what was left once they were gone, which must not climb: the
+    /// recorder makes encoders for every clip.
+    #[test]
+    #[ignore = "makes and lets go of 140 encoders, to print what they hold"]
+    fn encoders_let_go_give_their_memory_back() {
+        const ROUNDS: usize = 20;
+        start_media_foundation();
+        let private = crate::memory::private;
+        let pcm = [100i16; FRAME * CHANNELS];
+        let start = private();
+        let (mut held, mut left) = (Vec::new(), Vec::new());
+        for _ in 0..ROUNDS {
+            let mut encoders: Vec<Aac> = (0..7).map(|_| Aac::new(192_000).unwrap()).collect();
+            for block in 0..5 {
+                for encoder in &mut encoders {
+                    encoder
+                        .encode(&pcm, block * FRAME as i64, |_, _| {})
+                        .unwrap();
+                }
+            }
+            held.push(private() - start);
+            drop(encoders);
+            left.push(private() - start);
+        }
+        println!(
+            "seven encoders held {:.1} MB the first time and {:.1} MB the last; once gone \
+             they left {:.1} MB the first time, {:.1} MB the last and {:.1} MB at most",
+            held[0],
+            held[ROUNDS - 1],
+            left[0],
+            left[ROUNDS - 1],
+            left.iter().copied().fold(0.0, f64::max)
+        );
+        assert!(
+            left[ROUNDS - 1] < left[0] + 5.0,
+            "encoders let go leave memory behind: {left:?}"
+        );
+    }
+
+    #[test]
+    fn an_encoder_asked_to_finish_gives_a_frame_for_every_block() {
+        start_media_foundation();
+        let mut encoder = Aac::new(192_000).unwrap();
+        let pcm = [100i16; FRAME * CHANNELS];
+        let mut times = Vec::new();
+        for block in 0..10 {
+            encoder
+                .encode(&pcm, block * FRAME as i64, |_, time| times.push(time))
+                .unwrap();
+        }
+        // It keeps its last frames back until it has seen what follows them.
+        assert!(
+            times.len() < 10,
+            "{} frames before it was asked",
+            times.len()
+        );
+        encoder.finish(|_, time| times.push(time)).unwrap();
+        let blocks: Vec<i64> = (0..10).map(|block| time_of(block * FRAME as i64)).collect();
+        assert_eq!(times, blocks);
+    }
 
     /// Writes two seconds of silence with one click in it, for measuring where a decoder
     /// puts the click: `ffmpeg -i <file> -f s16le -` and find the loudest sample. It should
@@ -204,7 +275,7 @@ mod tests {
                     frames.push(Frame {
                         time,
                         keyframe: true,
-                        payload: Agile(sample),
+                        payload: sample,
                     });
                 })
                 .unwrap();
