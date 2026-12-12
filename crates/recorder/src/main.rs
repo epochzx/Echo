@@ -183,8 +183,9 @@ fn record() -> Result<(), Box<dyn Error>> {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
                         // Heard as soon as the clip is taken: writing it to a hard drive
-                        // takes most of a second. Its sound ends at its last picture,
-                        // before the key, so the sound played now is not in it.
+                        // takes most of a second. Its sound ends within a sound frame
+                        // (21 ms) of its last picture, before the key, so little if any of
+                        // the sound played now is in it.
                         cues::play(Cue::ClipSaved);
                         // In a session being recorded whole, the clip is marked too.
                         recorder.bookmark(&clip);
