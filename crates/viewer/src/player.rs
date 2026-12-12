@@ -154,6 +154,9 @@ pub struct Player {
     compressed: bool,
     /// The window is compressing the clip, or waiting to: its menu brings the box back.
     compressing: bool,
+    /// The window is compressing another clip, or waiting to: this one's menu does not
+    /// offer it until that is over.
+    compressing_elsewhere: bool,
     /// Where in a recording each clip saved during it starts, in seconds. None in a clip.
     bookmarks: Vec<f64>,
     /// The engine has said it is playing, and not since that it stopped.
@@ -228,6 +231,7 @@ impl Player {
             said,
             compressed: about.compressed,
             compressing: false,
+            compressing_elsewhere: false,
             bookmarks: Vec::new(),
             rolling: false,
             sound_due: false,
@@ -655,6 +659,8 @@ impl Player {
         match action {
             // The window asks how, and does it.
             // Asked again of a clip that is being compressed, its box comes back.
+            // Not while another clip is: they are done one at a time.
+            ClipAction::Compress if self.compressing_elsewhere => {}
             ClipAction::Compress if !self.busy() || self.compressing => {
                 // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
@@ -887,6 +893,15 @@ impl Player {
         cx.notify();
     }
 
+    /// Says whether the window is compressing another clip than this one, which is then
+    /// not offered it.
+    pub fn compressing_elsewhere(&mut self, is: bool, cx: &mut Context<Self>) {
+        if self.compressing_elsewhere != is {
+            self.compressing_elsewhere = is;
+            cx.notify();
+        }
+    }
+
     /// Compressing has ended. `written` is the compressed clip, which plays from here on
     /// as a cut does after a save: the clip under its own name, or the new clip in place
     /// of the one it was made of. With none written the clip is as it was, and the window
@@ -1062,7 +1077,11 @@ impl Player {
                         .relative()
                         .child(
                             clip_menu(
-                                Compression::of(self.compressing, self.compressed),
+                                Compression::of(
+                                    self.compressing,
+                                    self.compressed,
+                                    self.compressing_elsewhere,
+                                ),
                                 cx.listener(|this, action: &ClipAction, window, cx| {
                                     this.asked(*action, window, cx);
                                 }),

@@ -169,16 +169,20 @@ pub enum Compression {
     UnderWay,
     /// It has been, and is not offered it again: the line says so and takes no click.
     Done,
+    /// Another clip is being compressed, or is waiting to be, and they are done one at a
+    /// time: the line is dimmed and takes no click until that one is over.
+    Taken,
 }
 
 impl Compression {
     /// `under_way` for the clip being compressed now, `compressed` for one whose file
-    /// says it has been.
-    pub fn of(under_way: bool, compressed: bool) -> Self {
-        match (under_way, compressed) {
-            (true, _) => Self::UnderWay,
-            (false, true) => Self::Done,
-            (false, false) => Self::Offered,
+    /// says it has been, `elsewhere` while another clip is being compressed.
+    pub fn of(under_way: bool, compressed: bool, elsewhere: bool) -> Self {
+        match (under_way, compressed, elsewhere) {
+            (true, _, _) => Self::UnderWay,
+            (false, true, _) => Self::Done,
+            (false, false, true) => Self::Taken,
+            (false, false, false) => Self::Offered,
         }
     }
 }
@@ -208,6 +212,7 @@ pub fn clip_menu(
         .shadow_lg()
         .child(match compression {
             Compression::Done => done_menu_item("compress", COMPRESS, "Compressed"),
+            Compression::Taken => done_menu_item("compress", COMPRESS, "Compress"),
             Compression::UnderWay => menu_item("compress", COMPRESS, "Compressing...")
                 .on_click(ask(ClipAction::Compress)),
             Compression::Offered => {
@@ -241,8 +246,8 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
         .child(label)
 }
 
-/// A line of a clip's menu for something already done to the clip: dimmed, and nothing
-/// happens under the mouse or on a click.
+/// A line of a clip's menu that cannot be asked for now, done to the clip already or
+/// not to be had yet: dimmed, and nothing happens under the mouse or on a click.
 fn done_menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -295,4 +300,28 @@ pub fn key_cap(label: impl Into<SharedString>) -> Div {
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clips_menu_offers_compress_only_when_no_clip_is_being_compressed() {
+        assert_eq!(Compression::of(false, false, false), Compression::Offered);
+        // Another clip is: this one waits its turn.
+        assert_eq!(Compression::of(false, false, true), Compression::Taken);
+        // A clip that has been says so, whatever else is going on.
+        assert_eq!(Compression::of(false, true, false), Compression::Done);
+        assert_eq!(Compression::of(false, true, true), Compression::Done);
+        // The clip being compressed keeps its line, which brings its box back.
+        for compressed in [false, true] {
+            for elsewhere in [false, true] {
+                assert_eq!(
+                    Compression::of(true, compressed, elsewhere),
+                    Compression::UnderWay
+                );
+            }
+        }
+    }
 }

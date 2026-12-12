@@ -431,8 +431,17 @@ impl Viewer {
         if spoken_for {
             return;
         }
+        // Another clip being compressed, this one is not offered it until that is over.
+        let elsewhere = self
+            .compressing
+            .as_ref()
+            .is_some_and(|compressing| compressing.read(cx).under_way());
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
-        let player = cx.new(|cx| Player::new(clip, library, window, cx));
+        let player = cx.new(|cx| {
+            let mut player = Player::new(clip, library, window, cx);
+            player.compressing_elsewhere(elsewhere, cx);
+            player
+        });
         self._player = Some(cx.subscribe_in(
             &player,
             window,
@@ -463,7 +472,8 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // One clip at a time: asked for while one is under way, that one's box comes back.
+        // One clip at a time: its own menu line brings the box of the one under way back,
+        // and no other clip's line can be pressed meanwhile.
         if let Some(compressing) = &self.compressing {
             compressing.update(cx, |compressing, cx| compressing.take_keys(window, cx));
             self.boxed = true;
@@ -516,6 +526,12 @@ impl Viewer {
                             if let Some(clip) = clip {
                                 this.gallery
                                     .update(cx, |gallery, cx| gallery.forget(&clip, cx));
+                            }
+                            // A clip opened meanwhile is offered Compress again.
+                            if let Some(player) = &this.player {
+                                player.update(cx, |player, cx| {
+                                    player.compressing_elsewhere(false, cx);
+                                });
                             }
                         }
                     }

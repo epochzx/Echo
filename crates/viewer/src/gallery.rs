@@ -1136,10 +1136,12 @@ impl Gallery {
         // A clip is compressed once: one that says it has been is not offered it again.
         let compressed = self.about.get(&clip).is_some_and(|about| about.compressed);
         let under_way = self.compressing.as_deref() == Some(clip.as_path());
+        // One at a time: while another clip is, this one is not offered it.
+        let elsewhere = self.compressing.is_some() && !under_way;
         deferred(
             anchored().position(at).snap_to_window().child(
                 clip_menu(
-                    Compression::of(under_way, compressed),
+                    Compression::of(under_way, compressed, elsewhere),
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
                         // Not while ffmpeg is reading it, or about to take its place.
                         ClipAction::Delete if under_way => {
