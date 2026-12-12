@@ -1466,14 +1466,8 @@ impl Player {
                     ),
             )
             .child(div().flex_none().text_sm().child(times))
-            .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
-                row.child(self.sounds_button(cx))
-                    .when(self.sounds_list, |row| {
-                        row.child(self.sounds_list(sounds, cx))
-                    })
-            })
-            // After the sounds' button, so that the slider coming and going moves nothing
-            // but the room left over.
+            // Last on the left, so that the slider coming and going moves nothing but the
+            // room left over.
             .child(self.volume_control(cx))
             .child(
                 div()
@@ -1484,6 +1478,14 @@ impl Player {
                     .text_color(theme::problem())
                     .children(self.problem.clone()),
             )
+            // On the right, a line between it and the saves.
+            .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
+                row.child(self.sounds_button(cx))
+                    .when(self.sounds_list, |row| {
+                        row.child(self.sounds_list(sounds, cx))
+                    })
+                    .child(div().flex_none().w(px(1.)).h(px(20.)).bg(theme::border()))
+            })
             .child(
                 button("save-copy", "Save copy", false)
                     .when(!can_save, |button| button.opacity(0.4).cursor_default())
