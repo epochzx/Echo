@@ -1,8 +1,8 @@
 //! The sounds the recorder plays to say what it has just done: a clip was saved, a
 //! recording started, a recording ended.
 //!
-//! Each is a soft tone or two that swells in and fades, made here from sine waves, so
-//! there is no sound file to ship and how loud they are is decided when they are made.
+//! Each is two tones built on one fifth, made here from sine waves, so there is no
+//! sound file to ship and how loud they are is decided when they are made.
 //! Windows plays them, on its default playback device, from memory this module keeps for
 //! as long as the recorder runs.
 
@@ -67,8 +67,25 @@ struct Sound {
 const ROOT: f32 = 392.;
 const FIFTH: f32 = 1.5;
 
-/// A soft tone that swells in and fades: nothing in it is struck, which is what sets
-/// these apart from a beep or a pluck.
+/// A tone with a clear start that dies away at once: what a clip saved is made of. Held
+/// on, a tone this high is hard on the ear, and swelled in it has no edge to it, which
+/// is what the user heard in one that did both. It carries its octave and its twelfth
+/// as it starts, so it is not the bare tone of a beep.
+const fn pulse(at: f32, pitch: f32, attack: f32, level: f32) -> Note {
+    Note {
+        at,
+        pitch,
+        length: 0.24,
+        attack,
+        ring: 0.055,
+        fade: 0.12,
+        with: &[(2., 0.3, 0.05), (3., 0.1, 0.03)],
+        level,
+    }
+}
+
+/// A soft tone that swells in and fades, nothing in it struck: what a recording starting
+/// or ending is made of.
 const fn bloom(at: f32, pitch: f32, length: f32, level: f32) -> Note {
     Note {
         at,
@@ -84,19 +101,25 @@ const fn bloom(at: f32, pitch: f32, length: f32, level: f32) -> Note {
 }
 
 impl Cue {
-    /// Each is one soft gesture, not a run of notes. A recording starting opens upward:
-    /// the root alone, and the fifth above joins it. One ending opens downward: the same
-    /// root alone, and the fifth below joins it, so it comes out lower and darker. A clip
-    /// saved is the fifth higher up, both notes at once. Started and ended are told
-    /// apart by which way they open, and a clip by being higher and one piece.
+    /// A recording starting opens upward: the root alone, swelling in, and the fifth
+    /// above joins it. One ending opens downward: the same root alone, and the fifth
+    /// below joins it, so it comes out lower and darker. A clip saved is two brisk tones,
+    /// that fifth and then the root an octave up, a fourth above it, where the phrase
+    /// comes to rest. Started and ended are told apart by which way they open, and a
+    /// clip by its clear starts and by being over in a third of a second.
     fn sound(self) -> Sound {
         /// Seconds into a recording's sound that its second note comes in.
         const JOINS: f32 = 0.13;
         /// Seconds a recording's sound lasts.
         const LASTS: f32 = 0.46;
+        /// Seconds into a clip's sound that its second tone starts.
+        const SECOND: f32 = 0.1;
+        /// Seconds a clip's tones take to reach full level: a clear start, short of a
+        /// click.
+        const FIRM: f32 = 0.008;
         const SAVED: &[Note] = &[
-            bloom(0., ROOT * 2., 0.4, 1.),
-            bloom(0., ROOT * 2. * FIFTH, 0.4, 0.6),
+            pulse(0., ROOT * FIFTH, FIRM, 1.),
+            pulse(SECOND, ROOT * 2., FIRM, 0.85),
         ];
         const STARTED: &[Note] = &[
             bloom(0., ROOT, LASTS, 1.),
@@ -107,11 +130,11 @@ impl Cue {
             bloom(JOINS, ROOT / FIFTH, LASTS - JOINS, 0.9),
         ];
         match self {
-            // Under the other two: it is higher, where the ear is keener, and it is
-            // heard many times in a session.
+            // It is higher, where the ear is keener, and it is heard many times in a
+            // session.
             Cue::ClipSaved => Sound {
                 notes: SAVED,
-                level: 0.4,
+                level: 0.5,
             },
             Cue::RecordingStarted => Sound {
                 notes: STARTED,
@@ -366,36 +389,58 @@ mod tests {
         assert_eq!(started[0].0, 0.);
         assert!(started[1].0 > 0.1 && started[1].1 > started[0].1);
         assert!(ended[1].0 > 0.1 && ended[1].1 < ended[0].1);
-        // A clip saved is one piece, every note at once, and above both.
-        let saved = notes(Cue::ClipSaved);
-        assert!(saved.iter().all(|(at, _)| *at == 0.));
-        assert!(saved.iter().all(|(_, pitch)| *pitch > started[1].1));
+    }
+
+    #[test]
+    fn a_clip_saved_is_two_brisk_tones_and_not_a_recording_s_sound() {
+        let saved = Cue::ClipSaved.sound();
+        let started = Cue::RecordingStarted.sound();
+        // Two tones heard apart, the second higher: "at least two tones".
+        let [first, second] = saved.notes else {
+            panic!("a clip saved is two tones");
+        };
+        assert_eq!(first.at, 0.);
+        assert!(second.at >= 0.08 && second.pitch > first.pitch);
+        // Each starts clearly and is 20 dB down within a fifth of a second: one that
+        // swelled in and held was "too soft and mushy" and "harsh on the ears".
+        for tone in saved.notes {
+            assert!(tone.attack <= 0.01, "a clip's tone swells in");
+            assert!(tone.ring * 2.3 < 0.2, "a clip's tone holds on");
+        }
+        // Which is also what tells it from a recording starting: that one swells in,
+        // and goes on after a clip's sound is over.
+        assert!(started.notes.iter().all(|note| note.attack >= 0.03));
+        let lasts = |sound: &Sound| {
+            let ends = sound.notes.iter().map(|note| note.at + note.length);
+            ends.fold(0., f32::max)
+        };
+        assert!(lasts(&saved) < lasts(&started) - 0.1);
+        // And nothing in it is as high as the one that was harsh (784 and 1176 Hz).
+        assert!(saved.notes.iter().all(|tone| tone.pitch < 800.));
     }
 
     #[test]
     fn the_sounds_keep_clear_of_the_ones_turned_down() {
         for cue in CUES {
             let sound = cue.sound();
-            // Not the first set, runs of quick bright notes ("too arcade-y, too bubbly"):
-            // nothing here is struck, every note swells in.
-            assert!(
-                sound.notes.iter().all(|note| note.attack >= 0.03),
-                "{cue:?}"
-            );
-            // Not Medal's, two notes an octave apart: no two notes here are.
+            // Not the first set ("too arcade-y, too bubbly"), which was bare tones, a
+            // quick fifth up for a clip: a note with a clear start carries overtones,
+            // and no two notes that follow each other are a fifth apart unless they
+            // swell in.
+            for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
+                let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
+                assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
+            }
             for (index, note) in sound.notes.iter().enumerate() {
                 for other in &sound.notes[index + 1..] {
                     let apart = (note.pitch / other.pitch).log2().abs();
+                    // Not Medal's, two notes an octave apart: no two notes here are.
                     assert!((apart - 1.).abs() > 0.05, "{cue:?} holds an octave");
+                    let struck = note.attack < 0.03 || other.attack < 0.03;
+                    let fifth = (apart - 1.5f32.log2()).abs() < 0.03;
+                    assert!(!(struck && fifth), "{cue:?} is a quick fifth");
                 }
             }
-            // And the loudest of it is past its first hundredth of a second.
-            let samples = sound.samples();
-            let loudest = samples
-                .iter()
-                .position(|sample| sample.abs() == 1.)
-                .unwrap();
-            assert!(loudest > RATE as usize / 100, "{cue:?} is struck");
         }
     }
 
@@ -488,10 +533,22 @@ mod tests {
         const WOOD_SAVED: &[Note] = &[tine(0., 523.25, 0.36, 1.), tine(0.015, 659.26, 0.345, 0.7)];
         const WOOD_STARTED: &[Note] = &[tine(0., 392., 0.36, 1.), tine(0.015, 588., 0.345, 0.7)];
         const WOOD_ENDED: &[Note] = &[tine(0., 293.66, 0.42, 1.)];
+        const SAVED_LOWER: &[Note] = &[
+            pulse(0., ROOT * FIFTH * 0.75, 0.008, 1.),
+            pulse(0.1, ROOT * FIFTH, 0.008, 0.85),
+        ];
+        const SAVED_FIRMER: &[Note] = &[
+            pulse(0., ROOT * FIFTH, 0.002, 1.),
+            pulse(0.1, ROOT * 2., 0.002, 0.85),
+        ];
         let made = |notes: &'static [Note], level: f32| Sound { notes, level };
         let sounds = [
             // Bloom: the ones the recorder plays.
             ("bloom-clip-saved", Cue::ClipSaved.sound()),
+            // The same clip sound with one thing changed: a fourth lower, and with a
+            // harder start.
+            ("bloom-clip-saved-lower", made(SAVED_LOWER, 0.5)),
+            ("bloom-clip-saved-firmer", made(SAVED_FIRMER, 0.5)),
             ("bloom-recording-started", Cue::RecordingStarted.sound()),
             ("bloom-recording-ended", Cue::RecordingEnded.sound()),
             // Each at the level that makes it about as loud as the recorder's own.
