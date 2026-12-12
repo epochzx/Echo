@@ -609,6 +609,7 @@ mod tests {
     /// The card's own encoder is found, and none for a card that is not there: a list
     /// that ignored the card would give this one's for any.
     #[test]
+    #[ignore = "starts the GPU's encoder"]
     fn only_the_cards_own_encoder_is_found() {
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
