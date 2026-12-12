@@ -80,5 +80,3 @@ pub fn close_hover() -> Rgba {
 pub const ICONS: &str = "Segoe Fluent Icons";
 
 pub const TOP_BAR_HEIGHT: f32 = 55.;
-/// The size of the top bar's words.
-pub const TOP_BAR_TEXT: f32 = 17.5;

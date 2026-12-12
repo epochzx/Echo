@@ -97,8 +97,7 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                // As narrow as the top bar still fits in.
-                window_min_size: Some(size(px(950.), px(480.))),
+                window_min_size: Some(size(px(760.), px(480.))),
                 app_id: Some("Replay".to_owned()),
                 ..Default::default()
             },
