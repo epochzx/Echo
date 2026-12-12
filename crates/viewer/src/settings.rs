@@ -126,6 +126,9 @@ pub struct Settings {
     /// A SteamGridDB key has been given, for looking up art of games. The key itself is
     /// never held here or shown.
     art_key: bool,
+    /// Why the key or the art folder could not be dealt with. Apart from `problem`, so
+    /// that a key taken does not hide a change that was not saved.
+    art_problem: Option<SharedString>,
     _devices: Task<()>,
 }
 
@@ -169,6 +172,7 @@ impl Settings {
             list_buttons: Default::default(),
             problem: None,
             art_key: art::key().is_some(),
+            art_problem: None,
             _devices: Task::ready(()),
         };
         settings.read_devices(cx);
@@ -308,21 +312,23 @@ impl Settings {
             .and_then(|copied| copied.text())
             .unwrap_or_default();
         match art::keep_key(&copied) {
-            Ok(()) => self.problem = None,
+            Ok(()) => self.art_problem = None,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                self.problem = Some(
+                self.art_problem = Some(
                     "The clipboard does not hold a SteamGridDB key. Copy the key from \
                      steamgriddb.com, under Preferences, then press Paste."
                         .into(),
                 );
             }
-            Err(e) => self.problem = Some(format!("The key could not be kept: {e}").into()),
+            Err(e) => {
+                self.art_problem = Some(format!("The key could not be kept: {e}").into());
+            }
         }
         self.art_key_changed(cx);
     }
 
     fn forget_art_key(&mut self, cx: &mut Context<Self>) {
-        self.problem = art::forget_key()
+        self.art_problem = art::forget_key()
             .err()
             .map(|e| format!("The key could not be removed: {e}").into());
         self.art_key_changed(cx);
@@ -343,7 +349,7 @@ impl Settings {
                 .spawn()
                 .map(drop)
         });
-        self.problem = opened
+        self.art_problem = opened
             .err()
             .map(|e| format!("{} could not be opened: {e}", folder.display()).into());
         cx.notify();
@@ -989,17 +995,20 @@ impl Render for Settings {
                                     )),
                             )
                             })
-                            .when_some(self.problem.clone(), |page, problem| {
-                                page.child(
-                                    div()
-                                        .p_3()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme::problem())
-                                        .text_sm()
-                                        .child(problem),
-                                )
-                            })
+                            .when_some(
+                                self.problem.clone().or_else(|| self.art_problem.clone()),
+                                |page, problem| {
+                                    page.child(
+                                        div()
+                                            .p_3()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme::problem())
+                                            .text_sm()
+                                            .child(problem),
+                                    )
+                                },
+                            )
                             .child(
                                 section("Clips")
                                     .child(self.hotkey_row(Key::Clip, cx))

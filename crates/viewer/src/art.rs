@@ -229,7 +229,7 @@ fn listed(answer: &Answer) -> Result<Vec<Value>, String> {
 }
 
 /// Which of the games a search found is `title`: the one of the same name, or failing
-/// that the first, which is SteamGridDB's best match. Its id there.
+/// that the first, taken on trust to be the nearest. Its id there.
 fn game_among(games: &[Value], title: &str) -> Option<u64> {
     let wanted = plain(title);
     games
@@ -419,7 +419,7 @@ mod tests {
         );
         assert_eq!(game_among(&games, "Half-Life 2"), Some(22));
         assert_eq!(game_among(&games, "half life 2"), Some(22));
-        // No game of that name: the first, which is the best match.
+        // No game of that name: the first.
         assert_eq!(game_among(&games, "Half-Life"), Some(11));
         assert_eq!(game_among(&[], "Half-Life 2"), None);
     }
@@ -456,13 +456,10 @@ mod tests {
         let unknown = answer(404, r#"{"success": false, "errors": ["Game not found"]}"#).unwrap();
         assert!(listed(&unknown).unwrap().is_empty());
         // What SteamGridDB says to a key it does not know.
-        let refused = answer(
-            401,
-            r#"{"success":false,"errors":["Authentication Required"]}"#,
-        );
+        let refused = answer(401, r#"{"success":false,"errors":["Invalid API key"]}"#);
         assert_eq!(
             listed(&refused.unwrap()).unwrap_err(),
-            "status 401: Authentication Required"
+            "status 401: Invalid API key"
         );
         assert!(listed(&answer(500, "<html>").unwrap()).is_err());
     }
@@ -473,6 +470,14 @@ mod tests {
         assert_eq!((wide.width(), wide.height()), (1920, 620));
         let small = picture_in(&jpeg(960, 310)).unwrap();
         assert_eq!((small.width(), small.height()), (960, 310));
+        // Not every picture there is a JPEG.
+        let mut png = Vec::new();
+        RgbImage::from_pixel(1200, 400, image::Rgb([10, 200, 90]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let read = picture_in(&png).unwrap();
+        assert_eq!((read.width(), read.height()), (1200, 400));
+        assert_eq!(read.get_pixel(600, 200).0, [10, 200, 90]);
         assert!(picture_in(b"not a picture").is_err());
     }
 
@@ -572,10 +577,7 @@ mod tests {
         assert!(folder.join("Notepad.none").exists());
         // A key it refuses, and no internet: neither is held against the game.
         let refused = |_: &str, _: Option<&str>, _: usize| {
-            answer(
-                401,
-                r#"{"success":false,"errors":["Authentication Required"]}"#,
-            )
+            answer(401, r#"{"success":false,"errors":["Invalid API key"]}"#)
         };
         assert_eq!(find_with("Roblox", "", &folder, Some(KEY), refused), None);
         let offline = |_: &str, _: Option<&str>, _: usize| -> Result<Answer, String> {

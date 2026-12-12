@@ -175,12 +175,14 @@ mod tests {
 
     /// Fetches an address for real and prints what came back:
     /// `REPLAY_TEST_ADDRESS=<https address> cargo test -p replay-viewer fetches_an_address
-    /// -- --ignored --nocapture`.
+    /// -- --ignored --nocapture`. `REPLAY_TEST_MADE_UP_KEY=<letters and digits>` sends that
+    /// as the key, for seeing how a wrong one is answered. ⚠️ Never the user's own key.
     #[test]
     #[ignore = "goes online: needs REPLAY_TEST_ADDRESS"]
     fn fetches_an_address() {
         let address = std::env::var("REPLAY_TEST_ADDRESS").expect("REPLAY_TEST_ADDRESS");
-        let answer = get(&address, None, 32 * 1024 * 1024).expect("an answer");
+        let key = std::env::var("REPLAY_TEST_MADE_UP_KEY").ok();
+        let answer = get(&address, key.as_deref(), 32 * 1024 * 1024).expect("an answer");
         println!("status {}, {} bytes", answer.status, answer.body.len());
         let start = String::from_utf8_lossy(&answer.body[..answer.body.len().min(120)]);
         println!("{start}");
