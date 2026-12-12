@@ -401,7 +401,36 @@ fn picture(ico: &[u8], size: u32) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
+
     use super::*;
+
+    /// The icon itself, with nothing clicked: Windows says where it is while it is up,
+    /// and that it is not there once it has been taken away.
+    #[test]
+    #[ignore = "puts an icon in the system tray for a moment"]
+    fn the_icon_goes_up_and_comes_down() {
+        let stop = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap();
+        let tray = Tray::show(stop).expect("a tray icon");
+        let icon = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: HWND(tray.window as _),
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        let place = unsafe { Shell_NotifyIconGetRect(&icon) };
+        println!("the icon is at {place:?}");
+        assert!(place.is_ok());
+
+        let began = Instant::now();
+        drop(tray);
+        println!("taken away in {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(unsafe { Shell_NotifyIconGetRect(&icon) }.is_err());
+    }
 
     /// An `.ico` file of pictures this wide, each picture being its own width in bytes of
     /// its place in the list.
