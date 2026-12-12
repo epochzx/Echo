@@ -401,6 +401,41 @@ mod tests {
         assert_eq!(dated, then);
     }
 
+    /// Mutes a real clip and reads it back, to see that a clip as the recorder writes it
+    /// takes the box: `REPLAY_TEST_CLIP=<a copy of a clip> cargo test -p replay-core
+    /// mutes_a_real_clip -- --ignored`. ⚠️ The file is written to: give it a copy.
+    #[test]
+    #[ignore = "writes into the clip named by REPLAY_TEST_CLIP"]
+    fn mutes_a_real_clip() {
+        let clip = std::path::PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("a clip"));
+        let before = about(&clip);
+        let details = std::fs::metadata(&clip).unwrap();
+        assert!(before.duration.is_some());
+        let no_mic = Muted {
+            game: false,
+            mic: true,
+        };
+        mark_muted(&clip, no_mic).unwrap();
+        let expected = About {
+            muted: no_mic,
+            ..before
+        };
+        assert_eq!(about(&clip), expected);
+        let grown = if before.muted == Muted::default() {
+            25
+        } else {
+            0
+        };
+        let after = std::fs::metadata(&clip).unwrap();
+        assert!(after.len() - details.len() <= grown);
+        assert_eq!(after.modified().unwrap(), details.modified().unwrap());
+        // Let be heard again, the box stays and says nothing is muted.
+        mark_muted(&clip, Muted::default()).unwrap();
+        assert_eq!(about(&clip).muted, Muted::default());
+        assert_eq!(std::fs::metadata(&clip).unwrap().len(), after.len());
+        mark_muted(&clip, no_mic).unwrap();
+    }
+
     #[test]
     fn a_file_that_is_not_a_whole_row_of_boxes_is_not_muted() {
         let mut loose = clip();

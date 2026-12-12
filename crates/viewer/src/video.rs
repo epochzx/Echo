@@ -484,6 +484,25 @@ mod tests {
         assert_eq!(sound_on(&video), [true, false, false]);
         assert!(at > 2.0 && at < 2.8);
 
+        // A pause and a move made straight after a change, before it has settled, as
+        // play reaching the end handle does.
+        video.seek(2.0);
+        video.play();
+        wait(None, a_while);
+        video.play_sound_track(2);
+        video.pause();
+        video.seek(7.0);
+        wait(None, settle);
+        let at = video.position();
+        println!("playing, changed, paused and moved to 7.0 s at once: at {at:.3} s");
+        assert!((at - 7.0).abs() < 0.1);
+        video.seek(5.0);
+        video.play();
+        wait(None, a_while);
+        let at = video.position();
+        println!("then moved to 5.0 s and played: at {at:.3} s after 1.5 s");
+        assert!(at > 6.0 && at < 6.8);
+
         // ⚠️ Why the player waits: a change made while the clip stands still moves
         // nothing, but the engine then drops moves asked of it. It answers, and stays.
         video.pause();
