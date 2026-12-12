@@ -41,6 +41,11 @@ pub fn private() -> f64 {
     counters().private as f64 / (1024.0 * 1024.0)
 }
 
+/// The most private bytes this process has held at once since it started, in MB.
+pub fn peak() -> f64 {
+    counters().peak_pagefile as f64 / (1024.0 * 1024.0)
+}
+
 /// This process's working set, in MB: what of its memory is in the PC's memory now,
 /// the pages it shares with other programs included.
 pub fn working_set() -> f64 {

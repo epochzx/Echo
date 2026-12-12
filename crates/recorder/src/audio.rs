@@ -1362,7 +1362,8 @@ mod tests {
             .map(|frame| frame.payload.len())
             .sum();
         drop(clip);
-        let saved = private();
+        // The most held at once so far, which was while the clip's tracks were made.
+        let (saved, most) = (private(), crate::memory::peak());
 
         // A session's file being written, and then ended.
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1383,9 +1384,10 @@ mod tests {
         );
         println!(
             "a clip's {} tracks took {took:?} to make: {frames} frames, {:.1} MB; {:.1} MB \
-             private once it was let go",
+             private at the most while they were made, {:.1} MB once it was let go",
             tracks.tracks.len(),
             bytes as f64 / MB,
+            most - start,
             saved - start
         );
         println!(
