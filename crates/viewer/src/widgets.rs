@@ -407,7 +407,7 @@ impl Scrollbar {
 
 /// The middle button held over a page, as a browser has it: the page moves toward the
 /// mouse, faster the further the mouse is from where the button went down, until the
-/// button is let go, with the cursor a round mark pointing the way it moves. The clips
+/// button is let go, with Windows' scroll cursor pointing the way it moves. The clips
 /// and the settings have the same one.
 #[derive(Clone, Copy, Debug)]
 pub struct Autoscroll {
@@ -444,7 +444,7 @@ impl Autoscroll {
             .step(y, offset, most, Instant::now())
             .filter(|_| window.is_window_active());
         match to {
-            Some(_) => cursor::show(self.heading(y), window.scale_factor()),
+            Some(_) => cursor::show(self.heading(y)),
             None => cursor::restore(),
         }
         to
@@ -489,7 +489,7 @@ fn autoscroll_speed(distance: Pixels) -> f32 {
 
 /// Hears the middle button let go while the page moves, anywhere: a page's own mouse
 /// listeners hear only what is over it. `ended` is called then, with the arrow put back.
-/// Draws nothing: the mark is the cursor (`crate::cursor`).
+/// Draws nothing: the cursor shows the scroll (`crate::cursor`).
 pub fn autoscroll_ending(ended: impl Fn(&(), &mut Window, &mut App) + 'static) -> impl IntoElement {
     let ended = Rc::new(ended);
     canvas(
