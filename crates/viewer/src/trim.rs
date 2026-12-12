@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use echo_core::library::{ClipTime, Library, unfinished};
+use echo_core::library::{ClipTime, Library, free_name, unfinished};
 use echo_core::mp4::{Bookmark, Muted};
 use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
@@ -135,12 +135,7 @@ pub fn save_copy(
 
 /// Where a new clip of `game` made now goes: a name no clip has, in a folder that is there.
 pub(crate) fn new_clip(library: &Library, game: &str) -> std::io::Result<PathBuf> {
-    let mut at = now();
-    let mut clip = library.clip_path(game, &at);
-    while clip.exists() {
-        at.millisecond = (at.millisecond + 1) % 1000;
-        clip = library.clip_path(game, &at);
-    }
+    let clip = free_name(&library.clip_path(game, &now()));
     if let Some(folder) = clip.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -210,7 +205,6 @@ fn now() -> ClipTime {
         hour: now.hour() as u16,
         minute: now.minute() as u16,
         second: now.second() as u16,
-        millisecond: now.millisecond() as u16,
     }
 }
 
@@ -700,7 +694,7 @@ mod tests {
         let library = Library::new(&folder);
         let mine = library
             .clips_dir("Test Game")
-            .join("EchoTestGame20260101000000000.mp4");
+            .join("Test Game 2026-01-01 00-00-00.mp4");
         fs::create_dir_all(mine.parent().unwrap()).unwrap();
         fs::copy(&clip, &mine).unwrap();
         // As a recording has them: one before the part cut out, one inside it.

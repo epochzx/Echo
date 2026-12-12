@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use echo_core::config::{ClipTarget, Config, Hotkeys, MEMORY_SECONDS, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::games;
-use echo_core::library::{ClipTime, Library};
+use echo_core::library::{ClipTime, Library, free_name};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -474,7 +474,7 @@ impl Session {
         };
         match (self.whole.wanted, recorder.recording().is_some()) {
             (true, false) => {
-                let path = library.clip_path(&target.title, &local_time());
+                let path = free_name(&library.clip_path(&target.title, &local_time()));
                 println!("recording the session to {}", path.display());
                 // One that is about to be heard starting holds off until that sound is
                 // over, so the sound is not in it.
@@ -694,10 +694,13 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
     (sender, thread)
 }
 
+/// The name is made free here, when the clip before it is already written, so two clips
+/// saved in the same second do not take the same one.
 fn save(path: &Path, clip: &Clip) -> Result<String, Box<dyn Error>> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
+    let path = &free_name(path);
     let written = clip.write(path)?;
     Ok(format!(
         "saved {} ({:.1} s, {} MB, {})",
@@ -721,7 +724,6 @@ fn local_time() -> ClipTime {
         hour: now.wHour,
         minute: now.wMinute,
         second: now.wSecond,
-        millisecond: now.wMilliseconds,
     }
 }
 

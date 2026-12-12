@@ -1136,7 +1136,6 @@ mod tests {
                 hour: 3,
                 minute: 4,
                 second,
-                millisecond: 0,
             };
             let clip = library.clip_path("Pattern", &at);
             fs::create_dir_all(clip.parent().unwrap()).unwrap();

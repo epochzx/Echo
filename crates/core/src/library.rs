@@ -115,19 +115,34 @@ pub fn unfinished(clip: &Path) -> PathBuf {
 }
 
 impl Library {
-    /// Where a clip of `game` saved at `at` goes. The name follows Medal's pattern with
-    /// our own prefix: `Echo<Game><yyyyMMddHHmmssfff>.mp4`, the game without spaces.
+    /// Where a clip of `game` saved at `at` goes: `<Game> yyyy-MM-dd HH-mm-ss.mp4`, which
+    /// says the game and the date at a glance and sorts by time. Two clips saved in the
+    /// same second get the same name here; `free_name` tells them apart.
     pub fn clip_path(&self, game: &str, at: &ClipTime) -> PathBuf {
         let game_folder = folder_name(game);
-        let compact: String = game_folder.split_whitespace().collect();
         self.clips_dir(game).join(format!(
-            "Echo{compact}{:04}{:02}{:02}{:02}{:02}{:02}{:03}.mp4",
-            at.year, at.month, at.day, at.hour, at.minute, at.second, at.millisecond
+            "{game_folder} {:04}-{:02}-{:02} {:02}-{:02}-{:02}.mp4",
+            at.year, at.month, at.day, at.hour, at.minute, at.second
         ))
     }
 }
 
-/// The local wall-clock moment a clip was saved.
+/// `clip`, or, when a clip by that name is there or being written, the same name with
+/// " (2)", " (3)" and on after it.
+pub fn free_name(clip: &Path) -> PathBuf {
+    let taken = |path: &Path| path.exists() || unfinished(path).exists();
+    if !taken(clip) {
+        return clip.to_path_buf();
+    }
+    let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = clip.extension().unwrap_or_default().to_string_lossy();
+    (2..)
+        .map(|n| clip.with_file_name(format!("{stem} ({n}).{extension}")))
+        .find(|path| !taken(path))
+        .expect("some number is free")
+}
+
+/// The local wall-clock moment a clip was saved, to the second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipTime {
     pub year: u16,
@@ -136,7 +151,6 @@ pub struct ClipTime {
     pub hour: u16,
     pub minute: u16,
     pub second: u16,
-    pub millisecond: u16,
 }
 
 /// A game's title as a folder name: the characters Windows forbids are dropped, as are the
@@ -191,13 +205,41 @@ mod tests {
             day: 11,
             hour: 23,
             minute: 13,
-            second: 37,
-            millisecond: 74,
+            second: 7,
         };
         assert_eq!(
             Library::new(r"D:\Echo").clip_path("Battlefield 6", &at),
-            Path::new(r"D:\Echo\Clips\Battlefield 6\EchoBattlefield620261211231337074.mp4")
+            Path::new(r"D:\Echo\Clips\Battlefield 6\Battlefield 6 2026-12-11 23-13-07.mp4")
         );
+        // The characters Windows forbids are left out, as from the game's folder.
+        assert_eq!(
+            Library::new(r"D:\Echo")
+                .clip_path("Call of Duty: Black Ops 7", &at)
+                .file_name()
+                .unwrap(),
+            "Call of Duty Black Ops 7 2026-12-11 23-13-07.mp4"
+        );
+    }
+
+    #[test]
+    fn a_clip_saved_in_the_same_second_gets_a_number() {
+        let folder =
+            std::env::temp_dir().join(format!("echo-free-name-test-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("Alpha 2026-12-11 23-13-07.mp4");
+        assert_eq!(free_name(&clip), clip);
+
+        fs::write(&clip, b"first").unwrap();
+        let second = folder.join("Alpha 2026-12-11 23-13-07 (2).mp4");
+        assert_eq!(free_name(&clip), second);
+
+        // One still being written holds its name too.
+        fs::write(unfinished(&second), b"half written").unwrap();
+        assert_eq!(
+            free_name(&clip),
+            folder.join("Alpha 2026-12-11 23-13-07 (3).mp4")
+        );
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
