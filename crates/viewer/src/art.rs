@@ -54,9 +54,21 @@ fn key_file() -> PathBuf {
     home().join("steamgriddb.key")
 }
 
-/// The key the user has put in the key file, if there is one.
+/// The key file of whoever built this program, as it was when it was built
+/// (`build.rs`), and empty if they had none. It is what the program uses on a PC with no
+/// key file of its own. ⚠️ Anyone holding the program can read the key out of it.
+const BAKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/steamgriddb.key"));
+
+/// The key to ask SteamGridDB with, if there is one: the key file's on this PC, or else
+/// the one baked into the program.
 pub fn key() -> Option<String> {
-    key_in(&fs::read(key_file()).ok()?)
+    key_from(fs::read(key_file()).ok().as_deref(), BAKED)
+}
+
+/// The key in the key file, or, where there is no file or none that holds a key, the
+/// baked one.
+fn key_from(file: Option<&[u8]>, baked: &[u8]) -> Option<String> {
+    file.and_then(key_in).or_else(|| key_in(baked))
 }
 
 /// The key in a file made by hand, however it was saved: as UTF-8 or as the UTF-16 an
@@ -383,6 +395,38 @@ mod tests {
         }
         assert_eq!(key_in(&[0xFF, 0xFE, 0x00]), None);
         assert_eq!(key_in(&[0xC3, 0x28]), None);
+    }
+
+    #[test]
+    fn the_key_file_comes_before_the_key_baked_into_the_program() {
+        let own = "ffffffffffffffffffffffffffffffff";
+        let baked = format!("{KEY}\n");
+        assert_eq!(
+            key_from(Some(own.as_bytes()), baked.as_bytes()),
+            Some(own.to_owned())
+        );
+        // No key file, as on the PC of someone the program was given to, and one that
+        // holds no key: the baked one.
+        assert_eq!(key_from(None, baked.as_bytes()), Some(KEY.to_owned()));
+        assert_eq!(
+            key_from(Some(b"not a key"), baked.as_bytes()),
+            Some(KEY.to_owned())
+        );
+        // Built by someone with no key.
+        assert_eq!(key_from(None, b""), None);
+        assert_eq!(key_from(Some(own.as_bytes()), b""), Some(own.to_owned()));
+    }
+
+    /// Says whether this build has a key baked in, without printing it:
+    /// `cargo test -p replay-viewer says_whether_a_key_is_baked_in -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "says what this PC's build holds"]
+    fn says_whether_a_key_is_baked_in() {
+        println!("a key is baked in: {}", key_in(BAKED).is_some());
+        println!(
+            "it is the key file's: {}",
+            fs::read(key_file()).ok().and_then(|file| key_in(&file)) == key_in(BAKED)
+        );
     }
 
     #[test]
