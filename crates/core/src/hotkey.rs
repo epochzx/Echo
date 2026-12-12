@@ -235,6 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_a_modifier_is_not_the_same_key_without() {
+        // The clip key and the record key as they are at first, each told every key.
+        let mut clip = Tracker::new(Hotkey::parse("F7").unwrap());
+        let mut record = Tracker::new(Hotkey::parse("Alt+F7").unwrap());
+        let mut press = |code, pressed| (clip.key(code, pressed), record.key(code, pressed));
+        assert_eq!(press(ALT, true), (false, false));
+        assert_eq!(
+            press(F7, true),
+            (false, true),
+            "Alt+F7 records and does not clip"
+        );
+        assert_eq!(press(F7, false), (false, false));
+        assert_eq!(press(ALT, false), (false, false));
+        assert_eq!(
+            press(F7, true),
+            (true, false),
+            "F7 clips and does not record"
+        );
+    }
+
+    #[test]
     fn other_keys_do_nothing() {
         let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap());
         assert!(!tracker.key(u16::from(b'W'), true));
