@@ -177,15 +177,11 @@ fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
 
 /// Makes a picture of the frame showing at `time` in `clip`, fitting inside `within`, on
 /// a thread of its own below normal priority, and sends it to `made`: nothing if the clip
-/// gives none. The clip's file is held open until it has been sent. `shape` is the
-/// picture's width and height as the file says, where it does: ⚠️ Windows hands over an
-/// H.265 picture with the rows its encoder added to make up a whole block (1088 of a
-/// 1080 picture), and they are cut off its foot.
+/// gives none. The clip's file is held open until it has been sent.
 pub fn still(
     clip: PathBuf,
     time: Duration,
     within: (u32, u32),
-    shape: Option<(u32, u32)>,
     made: futures::channel::oneshot::Sender<Option<RenderImage>>,
 ) {
     let spawned = std::thread::Builder::new()
@@ -201,7 +197,7 @@ pub fn still(
                         .and_then(|stills| stills.exactly(time))
                         .inspect_err(|e| eprintln!("no still of the clip to crop: {e}"))
                         .ok()
-                        .map(|(_, picture)| drawable(&shown_part(picture, shape)));
+                        .map(|(_, picture)| drawable(&picture));
                     let _ = MFShutdown();
                     picture
                 }
@@ -211,19 +207,6 @@ pub fn still(
     if let Err(e) = spawned {
         eprintln!("no still of the clip to crop: {e}");
     }
-}
-
-/// The part of a decoded picture a clip of `shape` shows: rows past that shape at the
-/// picture's foot cut off.
-fn shown_part(picture: RgbImage, shape: Option<(u32, u32)>) -> RgbImage {
-    let Some((wide, high)) = shape.filter(|(wide, high)| *wide > 0 && *high > 0) else {
-        return picture;
-    };
-    let rows = (u64::from(picture.width()) * u64::from(high)).div_ceil(u64::from(wide)) as u32;
-    if rows == 0 || rows >= picture.height() {
-        return picture;
-    }
-    image::imageops::crop_imm(&picture, 0, 0, picture.width(), rows).to_image()
 }
 
 /// A picture as GPUI draws one: blue first, and nothing see-through.
@@ -253,22 +236,6 @@ mod tests {
         assert_eq!(long.len(), MOST);
         assert_eq!(long[0], Duration::ZERO);
         assert!(long[MOST - 1] < Duration::from_secs(600));
-    }
-
-    #[test]
-    fn a_still_loses_the_rows_the_clip_does_not_show() {
-        // 1088 rows handed over, scaled to 1906 by 1080, of a 1920 by 1080 clip.
-        let handed = RgbImage::new(1906, 1080);
-        assert_eq!(
-            shown_part(handed.clone(), Some((1920, 1080))).dimensions(),
-            (1906, 1073)
-        );
-        // A picture of the clip's own shape, or a clip that does not say, is left whole.
-        assert_eq!(
-            shown_part(handed.clone(), Some((1906, 1080))).dimensions(),
-            (1906, 1080)
-        );
-        assert_eq!(shown_part(handed, None).dimensions(), (1906, 1080));
     }
 
     #[test]

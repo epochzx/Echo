@@ -378,6 +378,10 @@ impl Player {
                 if let Some((clip, muted)) = this.leave() {
                     write_muted(&clip, muted);
                 }
+                // A crop being saved stops with the player: nothing else would keep the
+                // gallery from compressing or cutting the clip meanwhile, into the same
+                // file beside it.
+                this.stop_saving_crop();
                 // GPUI keeps a drawn picture until told to drop it.
                 for picture in this.strip.drain(..).flatten().chain(this.still.take()) {
                     cx.drop_image(picture, None);
@@ -858,15 +862,16 @@ impl Player {
         self.cropping = true;
         let (made, still) = oneshot::channel();
         let time = Duration::from_secs_f64(self.at.max(0.));
-        filmstrip::still(
-            self.clip.path.clone(),
-            time,
-            STILL_WITHIN,
-            self.picture_size,
-            made,
-        );
+        filmstrip::still(self.clip.path.clone(), time, STILL_WITHIN, made);
         self._still = cx.spawn(async move |this, cx| {
             let Ok(Some(still)) = still.await else {
+                // No still, no frame: the crop closes and says so.
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    if this.cropping {
+                        this.close_crop(cx);
+                        this.problem = Some("No picture of the clip to crop could be made.".into());
+                    }
+                });
                 return;
             };
             let _ = this.update(cx, |this: &mut Self, cx| {
@@ -1263,8 +1268,8 @@ impl Player {
                     })
                 })
                 .await;
-            // Left before it was done, the gallery sees the clip's file changed on its own
-            // (`Gallery::show`).
+            // The player left stops it; one that ended as it was stopped is seen by the
+            // gallery as the clip's file changed (`Gallery::show`).
             let _ = this.update_in(cx, |this, window, cx| {
                 this.crop_saving = None;
                 this.saved(over, muted, written, window, cx);
@@ -1362,8 +1367,11 @@ impl Player {
             Err(e) => {
                 self.problem = Some(format!("The clip was not saved: {e}").into());
                 // The clip was let go of to be written over, and a copy's is still open.
+                // The crop asked for stands: the clip is as it was.
                 if over {
+                    let crop = self.crop;
                     self.open(window, cx);
+                    self.crop = crop;
                 }
             }
         }

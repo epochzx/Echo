@@ -14,10 +14,11 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, RgbImage, imageops};
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFStartup, MFVideoFormat_RGB32,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+    MFSTARTUP_FULL, MFStartup, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{HSTRING, Interface};
@@ -182,7 +183,8 @@ impl Stills {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(VIDEO, true)?;
 
-            let native = size_of_frames(&reader.GetNativeMediaType(VIDEO, 0)?)?;
+            let native = reader.GetNativeMediaType(VIDEO, 0)?;
+            let native = shown_size(&native).map_or_else(|| size_of_frames(&native), Ok)?;
             if reader
                 .SetCurrentMediaType(VIDEO, None, &pixels(Some(fit(native, within)))?)
                 .is_err()
@@ -271,6 +273,24 @@ unsafe fn pixels(size: Option<(u32, u32)>) -> windows::core::Result<IMFMediaType
         }
         Ok(kind)
     }
+}
+
+/// The width and height of the part of its frames a clip shows, where its picture says.
+/// ⚠️ An encoder makes up a picture to whole blocks (1080 rows to 1088, a 1098 by 618
+/// crop to 1120 by 640) and says which part is shown. Windows' reader honours that, but
+/// asked for pictures of the made-up frame's size it letterboxes the part shown into
+/// them: the reader is asked for the part's own shape.
+unsafe fn shown_size(kind: &IMFMediaType) -> Option<(u32, u32)> {
+    // An `MFVideoArea`: where the part starts across and down, then its width and height.
+    let mut area = [0u8; 16];
+    unsafe {
+        kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None)
+            .ok()?;
+    }
+    let side = |at: usize| i32::from_le_bytes(area[at..at + 4].try_into().unwrap_or_default());
+    let (width, height) = (side(8), side(12));
+    (width > 0 && height > 0 && width <= 16_384 && height <= 16_384)
+        .then_some((width as u32, height as u32))
 }
 
 unsafe fn size_of_frames(kind: &IMFMediaType) -> Result<(u32, u32), Box<dyn Error>> {
