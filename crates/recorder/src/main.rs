@@ -540,19 +540,17 @@ impl Session {
             return Ok(false);
         }
         // Another game or window is recorded once the last recording has stopped, so the
-        // two are never held at once. Settings applied anew start the new one first, so
-        // that settings it cannot start with leave the last one running.
-        if !anew {
+        // two are never held at once, and the last starts again if the new one cannot.
+        // Settings applied anew start the new one first, so that settings it cannot start
+        // with leave the last one running.
+        let last = if anew {
+            None
+        } else {
+            let last = self.running.as_ref().map(|(_, target)| target.clone());
             self.stop();
-        }
-        let only = wanted.window.map(|window| HWND(window as _));
-        match Recorder::start(
-            &config.capture,
-            &config.audio,
-            only,
-            wanted.process,
-            &config.library_dir,
-        ) {
+            last
+        };
+        match start(config, &wanted) {
             Ok(recorder) => {
                 println!("recording {}: {}", wanted.title, recorder.describe());
                 println!("sound: {}", recorder.sound());
@@ -563,6 +561,12 @@ impl Session {
                 Ok(true)
             }
             Err(e) => {
+                if let Some(last) = last
+                    && let Ok(recorder) = start(config, &last)
+                {
+                    println!("recording {} again: {}", last.title, recorder.describe());
+                    self.running = Some((recorder, last));
+                }
                 self.refused = Some(wanted);
                 Err(e)
             }
@@ -677,6 +681,17 @@ unsafe extern "system" fn on_console_signal(_kind: u32) -> BOOL {
 }
 
 /// Writing a clip takes a moment, so it happens off the thread that hears the hotkey.
+/// Starts recording `target` as the settings say.
+fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
+    Recorder::start(
+        &config.capture,
+        &config.audio,
+        target.window.map(|window| HWND(window as _)),
+        target.process,
+        &config.library_dir,
+    )
+}
+
 fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel::<(PathBuf, Clip)>();
     let thread = std::thread::Builder::new()
