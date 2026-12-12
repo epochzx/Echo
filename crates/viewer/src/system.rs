@@ -48,6 +48,21 @@ pub fn start_with_windows(on: bool) -> io::Result<()> {
     turn(&WINDOWS, on.then(|| command(&viewer)).as_deref())
 }
 
+/// Takes Windows' entry away if it starts this viewer, as this copy is uninstalled. One
+/// that starts a copy somewhere else is that copy's, and stays.
+pub fn forget_this_viewer() -> io::Result<()> {
+    let viewer = std::env::current_exe()?;
+    if starts(&WINDOWS, &command(&viewer)) {
+        turn(&WINDOWS, None)?;
+    }
+    Ok(())
+}
+
+/// Whether the entry is there and runs `command`, switched off in Windows' settings or not.
+fn starts(list: &List, command: &str) -> bool {
+    text(list.run, list.name).is_some_and(|runs| runs.eq_ignore_ascii_case(command))
+}
+
 /// Whether a viewer Windows started as the user signed in starts the recorder and ends
 /// there, with no window. With settings that cannot be read it opens the window, which
 /// says why: the recorder does not start with those either.
@@ -73,8 +88,7 @@ fn command(viewer: &Path) -> String {
 /// Whether the entry is there, runs `command`, and has not been switched off in Windows'
 /// own settings. An entry for a copy of the viewer somewhere else is not this one's.
 fn is_on(list: &List, command: &str) -> bool {
-    text(list.run, list.name).is_some_and(|runs| runs.eq_ignore_ascii_case(command))
-        && !switched_off(list)
+    starts(list, command) && !switched_off(list)
 }
 
 /// Writes the entry, or takes it away. Windows' note that the user switched it off goes
@@ -233,6 +247,8 @@ mod tests {
         };
         note(3);
         assert!(!is_on(&list, &ours));
+        // Switched off, it still starts this viewer's command: an uninstall takes it away.
+        assert!(starts(&list, &ours) && !starts(&list, &theirs));
         note(2);
         assert!(is_on(&list, &ours));
         note(3);

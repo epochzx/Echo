@@ -29,9 +29,10 @@ pub fn take_part() {
         .set_auto_apply_on_startup(false)
         .on_before_uninstall_fast_callback(|_| {
             // The recorder runs from the folder about to go, and Windows would go on
-            // starting a viewer that is not there.
+            // starting a viewer that is not there. ⚠️ The recorder stopped is whichever
+            // runs: on a PC that also runs a copy built from source, it may be that one's.
             stop_recorder();
-            let _ = system::start_with_windows(false);
+            let _ = system::forget_this_viewer();
         })
         .run();
 }
