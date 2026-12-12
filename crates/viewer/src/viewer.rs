@@ -15,9 +15,9 @@ use replay_core::library::{ClipFile, Library};
 
 use crate::gallery::{Gallery, Open};
 use crate::player::Player;
-use crate::settings::{Saved, Settings, hotkey_cap};
+use crate::settings::{ArtKeyChanged, Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
-use crate::{format, link, logo, player, theme};
+use crate::{art, format, link, logo, player, theme};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
@@ -54,9 +54,9 @@ pub struct Viewer {
     /// once one of them has given it.
     logo_from: Vec<String>,
     logo: Option<Arc<RenderImage>>,
-    /// The file the art behind the game's name was last looked for in, and the art once
-    /// it has been made from it.
-    art_from: String,
+    /// The game the art behind the name was last looked for, with Steam's picture of it,
+    /// and the art once it has been found and made.
+    art_of: Option<(String, String)>,
     art: Option<Arc<RenderImage>>,
     problem: Option<SharedString>,
     _logo: Task<()>,
@@ -64,6 +64,7 @@ pub struct Viewer {
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
+    _keyed: Subscription,
     _opened: Subscription,
     _player: Option<Subscription>,
 }
@@ -91,6 +92,10 @@ impl Viewer {
                 .update(cx, |gallery, cx| gallery.set_library(library, cx));
             cx.notify();
         });
+        // A key just given may find art for the game being played now.
+        let keyed = cx.subscribe(&settings, |this: &mut Self, _, _: &ArtKeyChanged, cx| {
+            this.find_art_again(cx);
+        });
         let looking = cx.spawn(async move |this, cx| {
             let mut looks = 0u32;
             loop {
@@ -113,7 +118,7 @@ impl Viewer {
             switch_button: Rc::default(),
             logo_from: Vec::new(),
             logo: None,
-            art_from: String::new(),
+            art_of: None,
             art: None,
             problem: None,
             _logo: Task::ready(()),
@@ -121,6 +126,7 @@ impl Viewer {
             _looking: looking,
             _switched: Task::ready(()),
             _saved: saved,
+            _keyed: keyed,
             _opened: opened,
             _player: None,
         };
@@ -208,31 +214,44 @@ impl Viewer {
     /// as the logo is: off the window's thread, and only when the game is another.
     fn find_art(&mut self, cx: &mut Context<Self>) {
         let status = self.recorder.as_ref().and_then(Option::as_ref);
-        let from = format::art(status);
-        if from == self.art_from {
+        let of = format::art(status).map(|(game, steam)| (game.to_owned(), steam.to_owned()));
+        if of == self.art_of {
             return;
         }
-        let from = from.to_owned();
-        self.art_from.clone_from(&from);
+        self.art_of.clone_from(&of);
         if let Some(old) = self.art.take() {
             cx.drop_image(old, None);
         }
         // The art is dimmed into the bar's own colour.
         let panel = theme::panel();
         let under = [panel.r, panel.g, panel.b].map(|colour| (colour * 255.).round() as u8);
-        self._art = if from.is_empty() {
-            Task::ready(())
-        } else {
-            cx.spawn(async move |this, cx| {
+        // Whatever was being found is for a game that is no longer the one named. A
+        // picture being fetched for it is still kept for when it next is.
+        self._art = match of {
+            None => Task::ready(()),
+            Some((game, steam)) => cx.spawn(async move |this, cx| {
+                // Finding it can mean asking SteamGridDB, which is not quick.
                 let art = cx
-                    .background_spawn(async move { logo::art(&from, under) })
+                    .background_spawn(async move {
+                        let file = art::find(&game, &steam, &art::folder(), art::key().as_deref())?;
+                        logo::art(&file, under)
+                    })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.art = art.map(Arc::new);
+                    // The settings page says whether the key was turned away.
+                    this.settings.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 });
-            })
+            }),
         };
+    }
+
+    /// Looks for the art again, for a key that has been given or taken away.
+    fn find_art_again(&mut self, cx: &mut Context<Self>) {
+        self.art_of = None;
+        self.find_art(cx);
+        cx.notify();
     }
 
     /// Drops the list of open games down from the top bar, or closes it.

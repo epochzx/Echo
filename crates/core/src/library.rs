@@ -123,8 +123,9 @@ pub struct ClipTime {
 }
 
 /// A game's title as a folder name: the characters Windows forbids are dropped, as are the
-/// trailing dots and spaces it strips silently.
-fn folder_name(game: &str) -> String {
+/// trailing dots and spaces it strips silently. A file kept for the game is named the
+/// same way.
+pub fn folder_name(game: &str) -> String {
     let kept: String = game
         .chars()
         .filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c))

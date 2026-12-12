@@ -1,9 +1,9 @@
 //! A game's logo, for beside its name: Steam's small picture of the game, or the icon its
 //! program file carries, which is the one Windows shows for it on the taskbar. And the
-//! art behind the name: Steam's wide picture of the game, dimmed for the words over it.
+//! art behind the name: a wide picture of the game, dimmed for the words over it.
 //!
-//! All are files on disk, named by the recorder. Nothing here goes near a running game,
-//! and nothing is fetched from anywhere.
+//! All are read from files on disk. Nothing here goes near a running game, and nothing
+//! here is fetched from anywhere: which file holds a game's art is `art.rs`'s to say.
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -39,8 +39,8 @@ const BRIGHTEST: f32 = 0.42;
 
 /// The art in `file` as it is drawn behind a game's name, over a bar of the colour `under`
 /// (red, green, blue). `None` if the file gives no picture.
-pub fn art(file: &str, under: [u8; 3]) -> Option<RenderImage> {
-    let picture = backdrop(Path::new(file), under)?;
+pub fn art(file: &Path, under: [u8; 3]) -> Option<RenderImage> {
+    let picture = backdrop(file, under)?;
     Some(RenderImage::new(vec![Frame::new(picture)]))
 }
 
@@ -321,7 +321,7 @@ mod tests {
         let broken = folder.join("broken.jpg");
         std::fs::write(&broken, "not a picture").unwrap();
         assert!(backdrop(&broken, under).is_none());
-        assert!(art("Q:\\no\\such\\library_hero.jpg", under).is_none());
+        assert!(art(Path::new("Q:\\no\\such\\library_hero.jpg"), under).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

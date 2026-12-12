@@ -98,13 +98,13 @@ pub fn logo(status: Option<&Status>) -> &[String] {
     }
 }
 
-/// The file the art behind the game's name is taken from. Empty unless the top bar names
-/// a game and there is art of it.
-pub fn art(status: Option<&Status>) -> &str {
-    match status {
-        Some(status) if clipping(Some(status)).1.is_some() => &status.art,
-        _ => "",
-    }
+/// What art goes behind the game's name: the game, and the file holding Steam's picture
+/// of it, which is empty for a game Steam has none of. `None` unless the top bar names a
+/// game.
+pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
+    let status = status?;
+    let game = clipping(Some(status)).1?;
+    Some((game, &status.art))
 }
 
 /// The open games the top bar offers to switch between, in order of title. None unless
@@ -235,13 +235,16 @@ mod tests {
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
-        assert!(logo(None).is_empty() && art(None).is_empty());
+        assert!(logo(None).is_empty() && art(None).is_none());
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
         let game = status("Battlefield 6", false, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
         assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
-        assert_eq!(art(Some(&game)), "C:\\Games\\library_hero.jpg");
+        assert_eq!(
+            art(Some(&game)),
+            Some(("Battlefield 6", "C:\\Games\\library_hero.jpg"))
+        );
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
@@ -249,7 +252,7 @@ mod tests {
         // A logo and art go with a game's name, and no name is shown for these.
         for nameless in [&idle, &desktop, &screen] {
             assert!(logo(Some(nameless)).is_empty());
-            assert!(art(Some(nameless)).is_empty());
+            assert!(art(Some(nameless)).is_none());
         }
         assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
     }

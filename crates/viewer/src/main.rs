@@ -5,6 +5,7 @@
 // is sent somewhere: `replay-viewer 2> viewer.log`.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod art;
 mod files;
 mod filmstrip;
 mod format;
@@ -18,6 +19,7 @@ mod thumbnails;
 mod trim;
 mod video;
 mod viewer;
+mod web;
 mod widgets;
 
 use futures::StreamExt;
