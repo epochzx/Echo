@@ -7,19 +7,22 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, RgbImage, imageops};
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
+    IMF2DBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_FULL, MFStartup, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{HSTRING, Interface};
+
+use crate::trim;
 
 /// A thumbnail fits inside this, keeping the clip's shape.
 const WIDTH: u32 = 480;
@@ -109,8 +112,9 @@ fn run(queue: &Queue, done: &UnboundedSender<Done>) {
 
 /// Writes the picture for one clip. The file appears whole or not at all.
 pub fn make(clip: &Path, picture: &Path) -> Result<(), Box<dyn Error>> {
-    let frame = first_frame(clip)?;
-    let (width, height) = fit(frame.width(), frame.height());
+    // A clip starts on a keyframe, so this is one frame's work however long the clip is.
+    let (_, frame) = Stills::open(clip, (WIDTH, HEIGHT))?.read()?;
+    let (width, height) = fit((frame.width(), frame.height()), (WIDTH, HEIGHT));
     let small = if (width, height) == frame.dimensions() {
         frame
     } else {
@@ -133,14 +137,16 @@ pub fn make(clip: &Path, picture: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The largest size inside the thumbnail's bounds with the same shape as the clip.
-fn fit(width: u32, height: u32) -> (u32, u32) {
+/// The largest size inside `within` with the same shape as a picture of `size`, never
+/// larger than the picture.
+fn fit(size: (u32, u32), within: (u32, u32)) -> (u32, u32) {
+    let (width, height) = size;
     if width == 0 || height == 0 {
-        return (WIDTH, HEIGHT);
+        return within;
     }
     let scale = f64::min(
-        f64::from(WIDTH) / f64::from(width),
-        f64::from(HEIGHT) / f64::from(height),
+        f64::from(within.0) / f64::from(width),
+        f64::from(within.1) / f64::from(height),
     )
     .min(1.);
     (
@@ -149,47 +155,85 @@ fn fit(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-/// Decodes the clip's first picture. A clip starts on a keyframe, so this is one frame's
-/// work however long the clip is.
-fn first_frame(clip: &Path) -> Result<RgbImage, Box<dyn Error>> {
-    unsafe {
-        let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 1)?;
-        let attributes = attributes.ok_or("no attributes")?;
-        // Lets the reader turn the decoder's output into plain pixels, and scale it.
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        let reader: IMFSourceReader =
-            MFCreateSourceReaderFromURL(&HSTRING::from(clip.as_os_str()), &attributes)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader.SetStreamSelection(VIDEO, true)?;
+/// A clip opened to take still pictures from. Windows' media library must be running on
+/// the thread that uses it.
+pub struct Stills {
+    reader: IMFSourceReader,
+    width: u32,
+    height: u32,
+    stride: i32,
+}
 
-        let native = size_of_frames(&reader.GetNativeMediaType(VIDEO, 0)?)?;
-        // Scaled by the reader if it will, by us afterwards if it will not.
-        let wanted = fit(native.0, native.1);
-        if reader
-            .SetCurrentMediaType(VIDEO, None, &pixels(Some(wanted))?)
-            .is_err()
-        {
-            reader.SetCurrentMediaType(VIDEO, None, &pixels(None)?)?;
+impl Stills {
+    /// Opens `clip` for pictures that fit inside `within`: scaled by the reader if it
+    /// will, left at the clip's own size if it will not.
+    pub fn open(clip: &Path, within: (u32, u32)) -> Result<Self, Box<dyn Error>> {
+        unsafe {
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 2)?;
+            let attributes = attributes.ok_or("no attributes")?;
+            // Lets the reader turn the decoder's output into plain pixels, and scale it.
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            // ⚠️ Has the decoder hand each picture over as soon as it has it. Without
+            // this the first picture after a seek took about a second to come.
+            attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromURL(&HSTRING::from(clip.as_os_str()), &attributes)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(VIDEO, true)?;
+
+            let native = size_of_frames(&reader.GetNativeMediaType(VIDEO, 0)?)?;
+            if reader
+                .SetCurrentMediaType(VIDEO, None, &pixels(Some(fit(native, within)))?)
+                .is_err()
+            {
+                reader.SetCurrentMediaType(VIDEO, None, &pixels(None)?)?;
+            }
+            let kind = reader.GetCurrentMediaType(VIDEO)?;
+            let (width, height) = size_of_frames(&kind)?;
+            let stride = kind
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map_or(width as i32 * 4, |stride| stride as i32);
+            Ok(Self {
+                reader,
+                width,
+                height,
+                stride,
+            })
         }
-        let kind = reader.GetCurrentMediaType(VIDEO)?;
-        let (width, height) = size_of_frames(&kind)?;
-        let stride = kind
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .map_or(width as i32 * 4, |stride| stride as i32);
+    }
 
+    /// The next picture in the clip and its time: the first, on a clip just opened.
+    pub fn read(&self) -> Result<(Duration, RgbImage), Box<dyn Error>> {
         for _ in 0..PATIENCE {
-            let mut flags = 0;
+            let (mut flags, mut at) = (0, 0);
             let mut sample: Option<IMFSample> = None;
-            reader.ReadSample(VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample))?;
-            if let Some(sample) = sample {
-                return picture(&sample, width, height, stride);
+            unsafe {
+                self.reader.ReadSample(
+                    VIDEO,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut at),
+                    Some(&mut sample),
+                )?;
+                if let Some(sample) = sample {
+                    let picture = picture(&sample, self.width, self.height, self.stride)?;
+                    return Ok((trim::time(at), picture));
+                }
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
         }
         Err("the clip has no picture".into())
+    }
+
+    /// The picture the clip can show soonest for `time`: the keyframe a seek there lands
+    /// on, at or just before it. One frame's work, wherever in the clip it is.
+    pub fn at(&self, time: Duration) -> Result<(Duration, RgbImage), Box<dyn Error>> {
+        unsafe { trim::seek(&self.reader, trim::ticks(time))? };
+        self.read()
     }
 }
 
@@ -272,15 +316,17 @@ mod tests {
 
     #[test]
     fn a_thumbnail_keeps_the_clips_shape() {
-        assert_eq!(fit(2560, 1440), (480, 270));
-        assert_eq!(fit(3440, 1440), (480, 201));
-        assert_eq!(fit(1080, 1920), (152, 270));
+        let within = (WIDTH, HEIGHT);
+        assert_eq!(fit((2560, 1440), within), (480, 270));
+        assert_eq!(fit((3440, 1440), within), (480, 201));
+        assert_eq!(fit((1080, 1920), within), (152, 270));
+        assert_eq!(fit((2560, 1440), (192, 108)), (192, 108));
     }
 
     #[test]
     fn a_small_clip_is_not_blown_up() {
-        assert_eq!(fit(320, 180), (320, 180));
-        assert_eq!(fit(0, 0), (WIDTH, HEIGHT));
+        assert_eq!(fit((320, 180), (WIDTH, HEIGHT)), (320, 180));
+        assert_eq!(fit((0, 0), (WIDTH, HEIGHT)), (WIDTH, HEIGHT));
     }
 
     /// Makes the picture for a real clip with no window open, for checking by numbers:

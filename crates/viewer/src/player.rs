@@ -5,14 +5,15 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Rgba, SharedString, Task, Window, canvas, div, prelude::*, px,
-    relative,
+    MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Subscription, Task, Window,
+    canvas, div, img, prelude::*, px, relative,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use replay_core::library::{ClipFile, Library};
@@ -20,11 +21,18 @@ use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
 use crate::widgets::{button, icon, icon_by_words};
-use crate::{format, theme, trim};
+use crate::{filmstrip, format, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
-const BAR: f32 = 46.;
+const BAR: f32 = 56.;
 const GRIP: f32 = 10.;
+/// Height of the row of times over the bar, and the gap between the two.
+const RULER: f32 = 18.;
+const RULER_GAP: f32 = 4.;
+/// Width and height of the tab on top of the line where play is.
+const TAB: (f32, f32) = (12., 15.);
+/// The shape pictures along the bar are taken to have until the clip's own is known.
+const USUAL_SHAPE: f32 = 16. / 9.;
 /// A press this close to a handle takes hold of it.
 const REACH: f32 = 4.;
 /// The two handles are never closer together than this many seconds.
@@ -76,11 +84,17 @@ pub struct Player {
     holding: Option<Grip>,
     /// Where the trim bar's track is on the window.
     track: Rc<Cell<Bounds<Pixels>>>,
+    /// Pictures of the clip along its length, each there once it has been made.
+    strip: Vec<Option<Arc<RenderImage>>>,
+    /// Holds the clip's file open while they are being made.
+    making: Option<filmstrip::Making>,
     saving: bool,
     note: Option<SharedString>,
     problem: Option<SharedString>,
     keys: FocusHandle,
     _events: Task<()>,
+    _pictures: Task<()>,
+    _released: Subscription,
 }
 
 impl EventEmitter<Event> for Player {}
@@ -108,11 +122,20 @@ impl Player {
             wanted: None,
             holding: None,
             track: Default::default(),
+            strip: Vec::new(),
+            making: None,
             saving: false,
             note: None,
             problem: None,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
+            _pictures: Task::ready(()),
+            // GPUI keeps a drawn picture until told to drop it.
+            _released: cx.on_release(|this: &mut Self, cx| {
+                for picture in this.strip.drain(..).flatten() {
+                    cx.drop_image(picture, None);
+                }
+            }),
         };
         player.open(window, cx);
         window.focus(&player.keys, cx);
@@ -124,6 +147,12 @@ impl Player {
         self.video = None;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
+        // The pictures along the bar are of the file as it was.
+        self.making = None;
+        self._pictures = Task::ready(());
+        for picture in self.strip.drain(..).flatten() {
+            cx.drop_image(picture, Some(window));
+        }
 
         let (events, mut happened) = mpsc::unbounded::<Happened>();
         self._events = cx.spawn(async move |this, cx| {
@@ -162,6 +191,7 @@ impl Player {
                 if let Some(length) = video.length() {
                     self.length = length;
                     self.end = length;
+                    self.picture_the_clip(cx);
                     // `REPLAY_SHOW=trimmed` opens with the handles moved in, for a look.
                     if crate::shown("trimmed") {
                         self.start = length * 0.25;
@@ -201,6 +231,32 @@ impl Player {
             }
         }
         cx.notify();
+    }
+
+    /// Starts making the pictures shown along the trim bar. Each shows as it arrives.
+    fn picture_the_clip(&mut self, cx: &mut Context<Self>) {
+        if self.making.is_some() || !self.strip.is_empty() {
+            return;
+        }
+        let times = filmstrip::times(self.length);
+        self.strip = vec![None; times.len()];
+        let (made, mut pictures) = mpsc::unbounded();
+        self.making = Some(filmstrip::start(self.clip.path.clone(), times, made));
+        self._pictures = cx.spawn(async move |this, cx| {
+            while let Some((place, picture)) = pictures.next().await {
+                let kept = this.update(cx, |this: &mut Self, cx| {
+                    if let Some(slot) = this.strip.get_mut(place) {
+                        *slot = Some(Arc::new(picture));
+                        cx.notify();
+                    }
+                });
+                if kept.is_err() {
+                    return;
+                }
+            }
+            // All made: the clip's file is no longer held for them.
+            let _ = this.update(cx, |this: &mut Self, _| this.making = None);
+        });
     }
 
     /// Moves to `seconds` into the clip. The engine is asked for one place at a time, and
@@ -274,11 +330,17 @@ impl Player {
         let track = self.track.get();
         let width = f32::from(track.size.width);
         let x = f32::from(event.position.x - track.origin.x);
-        let grip = grip_at(
-            x,
-            (self.start / self.length) as f32 * width,
-            (self.end / self.length) as f32 * width,
-        );
+        // Over the bar, among the times, a press only ever moves play: that is where the
+        // tab on the line is taken hold of, handle under it or not.
+        let grip = if event.position.y < track.origin.y {
+            Grip::Playhead
+        } else {
+            grip_at(
+                x,
+                (self.start / self.length) as f32 * width,
+                (self.end / self.length) as f32 * width,
+            )
+        };
         if self.playing
             && let Some(video) = &self.video
         {
@@ -332,6 +394,8 @@ impl Player {
         }
         if over {
             self.video = None;
+            // Nor while pictures are still being made of it.
+            self.making = None;
         }
         self.playing = false;
         self.saving = true;
@@ -416,9 +480,13 @@ impl Player {
                     .child(icon_by_words(BACK).text_size(px(12.)))
                     .child("Clips"),
             )
+            // ⚠️ The button's label, the game and the file's name are one size of text, so
+            // that all three sit on one line of writing: text of two sizes, each in the
+            // middle of the bar, does not.
             .child(
                 div()
                     .flex_none()
+                    .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(SharedString::from(self.clip.game.clone())),
             )
@@ -479,14 +547,6 @@ impl Player {
             format::moment(self.at),
             format::moment(self.length)
         );
-        let kept = self.trimmed().then(|| {
-            format!(
-                "Keeping {} to {} \u{b7} {}",
-                format::moment(self.start),
-                format::moment(self.end),
-                format::moment(self.end - self.start)
-            )
-        });
         let said = self.problem.clone().or_else(|| self.note.clone());
         let failed = self.problem.is_some();
         div()
@@ -514,15 +574,6 @@ impl Player {
                     .child(icon(if self.playing { PAUSE } else { PLAY }).text_size(px(13.))),
             )
             .child(div().flex_none().text_sm().child(times))
-            .when_some(kept, |row, kept| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(kept),
-                )
-            })
             .child(
                 div()
                     .flex_1()
@@ -556,109 +607,174 @@ impl Player {
             )
     }
 
-    /// The times along the top of the trim bar, and under them the bar: the part kept lit
-    /// between its two handles, the rest dimmed, and a line where play is.
+    /// The pictures of the clip that lie along the trim bar, side by side at the clip's
+    /// own shape, each showing where in the clip its place starts.
+    fn pictures(&self) -> impl IntoElement {
+        let track = self.track.get().size;
+        let shape = self
+            .video
+            .as_ref()
+            .and_then(|video| video.size())
+            .map_or(USUAL_SHAPE, |(width, height)| {
+                width as f32 / height.max(1) as f32
+            });
+        let shown = if self.strip.is_empty() {
+            0
+        } else {
+            filmstrip::across(f32::from(track.width), f32::from(track.height), shape)
+        };
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .children((0..shown).map(|place| {
+                let picture = self
+                    .strip
+                    .get(filmstrip::picture_for(place, shown, self.strip.len()))
+                    .cloned()
+                    .flatten();
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .relative()
+                    .when_some(picture, |space, picture| {
+                        space.child(
+                            img(picture)
+                                .absolute()
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+            }))
+    }
+
+    /// The times along the top of the trim bar, and under them the bar: pictures of the
+    /// clip along it, the part kept framed between its two handles, the rest dimmed, and
+    /// over both a line with a tab on top where play is.
     fn trim_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let length = self.length.max(f64::MIN_POSITIVE);
         let along = |seconds: f64| relative((seconds / length).clamp(0., 1.) as f32);
-        let tint = |a| Rgba {
-            a,
-            ..theme::accent()
-        };
+        let dimmed = || div().absolute().h_full().bg(gpui::black().opacity(0.62));
         let place = self.track.clone();
-        div()
-            .px_4()
-            .pb_4()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap_1()
-            .child(div().relative().mx(px(GRIP)).h(px(16.)).children(
-                ticks(self.length).into_iter().map(|tick| {
+        div().px_4().pb_4().flex_none().child(
+            div()
+                .id("trim")
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(px(RULER_GAP))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.take_hold(event, cx);
+                    }),
+                )
+                .child(div().relative().mx(px(GRIP)).h(px(RULER)).children(
+                    ticks(self.length).into_iter().map(|tick| {
+                        div()
+                            .absolute()
+                            .left(along(tick))
+                            .h_full()
+                            .pl_1()
+                            .border_l_1()
+                            .border_color(theme::border())
+                            .text_xs()
+                            .line_height(relative(1.))
+                            .text_color(theme::faint())
+                            .child(format::length(Duration::from_secs_f64(tick)))
+                    }),
+                ))
+                .child(
+                    div()
+                        .h(px(BAR))
+                        .rounded_md()
+                        .bg(theme::panel())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            div()
+                                .relative()
+                                .mx(px(GRIP))
+                                .h_full()
+                                .child(
+                                    canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                                        .absolute()
+                                        .size_full(),
+                                )
+                                .child(self.pictures())
+                                // What is cut off at either end.
+                                .child(dimmed().left_0().w(along(self.start)))
+                                .child(dimmed().left(along(self.end)).right_0())
+                                // The part kept.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(along(self.start))
+                                        .w(along(self.end - self.start))
+                                        .h_full()
+                                        .border_t_2()
+                                        .border_b_2()
+                                        .border_color(theme::accent()),
+                                )
+                                // Its two handles, outside it at either end.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(along(self.start))
+                                        .ml(px(-GRIP))
+                                        .w(px(GRIP))
+                                        .h_full()
+                                        .rounded_l_md()
+                                        .bg(theme::accent())
+                                        .cursor_col_resize(),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(along(self.end))
+                                        .w(px(GRIP))
+                                        .h_full()
+                                        .rounded_r_md()
+                                        .bg(theme::accent())
+                                        .cursor_col_resize(),
+                                ),
+                        ),
+                )
+                // Where play is: a line down through the times and the bar, as wide a
+                // run as the bar's track, with a tab on top to take hold of.
+                .child(
                     div()
                         .absolute()
-                        .left(along(tick))
-                        .h_full()
-                        .pl_1()
-                        .border_l_1()
-                        .border_color(theme::border())
-                        .text_xs()
-                        .line_height(relative(1.))
-                        .text_color(theme::faint())
-                        .child(format::length(Duration::from_secs_f64(tick)))
-                }),
-            ))
-            .child(
-                div()
-                    .id("trim")
-                    .h(px(BAR))
-                    .rounded_md()
-                    .bg(theme::panel())
-                    .border_1()
-                    .border_color(theme::border())
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.take_hold(event, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .mx(px(GRIP))
-                            .h_full()
-                            .child(
-                                canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
-                                    .absolute()
-                                    .size_full(),
-                            )
-                            // The part kept.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(along(self.start))
-                                    .w(along(self.end - self.start))
-                                    .h_full()
-                                    .bg(tint(0.22))
-                                    .border_t_2()
-                                    .border_b_2()
-                                    .border_color(theme::accent()),
-                            )
-                            // Its two handles, outside it at either end.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(along(self.start))
-                                    .ml(px(-GRIP))
-                                    .w(px(GRIP))
-                                    .h_full()
-                                    .rounded_l_md()
-                                    .bg(theme::accent())
-                                    .cursor_col_resize(),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(along(self.end))
-                                    .w(px(GRIP))
-                                    .h_full()
-                                    .rounded_r_md()
-                                    .bg(theme::accent())
-                                    .cursor_col_resize(),
-                            )
-                            // Where play is.
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(along(self.at))
-                                    .ml(px(-1.))
-                                    .w(px(2.))
-                                    .h_full()
-                                    .bg(theme::text()),
-                            ),
-                    ),
-            )
+                        .top_0()
+                        .bottom_0()
+                        .left(px(GRIP))
+                        .right(px(GRIP))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(along(self.at))
+                                .ml(px(-1.))
+                                .w(px(2.))
+                                .h_full()
+                                .bg(theme::text()),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(along(self.at))
+                                .ml(px(-TAB.0 / 2.))
+                                .w(px(TAB.0))
+                                .h(px(TAB.1))
+                                .rounded_t(px(3.))
+                                .rounded_b(px(TAB.0 / 2.))
+                                .bg(theme::text()),
+                        ),
+                ),
+        )
     }
 }
 

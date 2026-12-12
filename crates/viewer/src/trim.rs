@@ -146,11 +146,11 @@ fn now() -> ClipTime {
     }
 }
 
-fn ticks(time: Duration) -> i64 {
+pub(crate) fn ticks(time: Duration) -> i64 {
     (time.as_nanos() / 100) as i64
 }
 
-fn time(ticks: i64) -> Duration {
+pub(crate) fn time(ticks: i64) -> Duration {
     Duration::from_nanos((ticks.max(0) as u128 * 1_000_000_000 / TICKS_A_SECOND) as u64)
 }
 
@@ -267,7 +267,7 @@ unsafe fn writer(path: &Path) -> windows::core::Result<IMFSinkWriter> {
 }
 
 /// Moves the reader to `at`, in ticks from the start of the clip.
-unsafe fn seek(reader: &IMFSourceReader, at: i64) -> windows::core::Result<()> {
+pub(crate) unsafe fn seek(reader: &IMFSourceReader, at: i64) -> windows::core::Result<()> {
     // A 64-bit whole number, in the wrapping the call takes.
     let position = PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
