@@ -29,7 +29,7 @@ use crate::widgets::{
     ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_by_words, list_box,
 };
 use crate::zoom::Zoom;
-use crate::{compress, files, filmstrip, format, theme, trim};
+use crate::{compress, files, filmstrip, format, original, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
 const BAR: f32 = 56.;
@@ -235,6 +235,9 @@ pub struct Player {
     said: Muted,
     /// The clip's file says it was compressed already, and its menu does not offer it.
     compressed: bool,
+    /// The viewer has cut, compressed or cropped the clip, and its menu offers its
+    /// original back.
+    edited: bool,
     /// The window is compressing the clip, or waiting to: its menu brings the box back.
     compressing: bool,
     /// The window is compressing another clip, or waiting to: this one's menu does not
@@ -348,6 +351,7 @@ impl Player {
             discord: !said.discord,
             said,
             compressed: about.compressed,
+            edited: about.edited(),
             compressing: false,
             compressing_elsewhere: false,
             bookmarks: Vec::new(),
@@ -430,6 +434,7 @@ impl Player {
         // Read each time: the file may be another, compressed since or a cut of this one.
         let about = echo_core::mp4::about(&self.clip.path);
         self.compressed = about.compressed;
+        self.edited = about.edited();
         // And a cut saved over the file has only the bookmarks still in it.
         self.bookmarks = echo_core::mp4::bookmarks(&self.clip.path)
             .iter()
@@ -1084,8 +1089,9 @@ impl Player {
             }
             ClipAction::Compress => {}
             // Not while the clip is being written in its own place.
-            ClipAction::SaveAudio | ClipAction::Delete
+            ClipAction::SaveAudio | ClipAction::Delete | ClipAction::Restore
                 if self.compressing || self.crop_saving.is_some() => {}
+            ClipAction::Restore => self.restore(window, cx),
             ClipAction::SaveAudio => {
                 // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
@@ -1150,6 +1156,50 @@ impl Player {
                         this.open(window, cx);
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Puts the clip back as it was recorded, from the Recycle Bin, with its edit going
+    /// there, and plays it from the start. It is opened again either way, and a failure
+    /// says why.
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !self.edited {
+            return;
+        }
+        // Saving, so leaving writes nothing of what is muted here into either file.
+        self.stand_still(true);
+        let clip = self.clip.path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let file = clip.clone();
+            let done = cx
+                .background_spawn(
+                    async move { original::restore(&file).map_err(|e| e.to_string()) },
+                )
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match done {
+                    Ok(()) => {
+                        cx.emit(Event::Changed(clip.clone()));
+                        // It is muted as it was when it went to the bin.
+                        let said = echo_core::mp4::about(&clip).muted;
+                        this.said = said;
+                        (this.game, this.mic, this.discord) =
+                            (!said.game, !said.mic, !said.discord);
+                        if let Ok(file) = std::fs::metadata(&clip) {
+                            this.clip.size = file.len();
+                            this.clip.saved = file.modified().unwrap_or(this.clip.saved);
+                        }
+                    }
+                    Err(e) => {
+                        this.problem = Some(format!("The original was not restored: {e}").into());
+                    }
+                }
+                this.open(window, cx);
                 cx.notify();
             });
         })
@@ -1680,6 +1730,7 @@ impl Player {
                                     self.compressing_elsewhere || self.crop_saving.is_some(),
                                 ),
                                 self.compressing || self.crop_saving.is_some(),
+                                self.edited,
                                 cx.listener(|this, action: &ClipAction, window, cx| {
                                     this.asked(*action, window, cx);
                                 }),

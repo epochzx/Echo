@@ -31,7 +31,7 @@ use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
     clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line,
 };
-use crate::{files, format, theme};
+use crate::{files, format, original, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
@@ -1174,14 +1174,18 @@ impl Gallery {
         // this one is being cropped.
         let elsewhere = (self.compressing.is_some() && !under_way) || cropping;
         let held = self.held(&clip);
+        let edited = self.about.get(&clip).is_some_and(|about| about.edited());
         deferred(
             anchored().position(at).snap_to_window().child(
                 clip_menu(
                     Compression::of(under_way, compressed, elsewhere),
                     held,
+                    edited,
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
                         // Not while ffmpeg is reading it, or about to take its place.
-                        ClipAction::Delete | ClipAction::SaveAudio if held => {
+                        ClipAction::Delete | ClipAction::SaveAudio | ClipAction::Restore
+                            if held =>
+                        {
                             this.menu = None;
                             cx.notify();
                         }
@@ -1203,6 +1207,7 @@ impl Gallery {
                             cx.notify();
                         }
                         ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
+                        ClipAction::Restore => this.restore(clip.clone(), cx),
                         ClipAction::Delete => this.delete(clip.clone(), cx),
                     }),
                 )
@@ -1255,6 +1260,35 @@ impl Gallery {
                 this.problem = shown
                     .err()
                     .map(|e| format!("Explorer could not be opened: {e}").into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Puts a clip back as it was recorded, from the Recycle Bin, with its edit going
+    /// there in its place (`original::restore`).
+    fn restore(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let file = clip.clone();
+            let done = cx
+                .background_spawn(
+                    async move { original::restore(&file).map_err(|e| e.to_string()) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => {
+                        this.problem = None;
+                        this.forget(&clip, cx);
+                    }
+                    Err(e) => {
+                        let name = clip.file_name().unwrap_or_default().to_string_lossy();
+                        this.problem = Some(format!("{name} was not restored: {e}").into());
+                    }
+                }
                 cx.notify();
             });
         })

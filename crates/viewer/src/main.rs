@@ -16,6 +16,7 @@ mod format;
 mod gallery;
 mod link;
 mod logo;
+mod original;
 mod place;
 mod player;
 mod saving_audio;

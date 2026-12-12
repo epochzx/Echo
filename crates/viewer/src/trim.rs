@@ -27,7 +27,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HSTRING};
 
-use crate::files;
+use crate::{files, original};
 
 pub type Problem = Box<dyn Error + Send + Sync>;
 
@@ -149,16 +149,9 @@ pub(crate) fn new_clip(library: &Library, game: &str) -> std::io::Result<PathBuf
     Ok(clip)
 }
 
-/// Puts the file at `partial` in `clip`'s place: the clip as it was goes to the Recycle
-/// Bin, and what replaces it has its name and the date `saved`, the clip's own. Nothing
-/// must hold the clip open. If the clip cannot be put in the bin, `partial` is removed
-/// and the clip stays.
-pub(crate) fn take_the_place_of(
-    partial: &Path,
-    clip: &Path,
-    saved: std::time::SystemTime,
-) -> Result<(), Problem> {
-    // A player that has just let go of the clip may take a moment to have done so.
+/// Sends `clip` to the Recycle Bin, trying again a few times: a player that has just let
+/// go of it may take a moment to have done so.
+pub(crate) fn recycle_when_let_go(clip: &Path) -> std::io::Result<()> {
     let mut binned = files::recycle(clip);
     for _ in 0..RECYCLE_TRIES {
         if binned.is_ok() {
@@ -167,10 +160,27 @@ pub(crate) fn take_the_place_of(
         std::thread::sleep(RECYCLE_WAIT);
         binned = files::recycle(clip);
     }
-    if let Err(e) = binned {
+    binned
+}
+
+/// Puts the file at `partial` in `clip`'s place: the clip as it was goes to the Recycle
+/// Bin, and what replaces it has its name and the date `saved`, the clip's own, and says
+/// where the clip as it was recorded is (`original::remember`). Nothing must hold the
+/// clip open. If the clip cannot be put in the bin, `partial` is removed and the clip
+/// stays.
+pub(crate) fn take_the_place_of(
+    partial: &Path,
+    clip: &Path,
+    saved: std::time::SystemTime,
+) -> Result<(), Problem> {
+    // Read before the clip goes: an edit of an edit keeps the first one's original.
+    let kept = original::of(clip);
+    let size = fs::metadata(clip).map(|file| file.len()).unwrap_or(0);
+    if let Err(e) = recycle_when_let_go(clip) {
         let _ = fs::remove_file(partial);
         return Err(format!("the clip as it was could not be put in the Recycle Bin: {e}").into());
     }
+    original::remember(clip, kept, size, partial);
     fs::rename(partial, clip).map_err(|e| {
         format!(
             "the clip as it was is in the Recycle Bin, and what was to replace it is at {} \

@@ -180,6 +180,7 @@ pub fn icon_by_words(glyph: &'static str) -> Div {
 const COMPRESS: &str = "\u{e944}";
 const AUDIO: &str = "\u{e8d6}";
 const FOLDER: &str = "\u{e838}";
+const RESTORE: &str = "\u{e7a7}";
 const DELETE: &str = "\u{e74d}";
 
 /// What a clip's menu can be asked for.
@@ -189,6 +190,8 @@ pub enum ClipAction {
     /// Some of the clip's sounds, saved as an audio file of their own.
     SaveAudio,
     ShowInFolder,
+    /// The clip as it was recorded, back from the Recycle Bin in place of its edit.
+    Restore,
     Delete,
 }
 
@@ -269,10 +272,12 @@ pub fn list_line(id: impl Into<ElementId>, picked: bool) -> Stateful<Div> {
 /// A clip's menu: the same lines on a card and in the player. `asked` hears which line
 /// was clicked; the caller places it, and closes it on a press elsewhere. `held` is for a
 /// clip being compressed or cropped: written in its place, it cannot have its sounds
-/// saved or go to the Recycle Bin meanwhile, and those lines are dimmed.
+/// saved or go to the Recycle Bin meanwhile, and those lines are dimmed. `edited` is for a
+/// clip the viewer has cut, compressed or cropped: only that has an original to restore.
 pub fn clip_menu(
     compression: Compression,
     held: bool,
+    edited: bool,
     asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let asked = Rc::new(asked);
@@ -301,6 +306,11 @@ pub fn clip_menu(
         .child(
             menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
         )
+        .child(if edited && !held {
+            menu_item("restore", RESTORE, "Restore original").on_click(ask(ClipAction::Restore))
+        } else {
+            done_menu_item("restore", RESTORE, "Restore original")
+        })
         .child(if held {
             done_menu_item("delete", DELETE, "Delete")
         } else {

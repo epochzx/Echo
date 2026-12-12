@@ -2,9 +2,11 @@
 //! anything: how long it runs, whether it was cut down from a longer one or cropped, which of its
 //! sounds the viewer plays it without, and, for a session recorded whole, its bookmarks.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::tracks::{DISCORD, GAME, MIC, boxes};
@@ -57,6 +59,28 @@ const CROPPED: [u8; 16] = [
     0x71, 0x0f, 0xb8, 0x2d, 0x93, 0x5e, 0x4a, 0xc4, 0xa6, 0x17, 0x5b, 0xe2, 0x0c, 0x88, 0xd9, 0x36,
 ];
 
+/// The name of our seventh box, which says where the clip as it was recorded went when
+/// the viewer saved an edit over it: an item of the Recycle Bin. Windows' own deletion
+/// time of it and its size follow the name, eight bytes each, then the path of the bin's
+/// record of it (its `$I` file) in UTF-16.
+const ORIGINAL: [u8; 16] = [
+    0x4f, 0xd3, 0x62, 0x1b, 0xa8, 0x37, 0x4c, 0x59, 0x9e, 0x05, 0xc6, 0x7a, 0x21, 0xfb, 0x84, 0xe0,
+];
+/// The most of that box that is read: a path far longer than Windows allows.
+const ORIGINAL_LIMIT: u64 = 16 * 1024;
+
+/// Where the clip as it was recorded is: an item of the Recycle Bin, put there when an
+/// edit was saved over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Original {
+    /// When it was put in the bin, as Windows counts time (a `FILETIME`).
+    pub deleted: u64,
+    /// How many bytes it is.
+    pub size: u64,
+    /// The bin's record of it: the `$I` file beside the `$R` file that is the clip.
+    pub record: PathBuf,
+}
+
 /// A moment in a session recorded whole at which the clip key was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bookmark {
@@ -108,6 +132,15 @@ pub struct About {
     pub compressed: bool,
     /// The viewer has cropped its picture: and that one.
     pub cropped: bool,
+    /// The file says where the clip as it was recorded is (`original`).
+    pub original: bool,
+}
+
+impl About {
+    /// The viewer has changed the clip: cut it down, compressed it again or cropped it.
+    pub fn edited(&self) -> bool {
+        self.trimmed || self.compressed || self.cropped || self.original
+    }
 }
 
 /// What a clip's file holds: how its picture is compressed and how many sounds it has.
@@ -232,6 +265,63 @@ pub fn mark_sounds(path: &Path, held: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
     sounds_mark_in(&mut file, length, held)
+}
+
+/// Where the clip at `path` as it was recorded is, if its file says.
+pub fn original(path: &Path) -> Option<Original> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    original_in(&mut file, length)
+}
+
+/// Writes into the clip at `path` where the clip as it was recorded is, as a box of our
+/// own added to the end of the file. A file is given it once: of two such boxes the last
+/// is the one read.
+pub fn mark_original(path: &Path, original: &Original) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    original_mark_in(&mut file, length, original)
+}
+
+fn original_mark_in(
+    file: &mut (impl Read + Write + Seek),
+    length: u64,
+    original: &Original,
+) -> io::Result<()> {
+    let whole = each_box(file, length, |_, _, _| Ok(()))?;
+    let mut said = original.deleted.to_be_bytes().to_vec();
+    said.extend_from_slice(&original.size.to_be_bytes());
+    said.extend(
+        original
+            .record
+            .as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes),
+    );
+    add_box(file, length, whole, &ORIGINAL, &said)
+}
+
+fn original_in(file: &mut (impl Read + Seek), length: u64) -> Option<Original> {
+    let mut original = None;
+    let _ = each_box(file, length, |kind, contents, file| {
+        if contents <= ORIGINAL_LIMIT
+            && contents >= ORIGINAL.len() as u64 + 16
+            && our_box(kind, contents, file)? == Some(ORIGINAL)
+        {
+            let mut said = vec![0; contents as usize - ORIGINAL.len()];
+            file.read_exact(&mut said)?;
+            let number = |at: usize| u64::from_be_bytes(said[at..at + 8].try_into().unwrap());
+            let (path, _) = said[16..].as_chunks::<2>();
+            let path: Vec<u16> = path.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+            original = Some(Original {
+                deleted: number(0),
+                size: number(8),
+                record: PathBuf::from(OsString::from_wide(&path)),
+            });
+        }
+        Ok(())
+    });
+    original
 }
 
 fn sounds_mark_in(
@@ -487,6 +577,7 @@ fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
             Some(TRIMMED) => about.trimmed = true,
             Some(COMPRESSED) => about.compressed = true,
             Some(CROPPED) => about.cropped = true,
+            Some(ORIGINAL) => about.original = true,
             Some(MUTED) if contents > MUTED.len() as u64 => {
                 let mut byte = [0];
                 file.read_exact(&mut byte)?;
@@ -815,6 +906,34 @@ mod tests {
         );
         // Marked again, it is the same file.
         assert_eq!(marked(cut.clone()).unwrap(), cut);
+    }
+
+    #[test]
+    fn a_clip_says_where_its_original_is_and_is_edited() {
+        let said = Original {
+            deleted: 134_101_234_567_890_123,
+            size: 52_428_800,
+            record: PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21-1\$IAB12CD.mp4"),
+        };
+        let mut file = Cursor::new(clip());
+        let length = clip().len() as u64;
+        assert_eq!(original_in(&mut file, length), None);
+        assert!(!about_of(clip()).edited());
+        original_mark_in(&mut file, length, &said).unwrap();
+        let file = file.into_inner();
+        assert_eq!(file[..clip().len()], clip()[..]);
+        let length = file.len() as u64;
+        assert_eq!(
+            original_in(&mut Cursor::new(file.clone()), length),
+            Some(said)
+        );
+        let about = about_of(file.clone());
+        assert!(about.original && about.edited() && !about.trimmed);
+        assert_eq!(about.duration, Some(Duration::from_secs(1)));
+        // Other marks after it still read.
+        let both = marked(file).unwrap();
+        assert!(about_of(both.clone()).trimmed);
+        assert!(original_in(&mut Cursor::new(both.clone()), both.len() as u64).is_some());
     }
 
     fn muted(file: Vec<u8>, game: bool, mic: bool) -> io::Result<Vec<u8>> {
