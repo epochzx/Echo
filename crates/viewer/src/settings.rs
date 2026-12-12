@@ -21,8 +21,9 @@ use crate::widgets::{button, choice, icon, key_cap, toggle};
 use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
-/// Lines in the picture.
-const RESOLUTIONS: [u32; 2] = [1080, 1440];
+/// Lines in the picture. Choosing one sets the bitrate that goes with it
+/// (`Capture::set_quality`).
+const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
 /// The frame rates and codecs the recorder has been run with.
 const FRAME_RATES: [u32; 2] = [30, 60];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
@@ -31,7 +32,7 @@ const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, Cli
 /// Megabits per second: the slider's ends and the steps between them.
 const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
-/// Fine enough that the slider can be put back on 25, where a 1080p display starts.
+/// Fine enough that the slider can be put back on 25, which 1080p sets.
 const BITRATE_STEP: u32 = 5;
 const MIC_LEVEL_MOST: u32 = 100;
 const SOUND_VOLUME_MOST: u32 = 100;
@@ -742,7 +743,7 @@ impl Settings {
                         height == current,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |draft| draft.capture.height = height);
+                        this.change(cx, |draft| draft.capture.set_quality(height));
                     }))
                 })),
         )
@@ -1714,5 +1715,15 @@ mod tests {
         // Both of the bitrates a display starts with are on it.
         assert_eq!(bitrate_at(15. / 90.), 25);
         assert_eq!(bitrate_at(40. / 90.), 50);
+    }
+
+    #[test]
+    fn every_quality_offered_sets_a_bitrate_the_slider_has() {
+        for height in RESOLUTIONS {
+            let bitrate = replay_core::config::Capture::bitrate_for(height)
+                .expect("a bitrate for each quality");
+            assert!((BITRATE_LEAST..=BITRATE_MOST).contains(&bitrate));
+            assert_eq!((bitrate - BITRATE_LEAST) % BITRATE_STEP, 0);
+        }
     }
 }

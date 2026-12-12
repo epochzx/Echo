@@ -129,7 +129,8 @@ pub struct Hotkeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
-    /// The picture's height in lines: 1080 or 1440. The width follows the display's shape.
+    /// The picture's height in lines: 720, 1080 or 1440. The width follows the display's
+    /// shape.
     /// A display with fewer lines than this is recorded at its own size, never enlarged.
     /// Where the file names none it follows the primary display, as `bitrate_mbps` does:
     /// see [`Capture::for_display`].
@@ -238,7 +239,8 @@ impl Capture {
     /// The settings a display of this many lines starts with: 1080p at 25 Mbps on one of
     /// up to 1080 lines, 1440p at 50 Mbps on a taller one. The rest is the same for both.
     pub fn for_display(lines: u32) -> Self {
-        let (height, bitrate_mbps) = if lines > 1080 { (1440, 50) } else { (1080, 25) };
+        let height = if lines > 1080 { 1440 } else { 1080 };
+        let bitrate_mbps = Self::bitrate_for(height).expect("both heights have a bitrate");
         Self {
             height,
             fps: 60,
@@ -247,6 +249,31 @@ impl Capture {
             clip_seconds: 30,
             target: ClipTarget::Game,
             monitor: 0,
+        }
+    }
+
+    /// The bitrate that goes with a picture of this many lines, in megabits per second:
+    /// 10 for 720p, 25 for 1080p, 50 for 1440p, and none for any other height. It is what
+    /// choosing that quality in the settings sets; the file's two keys stay each its own.
+    pub fn bitrate_for(height: u32) -> Option<u32> {
+        match height {
+            720 => Some(10),
+            1080 => Some(25),
+            1440 => Some(50),
+            _ => None,
+        }
+    }
+
+    /// Changes the picture to this many lines, and the bitrate to the one that goes with
+    /// them. The height it has already changes nothing, so a bitrate set by hand stays,
+    /// and a height with no bitrate of its own leaves the bitrate as it is.
+    pub fn set_quality(&mut self, height: u32) {
+        if height == self.height {
+            return;
+        }
+        self.height = height;
+        if let Some(bitrate) = Self::bitrate_for(height) {
+            self.bitrate_mbps = bitrate;
         }
     }
 }
@@ -524,6 +551,9 @@ mod tests {
         assert_eq!(at(1440).picture_size(1920, 1080), (1920, 1080));
         assert_eq!(at(1080).picture_size(1366, 768), (1366, 768));
         assert_eq!(at(1080).picture_size(1921, 1201), (1728, 1080));
+        assert_eq!(at(720).picture_size(2560, 1440), (1280, 720));
+        assert_eq!(at(720).picture_size(1920, 1080), (1280, 720));
+        assert_eq!(at(720).picture_size(3440, 1440), (1720, 720));
         assert!(Config::parse("[capture]\nheight = 100\n").is_err());
     }
 
@@ -661,6 +691,33 @@ mod tests {
             (named.capture.height, named.capture.bitrate_mbps),
             (1080, 40)
         );
+    }
+
+    #[test]
+    fn choosing_a_quality_sets_its_bitrate() {
+        assert_eq!(Capture::bitrate_for(720), Some(10));
+        assert_eq!(Capture::bitrate_for(1080), Some(25));
+        assert_eq!(Capture::bitrate_for(1440), Some(50));
+        assert_eq!(Capture::bitrate_for(900), None);
+
+        let mut capture = Capture::for_display(1440);
+        let rest = capture;
+        capture.set_quality(1080);
+        assert_eq!((capture.height, capture.bitrate_mbps), (1080, 25));
+        capture.set_quality(720);
+        assert_eq!((capture.height, capture.bitrate_mbps), (720, 10));
+        capture.set_quality(1440);
+        // Nothing but the two changes.
+        assert_eq!(capture, rest);
+        // The quality it has already keeps a bitrate set by hand.
+        capture.bitrate_mbps = 70;
+        capture.set_quality(1440);
+        assert_eq!((capture.height, capture.bitrate_mbps), (1440, 70));
+        // And so does a height with no bitrate of its own.
+        capture.set_quality(900);
+        assert_eq!((capture.height, capture.bitrate_mbps), (900, 70));
+        capture.set_quality(1080);
+        assert_eq!((capture.height, capture.bitrate_mbps), (1080, 25));
     }
 
     #[test]
