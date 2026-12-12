@@ -11,10 +11,11 @@ use futures::channel::mpsc;
 use futures::stream::FuturesUnordered;
 use gpui::{
     Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
-    SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
+    SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, relative,
 };
 
 use crate::compress::{self, Asked, Done, Failed, QUALITIES, Quality, Stop};
+use crate::player::{self, Player};
 use crate::widgets::{button, choice};
 use crate::{format, theme};
 
@@ -88,6 +89,8 @@ pub struct Compressing {
     reckoning: [Stop; 3],
     /// The keyboard is the box's while it is up: no key reaches what lies under it.
     keys: FocusHandle,
+    /// The player the box stands over, whose picture it cuts a hole in.
+    under: Option<WeakEntity<Player>>,
     _work: Task<()>,
     _reckoned: Task<()>,
     _released: Subscription,
@@ -129,6 +132,7 @@ impl Compressing {
             guesses: [Guess::Unknown; 3],
             reckoning: Default::default(),
             keys,
+            under: None,
             _work: Task::ready(()),
             _reckoned: Task::ready(()),
             // The window closed with the work under way, or with a sample being made.
@@ -139,6 +143,11 @@ impl Compressing {
         };
         asked.reckon(cx);
         asked
+    }
+
+    /// Says which player the box stands over, if one shows.
+    pub fn stands_over(&mut self, player: Option<WeakEntity<Player>>) {
+        self.under = player;
     }
 
     /// Reckons what each quality would bring the clip to: a sample of the clip
@@ -644,6 +653,7 @@ impl Render for Compressing {
             })
             .child(
                 div()
+                    .relative()
                     .w(px(WIDTH))
                     .p_5()
                     .flex()
@@ -679,7 +689,9 @@ impl Render for Compressing {
                             ),
                     )
                     .child(self.sizes())
-                    .child(lines),
+                    .child(lines)
+                    // The clip's picture shows around the box, not through it.
+                    .child(player::box_hole(self.under.clone())),
             )
     }
 }

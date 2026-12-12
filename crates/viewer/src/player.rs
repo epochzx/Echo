@@ -15,8 +15,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Subscription, Task, Window,
-    anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
+    MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Subscription, Task, WeakEntity,
+    Window, anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
@@ -726,6 +726,14 @@ impl Player {
     pub fn cover(&mut self, covered: bool) {
         self.covered = covered;
         self.show_picture();
+    }
+
+    /// Makes the picture whole again once a box over it (Compress, Save audio) has gone:
+    /// while it shows, the box cuts its own hole in the picture (`box_hole`).
+    pub fn unboxed(&self) {
+        if let Some(video) = &self.video {
+            video.cut(None);
+        }
     }
 
     /// Has the picture on the window unless a list of the top bar's shows where it is.
@@ -1765,6 +1773,28 @@ fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
             if let Some(video) = &video {
+                video.cut(Some(in_pixels(bounds, window.scale_factor())));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Laid over a box that stands over the player (Compress, Save audio), the box's size: the
+/// picture has a hole cut where the box lies, so the clip still shows around it. The
+/// picture is looked up as the box is drawn, as the clip is opened again under the box
+/// once a compressed one replaces it. `None` over the gallery or the settings.
+pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let video = player
+                .and_then(|player| player.upgrade())
+                .and_then(|player| player.read(cx).video.clone());
+            if let Some(video) = video {
                 video.cut(Some(in_pixels(bounds, window.scale_factor())));
             }
         },

@@ -12,10 +12,10 @@ use echo_core::mp4::{self, Muted};
 use echo_core::tracks::{self, DISCORD, GAME, MIC};
 use gpui::{
     Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
-    SharedString, Task, Window, div, prelude::*, px,
+    SharedString, Task, WeakEntity, Window, div, prelude::*, px,
 };
 
-use crate::player::{MICROPHONE, SPEAKER, discord_logo};
+use crate::player::{self, MICROPHONE, Player, SPEAKER, discord_logo};
 use crate::widgets::{button, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
@@ -54,6 +54,8 @@ pub struct SavingAudio {
     part: Option<(Duration, Duration)>,
     stage: Stage,
     keys: FocusHandle,
+    /// The player the box stands over, whose picture it cuts a hole in.
+    under: Option<WeakEntity<Player>>,
     _work: Task<()>,
 }
 
@@ -96,8 +98,14 @@ impl SavingAudio {
             part,
             stage,
             keys,
+            under: None,
             _work: Task::ready(()),
         }
+    }
+
+    /// Says which player the box stands over, if one shows.
+    pub fn stands_over(&mut self, player: Option<WeakEntity<Player>>) {
+        self.under = player;
     }
 
     /// Takes the keyboard, as the box comes up.
@@ -431,6 +439,7 @@ impl Render for SavingAudio {
             })
             .child(
                 div()
+                    .relative()
                     .w(px(WIDTH))
                     .p_5()
                     .flex()
@@ -464,7 +473,9 @@ impl Render for SavingAudio {
                                     .child(name),
                             ),
                     )
-                    .child(lines),
+                    .child(lines)
+                    // The clip's picture shows around the box, not through it.
+                    .child(player::box_hole(self.under.clone())),
             )
     }
 }

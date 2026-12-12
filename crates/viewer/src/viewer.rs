@@ -633,13 +633,27 @@ impl Viewer {
         format::played(self.status()).map(|game| game.to_owned().into())
     }
 
-    /// Takes the picture of a clip being played off the window while something of the
-    /// window's own shows where it is, and puts it back after: the picture is a window of
-    /// its own, which would lie over the list of open games or the box that compresses.
+    /// Keeps the picture of a clip being played out of the way of what the window shows
+    /// where it is: the picture is a window of its own, which would lie over it. It is
+    /// taken off for the list of open games, which hangs over it, and has a hole cut in
+    /// it for a box (Compress, Save audio), so the clip still shows round the box.
     fn cover(&self, cx: &mut Context<Self>) {
-        let covered = self.switching || self.boxed || self.saving_audio.is_some();
+        let switching = self.switching;
+        let boxed = (self.boxed && self.compressing.is_some()) || self.saving_audio.is_some();
+        let under = self.player.as_ref().map(Entity::downgrade);
+        if let Some(compressing) = &self.compressing {
+            compressing.update(cx, |compressing, _| compressing.stands_over(under.clone()));
+        }
+        if let Some(saving) = &self.saving_audio {
+            saving.update(cx, |saving, _| saving.stands_over(under.clone()));
+        }
         if let Some(player) = &self.player {
-            player.update(cx, |player, _| player.cover(covered));
+            player.update(cx, |player, _| {
+                player.cover(switching);
+                if !boxed {
+                    player.unboxed();
+                }
+            });
         }
     }
 
