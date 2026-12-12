@@ -1,5 +1,6 @@
 //! Keyboard shortcuts: how one is written in the settings file, and how key presses are
-//! matched against it.
+//! matched against it. A shortcut's key can be a mouse button other than the left and the
+//! right (`Mouse3`, `Mouse4`, `Mouse5`), which Windows numbers among the keys.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -33,7 +34,15 @@ const CONTROL: u16 = 0x11;
 const ALT: u16 = 0x12;
 const WIN: u16 = 0x5B;
 
+/// The mouse's middle button, and its two on the side: back, then forward. Windows has
+/// no others: a mouse's further buttons reach it as keys of the keyboard, if at all. The
+/// left and the right have no name here, so they are never a hotkey.
+pub const MOUSE_BUTTONS: [u16; 3] = [0x04, 0x05, 0x06];
+
 const NAMED: &[(&str, u16)] = &[
+    ("Mouse3", 0x04),
+    ("Mouse4", 0x05),
+    ("Mouse5", 0x06),
     ("Tab", 0x09),
     ("Enter", 0x0D),
     ("Pause", 0x13),
@@ -133,6 +142,11 @@ impl Hotkey {
     /// The same keys, to be kept down.
     pub fn held(self) -> Self {
         Self { hold: true, ..self }
+    }
+
+    /// Whether its key is a button of the mouse.
+    pub fn is_mouse(self) -> bool {
+        MOUSE_BUTTONS.contains(&self.key)
     }
 
     /// Whether the two are the same keys, pressed or held.
@@ -359,6 +373,44 @@ mod tests {
         assert!(Hotkey::parse("(Hold)").is_err());
         assert!(Hotkey::parse("(Hold) F7").is_err());
         assert!(Hotkey::parse("F7 (held)").is_err());
+    }
+
+    #[test]
+    fn a_mouse_button_but_the_left_and_right_is_a_key() {
+        for (text, code) in [("Mouse3", 0x04), ("Mouse4", 0x05), ("Mouse5", 0x06)] {
+            let hotkey = Hotkey::parse(text).unwrap();
+            assert_eq!(hotkey.key, code);
+            assert!(hotkey.is_mouse());
+        }
+        for text in [
+            "Mouse4",
+            "Ctrl+Mouse5",
+            "Mouse3 (Hold)",
+            "Alt+Shift+Mouse4 (Hold)",
+        ] {
+            assert_eq!(Hotkey::parse(text).unwrap().to_string(), text);
+        }
+        assert_eq!(
+            Hotkey::parse("ctrl+mouse4").unwrap(),
+            Hotkey::parse("Ctrl+Mouse4").unwrap()
+        );
+        assert!(!Hotkey::parse("F7").unwrap().is_mouse());
+        for text in ["Mouse1", "Mouse2", "Mouse6", "Mouse0"] {
+            assert!(Hotkey::parse(text).is_err(), "{text}");
+        }
+        // No name at all is the left button's code or the right's.
+        assert!(NAMED.iter().all(|(_, code)| *code > 0x02));
+    }
+
+    #[test]
+    fn a_mouse_button_is_heard_like_a_key() {
+        let now = Instant::now();
+        let mut tracker = Tracker::new(Hotkey::parse("Ctrl+Mouse4").unwrap(), false);
+        assert!(!tracker.key(0x05, true, now), "modifier missing");
+        tracker.key(0x05, false, now);
+        tracker.key(0xA2, true, now);
+        assert!(tracker.key(0x05, true, now));
+        assert!(!tracker.key(0x06, true, now), "the other side button");
     }
 
     #[test]

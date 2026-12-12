@@ -2,21 +2,25 @@
 //! on a hidden window, which Windows delivers to it alongside the foreground app: the key
 //! still reaches the game and any other program listening for it, and nothing is hooked.
 //!
+//! A hotkey on a mouse button (`Mouse4`) is heard the same way, from raw mouse input. That
+//! comes for every movement of the mouse too, so the mouse is registered only while one
+//! of the hotkeys is on one of its buttons (`set_mouse`).
+//!
 //! A hotkey that is held (`F7 (Hold)`) is heard by a timer on the same window, started as
 //! its keys go down and stopped as they are let go: a key that is down sends nothing
 //! dependable in between, as its repeating stops when another key is pressed.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
-use replay_core::hotkey::{Hotkey, Tracker};
+use replay_core::hotkey::{Hotkey, MOUSE_BUTTONS, Tracker};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, RegisterClassW, SetTimer,
@@ -28,6 +32,13 @@ use windows::core::{Result, w};
 const KEY_UP: u16 = 1;
 /// The code Windows gives for parts of a multi-byte key sequence that are not keys.
 const NOT_A_KEY: u16 = 0xFF;
+
+/// What a raw mouse report says of each button a hotkey can be on: its flag going down
+/// and its flag coming up, in `MOUSE_BUTTONS`' order (middle, back, forward).
+const MOUSE_FLAGS: [(u16, u16); 3] = [(0x10, 0x20), (0x40, 0x80), (0x100, 0x200)];
+
+/// Whether the mouse is registered for, which it is only while a hotkey is on it.
+static MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// One hotkey listened for.
 struct Listener {
@@ -99,7 +110,47 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
                 hwndTarget: window,
             }],
             size_of::<RAWINPUTDEVICE>() as u32,
-        )
+        )?;
+    }
+    set_mouse(on_mouse(hotkeys.iter().map(|(hotkey, _)| hotkey)));
+    Ok(())
+}
+
+/// Whether any of these hotkeys is on a button of the mouse.
+fn on_mouse<'a>(hotkeys: impl IntoIterator<Item = &'a Option<Heard>>) -> bool {
+    hotkeys
+        .into_iter()
+        .flatten()
+        .any(|(hotkey, _)| hotkey.is_mouse())
+}
+
+/// Registers for the mouse, or no longer, when that changes. Its buttons are taken to
+/// come up as it is let go of: while it is not heard, one going down and up is not.
+fn set_mouse(wanted: bool) {
+    if MOUSE.load(Ordering::Acquire) == wanted {
+        return;
+    }
+    let window = HWND(WINDOW.load(Ordering::Acquire) as _);
+    // Usage page 1, usage 2 is the mouse. Never NOLEGACY: the game still gets it all.
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if wanted {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        // Taken off, it names no window.
+        hwndTarget: if wanted { window } else { HWND::default() },
+    };
+    match unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) } {
+        Ok(()) => MOUSE.store(wanted, Ordering::Release),
+        Err(e) => eprintln!("the mouse's buttons cannot be heard: {e}"),
+    }
+    if !wanted {
+        for code in MOUSE_BUTTONS {
+            heard(code, false);
+        }
     }
 }
 
@@ -121,6 +172,8 @@ pub fn rebind(hotkeys: &[Option<Heard>]) {
             set_timer(index, listener.due());
         }
     }
+    drop(listeners);
+    set_mouse(on_mouse(hotkeys));
 }
 
 /// Has the timer of the hotkey at `index` run out when its hold is `due`, and stops it
@@ -150,7 +203,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_INPUT => key_event(HRAWINPUT(lparam.0 as _)),
+        WM_INPUT => input_event(HRAWINPUT(lparam.0 as _)),
         WM_TIMER => timer_ran_out(wparam.0.wrapping_sub(1)),
         _ => {}
     }
@@ -175,7 +228,7 @@ fn timer_ran_out(index: usize) {
     set_timer(index, listener.due());
 }
 
-fn key_event(input: HRAWINPUT) {
+fn input_event(input: HRAWINPUT) {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let copied = unsafe {
@@ -187,14 +240,35 @@ fn key_event(input: HRAWINPUT) {
             size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if copied == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+    if copied == u32::MAX {
         return;
     }
-    let keyboard = unsafe { raw.data.keyboard };
-    if keyboard.VKey == NOT_A_KEY {
-        return;
+    if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+        let keyboard = unsafe { raw.data.keyboard };
+        if keyboard.VKey != NOT_A_KEY {
+            heard(keyboard.VKey, keyboard.Flags & KEY_UP == 0);
+        }
+    } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        // Most reports are the mouse moving, and say nothing of a button.
+        let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+        for (code, pressed) in mouse_buttons(flags) {
+            heard(code, pressed);
+        }
     }
-    heard(keyboard.VKey, keyboard.Flags & KEY_UP == 0);
+}
+
+/// The buttons a hotkey can be on that went down or came up in one mouse report, as key
+/// codes: one report can tell of several.
+fn mouse_buttons(flags: u16) -> impl Iterator<Item = (u16, bool)> {
+    MOUSE_BUTTONS
+        .into_iter()
+        .zip(MOUSE_FLAGS)
+        .flat_map(move |(code, (down, up))| {
+            [(down, true), (up, false)]
+                .into_iter()
+                .filter(move |(flag, _)| flags & flag != 0)
+                .map(move |(_, pressed)| (code, pressed))
+        })
 }
 
 /// One key went down, or up.
@@ -222,6 +296,7 @@ mod tests {
     use replay_core::hotkey::HOLD;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::UI::Input::GetRegisteredRawInputDevices;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
     };
@@ -230,6 +305,64 @@ mod tests {
 
     /// A key no keyboard here has, so nothing typed while the test runs is taken for it.
     const F24: u16 = 0x87;
+
+    #[test]
+    fn a_mouse_report_tells_of_the_buttons_a_hotkey_can_be_on() {
+        let buttons = |flags| mouse_buttons(flags).collect::<Vec<_>>();
+        // The mouse moving, and the left and right buttons and the wheel, say nothing.
+        assert_eq!(buttons(0), []);
+        assert_eq!(buttons(0x01 | 0x02 | 0x04 | 0x08 | 0x400), []);
+        assert_eq!(buttons(0x10), [(0x04, true)]);
+        assert_eq!(buttons(0x20), [(0x04, false)]);
+        assert_eq!(buttons(0x40 | 0x01), [(0x05, true)]);
+        assert_eq!(buttons(0x200), [(0x06, false)]);
+        // One report can carry several.
+        assert_eq!(buttons(0x80 | 0x100), [(0x05, false), (0x06, true)]);
+        assert_eq!(
+            Hotkey::parse("Mouse4").unwrap().key,
+            mouse_buttons(0x40).next().unwrap().0
+        );
+    }
+
+    /// The mouse registered for on the real window, and taken off again: nothing is sent,
+    /// and nothing heard meanwhile is kept.
+    #[test]
+    fn the_mouse_is_registered_for_only_while_a_hotkey_is_on_it() {
+        let registered = || {
+            let mut devices = [RAWINPUTDEVICE::default(); 8];
+            let mut count = devices.len() as u32;
+            let got = unsafe {
+                GetRegisteredRawInputDevices(
+                    Some(devices.as_mut_ptr()),
+                    &mut count,
+                    size_of::<RAWINPUTDEVICE>() as u32,
+                )
+            };
+            assert_ne!(got, u32::MAX);
+            devices[..got as usize]
+                .iter()
+                .map(|device| (device.usUsagePage, device.usUsage))
+                .collect::<Vec<_>>()
+        };
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let key = |text| Some((Hotkey::parse(text).unwrap(), false));
+        listen(&[(key("F24"), event)]).unwrap();
+        assert_eq!(registered(), [(1, 6)]);
+        rebind(&[key("Ctrl+Mouse4")]);
+        assert!(registered().contains(&(1, 2)));
+        rebind(&[key("F24")]);
+        assert_eq!(registered(), [(1, 6)]);
+        unsafe { CloseHandle(event) }.unwrap();
+    }
+
+    #[test]
+    fn the_mouse_is_wanted_only_while_a_hotkey_is_on_it() {
+        let key = |text| Some((Hotkey::parse(text).unwrap(), false));
+        assert!(!on_mouse(&[key("F7"), key("Alt+F7")]));
+        assert!(!on_mouse(&[key("F7"), None]));
+        assert!(on_mouse(&[key("F7"), key("Mouse5 (Hold)")]));
+        assert!(on_mouse(&[key("Ctrl+Mouse3"), None]));
+    }
 
     /// Runs the window's messages for `time`, as the recorder's own loop does.
     fn run_messages(time: Duration) {

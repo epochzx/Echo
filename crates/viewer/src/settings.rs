@@ -423,9 +423,7 @@ impl Settings {
     }
 
     /// A key going down while waiting for the new hotkey. Escape gives up; a key the
-    /// recorder cannot listen for is ignored, so the wait goes on. The key is not the
-    /// hotkey yet: let go it is one that is pressed (`key_released`), and still down
-    /// after `hotkey::HOLD` it is one that is held.
+    /// recorder cannot listen for is ignored, so the wait goes on (`press`).
     fn key_pressed(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.capturing.is_none() {
             return;
@@ -443,14 +441,37 @@ impl Settings {
         if event.is_held {
             return;
         }
-        let held = pressed.modifiers;
-        let Some(hotkey) = hotkey_from(
-            held.control,
-            held.alt,
-            held.shift,
-            held.platform,
-            &pressed.key,
-        ) else {
+        self.press(pressed.modifiers, &pressed.key, cx);
+    }
+
+    /// A mouse button going down, anywhere, while the box of `key` waits for the new
+    /// hotkey: one a hotkey can be on is taken as a key is (`key_pressed`), and kept from
+    /// moving the keyboard to whatever it went down on, which would end the wait. The
+    /// left button and the right are left to the page.
+    fn mouse_pressed(
+        &mut self,
+        key: Key,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing != Some(key) {
+            return;
+        }
+        let Some(name) = mouse_key(event.button) else {
+            return;
+        };
+        cx.stop_propagation();
+        window.prevent_default();
+        self.press(event.modifiers, name, cx);
+    }
+
+    /// A key, or a mouse button, named `name` going down with `held` while waiting for
+    /// the new hotkey. Not the hotkey yet: let go it is one that is pressed (`release`),
+    /// and still down after `hotkey::HOLD` it is one that is held.
+    fn press(&mut self, held: gpui::Modifiers, name: &str, cx: &mut Context<Self>) {
+        let Some(hotkey) = hotkey_from(held.control, held.alt, held.shift, held.platform, name)
+        else {
             return;
         };
         let wait = cx.spawn(async move |this, cx| {
@@ -462,15 +483,35 @@ impl Settings {
         cx.notify();
     }
 
-    /// A key coming up while waiting for the new hotkey: the one that went down for it,
-    /// let go before it had been held, is the hotkey as a key that is pressed.
+    /// A key coming up while waiting for the new hotkey (`release`).
     fn key_released(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if self.pressing.is_some() {
+            cx.stop_propagation();
+        }
+        self.release(&event.keystroke.key, cx);
+    }
+
+    /// A mouse button coming up, anywhere, while the box of `key` waits (`release`). The
+    /// window has the mouse from when the button went down in it, so it is heard even
+    /// let go outside it.
+    fn mouse_released(&mut self, key: Key, button: MouseButton, cx: &mut Context<Self>) {
+        if self.capturing != Some(key) {
+            return;
+        }
+        if let Some(name) = mouse_key(button) {
+            self.release(name, cx);
+        }
+    }
+
+    /// A key or a mouse button named `name` coming up while waiting for the new hotkey:
+    /// the one that went down for it, let go before it had been held, is the hotkey as one
+    /// that is pressed.
+    fn release(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some((hotkey, _)) = &self.pressing else {
             return;
         };
-        cx.stop_propagation();
         // Told by the key alone: the modifiers may have been let go first.
-        if is_key(*hotkey, &event.keystroke.key) {
+        if is_key(*hotkey, name) {
             let hotkey = *hotkey;
             self.set_hotkey(hotkey, cx);
         }
@@ -605,18 +646,37 @@ impl Settings {
         let label: SharedString = match &self.pressing {
             // The key that is down, until it is let go or has been held.
             Some((pressing, _)) if capturing => pressing.to_string().into(),
-            _ if capturing => "Press or hold a key\u{2026}".into(),
+            _ if capturing => "Press or hold a key or mouse button\u{2026}".into(),
             _ => key.of(&self.draft.hotkeys).to_string().into(),
         };
         let name = match key {
             Key::Clip => "Clip hotkey",
             Key::Record => "Recording hotkey",
         };
+        let mut hotkey_box = div()
+            .id(("hotkey", key as usize))
+            // A mouse button is heard wherever it goes down and comes up (`mouse_pressed`).
+            .capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
+                this.mouse_pressed(key, event, window, cx);
+            }))
+            .on_mouse_down_out(cx.listener(move |this, event, window, cx| {
+                this.mouse_pressed(key, event, window, cx);
+            }));
+        for button in MOUSE_BUTTONS {
+            hotkey_box = hotkey_box
+                .on_mouse_up(
+                    button,
+                    cx.listener(move |this, _, _, cx| this.mouse_released(key, button, cx)),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(move |this, _, _, cx| this.mouse_released(key, button, cx)),
+                );
+        }
         row(
             name,
             about_hotkey(key, &self.draft.hotkeys),
-            div()
-                .id(("hotkey", key as usize))
+            hotkey_box
                 .track_focus(&self.keys[key as usize])
                 .h(px(30.))
                 .min_w(px(120.))
@@ -1324,6 +1384,24 @@ fn hotkey_from(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Opti
     Hotkey::parse(&written).ok().map(Hotkey::keys)
 }
 
+/// The mouse buttons a hotkey can be on, as the window tells of them.
+const MOUSE_BUTTONS: [MouseButton; 3] = [
+    MouseButton::Middle,
+    MouseButton::Navigate(gpui::NavigationDirection::Back),
+    MouseButton::Navigate(gpui::NavigationDirection::Forward),
+];
+
+/// The name a hotkey is written with for a mouse button the window tells of. `None` for
+/// the left and the right, which are never a hotkey.
+fn mouse_key(button: MouseButton) -> Option<&'static str> {
+    match button {
+        MouseButton::Middle => Some("Mouse3"),
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => Some("Mouse4"),
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => Some("Mouse5"),
+        MouseButton::Left | MouseButton::Right => None,
+    }
+}
+
 /// Whether a key the window names is the hotkey's own key, whatever modifiers go with it.
 fn is_key(hotkey: Hotkey, key: &str) -> bool {
     hotkey_from(false, false, false, false, key).is_some_and(|named| named.key == hotkey.key)
@@ -1535,6 +1613,21 @@ mod tests {
                 .to_string(),
             "Alt+PageUp"
         );
+    }
+
+    #[test]
+    fn a_mouse_button_but_the_left_and_right_becomes_the_hotkey_it_names() {
+        assert_eq!(mouse_key(MouseButton::Left), None);
+        assert_eq!(mouse_key(MouseButton::Right), None);
+        let names: Vec<_> = MOUSE_BUTTONS.into_iter().filter_map(mouse_key).collect();
+        assert_eq!(names, ["Mouse3", "Mouse4", "Mouse5"]);
+        for name in names {
+            let hotkey = hotkey_from(true, false, false, false, name).unwrap();
+            assert_eq!(hotkey.to_string(), format!("Ctrl+{name}"));
+            assert!(hotkey.is_mouse() && is_key(hotkey, name));
+        }
+        let back = hotkey_from(false, false, false, false, "Mouse4").unwrap();
+        assert!(!is_key(back, "Mouse5"));
     }
 
     #[test]
