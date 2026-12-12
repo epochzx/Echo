@@ -177,7 +177,10 @@ fn record() -> Result<(), Box<dyn Error>> {
                 keys::rebind(config.hotkeys.clip);
                 library = Library::new(&config.library_dir);
                 announce(&config, &library);
-                cues::set(&config.sounds);
+                // A change of how loud the sounds are is heard as it is made.
+                if cues::set(&config.sounds) {
+                    cues::sample();
+                }
                 control.publish(&session.status(&watch, &config));
             }
             // Another of the open games was picked in the viewer.

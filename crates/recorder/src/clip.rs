@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE,
-    MFCreateAttributes, MFCreateSample, MFCreateSinkWriterFromURL, MFSampleExtension_CleanPoint,
-    MFTranscodeContainerType_MPEG4,
+    IMFMediaType, IMFSample, IMFSinkWriter, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_TRANSCODE_CONTAINERTYPE, MFCreateAttributes, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
 };
 use windows::core::{HSTRING, Result};
 
@@ -22,6 +22,40 @@ pub struct Stream<'a> {
     pub frames: &'a [Frame<Agile<IMFSample>>],
     /// How long the final frame lasts, which no later frame can tell us.
     pub last_duration: i64,
+}
+
+/// A writer of an MP4 at `path`, whatever the file is called, for frames that are already
+/// compressed. Streams are added to it, then `BeginWriting`.
+pub fn mp4_writer(path: &Path) -> Result<IMFSinkWriter> {
+    unsafe {
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 2)?;
+        let attributes = attributes.expect("MFCreateAttributes succeeded without attributes");
+        // The extension is not .mp4 while writing, so the container is named outright.
+        attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        // Throttling holds a writer back to the pace of a live source; these frames
+        // already exist, or arrive at their own pace.
+        attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &attributes)
+    }
+}
+
+/// A sample for a file, made from a buffered frame: at `time` in the file, lasting
+/// `duration`. The buffer still owns the original and may be writing another file from
+/// it, so the timestamps go on a copy that shares the same bytes.
+pub fn stamped(frame: &Frame<Agile<IMFSample>>, time: i64, duration: i64) -> Result<IMFSample> {
+    unsafe {
+        let sample = MFCreateSample()?;
+        for buffer in 0..frame.payload.0.GetBufferCount()? {
+            sample.AddBuffer(&frame.payload.0.GetBufferByIndex(buffer)?)?;
+        }
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        if frame.keyframe {
+            sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+        }
+        Ok(sample)
+    }
 }
 
 /// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
@@ -47,16 +81,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
     order.sort_unstable();
 
     let result = (|| unsafe {
-        let mut attributes = None;
-        MFCreateAttributes(&mut attributes, 2)?;
-        let attributes = attributes.expect("MFCreateAttributes succeeded without attributes");
-        // The extension is not .mp4 while writing, so the container is named outright.
-        attributes.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-        // Throttling paces writes for live capture; these frames already exist.
-        attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-
-        let writer =
-            MFCreateSinkWriterFromURL(&HSTRING::from(partial.as_os_str()), None, &attributes)?;
+        let writer = mp4_writer(&partial)?;
         let mut indexes = Vec::with_capacity(streams.len());
         for stream in streams {
             let index = writer.AddStream(stream.media)?;
@@ -72,17 +97,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream]) -> Result<()> {
             let duration = frames
                 .get(position + 1)
                 .map_or(streams[stream].last_duration, |next| next.time - frame.time);
-            // The buffer still owns the original sample and may be writing another clip
-            // from it, so the timestamps go on a copy that shares the same bytes.
-            let sample = MFCreateSample()?;
-            for buffer in 0..frame.payload.0.GetBufferCount()? {
-                sample.AddBuffer(&frame.payload.0.GetBufferByIndex(buffer)?)?;
-            }
-            sample.SetSampleTime(frame.time - start)?;
-            sample.SetSampleDuration(duration)?;
-            if frame.keyframe {
-                sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
-            }
+            let sample = stamped(frame, frame.time - start, duration)?;
             writer.WriteSample(indexes[stream], &sample)?;
         }
         writer.Finalize()

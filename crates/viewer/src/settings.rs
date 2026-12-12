@@ -10,7 +10,7 @@ use gpui::{
     MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Task, Window, anchored, canvas,
     deferred, div, point, prelude::*, px,
 };
-use replay_core::config::{ClipTarget, Codec, Config, PcAudio};
+use replay_core::config::{ClipTarget, Codec, Config, PcAudio, Sounds};
 use replay_core::displays::{self, Display};
 use replay_core::hotkey::Hotkey;
 use replay_core::sound::{self, Devices, Kind};
@@ -31,6 +31,7 @@ const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
 const BITRATE_STEP: u32 = 10;
 const MIC_LEVEL_MOST: u32 = 100;
+const SOUND_VOLUME_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
@@ -46,6 +47,7 @@ const CHEVRON_DOWN: &str = "\u{e70d}";
 enum Slider {
     Bitrate,
     Mic,
+    Sounds,
 }
 
 /// The settings that are picked from a list that drops down.
@@ -73,7 +75,7 @@ pub struct Settings {
     capturing: bool,
     keys: FocusHandle,
     /// Where each slider is on screen, for turning a mouse position into a value.
-    sliders: [Rc<Cell<Bounds<Pixels>>>; 2],
+    sliders: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// The slider being dragged. Its setting is saved when it is let go.
     sliding: Option<Slider>,
     /// The displays connected when the monitor list was last opened.
@@ -254,6 +256,12 @@ impl Settings {
                 let level = (along * MIC_LEVEL_MOST as f32).round() as u32;
                 if level != self.draft.audio.mic_volume {
                     self.change(cx, |draft| draft.audio.mic_volume = level);
+                }
+            }
+            Slider::Sounds => {
+                let volume = (along * SOUND_VOLUME_MOST as f32).round() as u32;
+                if volume != self.draft.sounds.volume {
+                    self.change(cx, |draft| draft.sounds.volume = volume);
                 }
             }
         }
@@ -716,11 +724,44 @@ impl Settings {
             ),
         )
     }
+
+    /// One of the sounds the recorder plays, and whether it does. `flip` turns it on or
+    /// off in the settings.
+    fn sound_row(
+        &self,
+        name: &'static str,
+        on: bool,
+        flip: fn(&mut Sounds),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        row(
+            name,
+            "",
+            toggle(name, on).on_click(cx.listener(move |this, _, _, cx| {
+                this.change(cx, |draft| flip(&mut draft.sounds));
+            })),
+        )
+    }
+
+    fn sound_volume_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let volume = self.draft.sounds.volume;
+        row(
+            "Volume",
+            "",
+            self.slider(
+                Slider::Sounds,
+                volume as f32 / SOUND_VOLUME_MOST as f32,
+                format!("{volume}%"),
+                cx,
+            ),
+        )
+    }
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mic = self.draft.audio.mic;
+        let sounds = self.draft.sounds;
         // A list that is down before its button has ever been drawn has nowhere to hang
         // from yet: drawn again next frame, it has.
         if self
@@ -831,6 +872,30 @@ impl Render for Settings {
                                     ))
                                     .child(self.device_row(Kind::Input, cx))
                                     .child(self.mic_level_row(cx)),
+                            )
+                            .child(
+                                section("Sounds")
+                                    .child(self.sound_row(
+                                        "Clip saved",
+                                        sounds.clip_saved,
+                                        |sounds| sounds.clip_saved = !sounds.clip_saved,
+                                        cx,
+                                    ))
+                                    .child(self.sound_row(
+                                        "Recording started",
+                                        sounds.recording_started,
+                                        |sounds| {
+                                            sounds.recording_started = !sounds.recording_started;
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.sound_row(
+                                        "Recording ended",
+                                        sounds.recording_ended,
+                                        |sounds| sounds.recording_ended = !sounds.recording_ended,
+                                        cx,
+                                    ))
+                                    .child(self.sound_volume_row(cx)),
                             ),
                     ),
             )

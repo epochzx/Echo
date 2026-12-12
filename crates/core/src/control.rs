@@ -15,6 +15,8 @@ pub const CLIP: &str = "Local\\Replay.Recorder.Clip";
 pub const STOP: &str = "Local\\Replay.Recorder.Stop";
 /// Read the settings file again and carry on with what it says.
 pub const RELOAD: &str = "Local\\Replay.Recorder.Reload";
+/// Start recording the whole session to a file, or stop if it is being recorded.
+pub const RECORD: &str = "Local\\Replay.Recorder.Record";
 /// A block of shared memory holding the recorder's [`Status`].
 pub const STATUS: &str = "Local\\Replay.Recorder.Status";
 
@@ -63,6 +65,9 @@ pub struct Status {
     pub recording: String,
     /// The picture is a whole display, not one game's window.
     pub whole_display: bool,
+    /// The whole session is being written to a file, not only kept for clips.
+    #[serde(default)]
+    pub session: bool,
     /// The process id of the game being played, while there is one.
     #[serde(default)]
     pub game: Option<u32>,
@@ -113,6 +118,7 @@ mod tests {
             app: "bf6".to_owned(),
             recording: "2560x1440 at 60 fps, 50 Mbps H.265 on \"an encoder\"".to_owned(),
             whole_display: true,
+            session: true,
             game: Some(4120),
             logo: vec![
                 "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\3059e94f.jpg".to_owned(),
@@ -136,6 +142,7 @@ mod tests {
         // With no game open there is none to name and none to list.
         let idle = Status {
             app: String::new(),
+            session: false,
             game: None,
             logo: Vec::new(),
             art: String::new(),
@@ -150,6 +157,7 @@ mod tests {
         let old = "app = \"bf6\"\nrecording = \"\"\nwhole_display = false\n[config]\n";
         let status = Status::decode(old.as_bytes()).unwrap();
         assert_eq!((status.game, status.games.len()), (None, 0));
+        assert!(!status.session);
         assert!(status.logo.is_empty() && status.art.is_empty());
     }
 
@@ -159,6 +167,7 @@ mod tests {
             app: "x".repeat(200),
             recording: "x".repeat(200),
             whole_display: false,
+            session: true,
             game: Some(u32::MAX),
             // Backslashes, which the text may write twice over.
             logo: vec!["\\".repeat(PICTURE_PATH); 2],
@@ -191,6 +200,7 @@ mod tests {
             app: "x".repeat(STATUS_SIZE),
             recording: String::new(),
             whole_display: false,
+            session: false,
             game: None,
             logo: Vec::new(),
             art: String::new(),

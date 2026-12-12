@@ -14,26 +14,55 @@ pub struct Frame<T> {
 /// Holds at least `window` of frames, and always starts on a keyframe, because a video
 /// cannot be cut anywhere else without re-encoding. It therefore runs up to one keyframe
 /// interval longer than the window.
-#[derive(Debug)]
 pub struct ReplayBuffer<T> {
     frames: VecDeque<Frame<T>>,
     window: i64,
+    /// Shown every frame as it is pushed, while the session is recorded whole.
+    tap: Option<Tap<T>>,
 }
+
+/// Something that is shown every frame a buffer is given, until it says it wants no more.
+pub type Tap<T> = Box<dyn FnMut(&Frame<T>) -> bool + Send>;
 
 impl<T: Clone> ReplayBuffer<T> {
     pub fn new(window: i64) -> Self {
         Self {
             frames: VecDeque::new(),
             window,
+            tap: None,
         }
     }
 
+    /// Has `tap` shown every frame pushed from now on, in place of any tap before it. It
+    /// is let go the first time it answers false. Whoever holds the buffer's lock across
+    /// this and a read of what the buffer holds misses no frame and sees none twice.
+    pub fn tap(&mut self, tap: Tap<T>) {
+        self.tap = Some(tap);
+    }
+
+    pub fn untap(&mut self) {
+        self.tap = None;
+    }
+
+    /// The frames held from the newest keyframe on: the least a file can start with and
+    /// still show the present. None before the first keyframe.
+    pub fn since_keyframe(&self) -> Vec<Frame<T>> {
+        let Some(newest) = self.frames.iter().rposition(|frame| frame.keyframe) else {
+            return Vec::new();
+        };
+        self.frames.iter().skip(newest).cloned().collect()
+    }
+
     pub fn push(&mut self, time: i64, keyframe: bool, payload: T) {
-        self.frames.push_back(Frame {
+        let frame = Frame {
             time,
             keyframe,
             payload,
-        });
+        };
+        if self.tap.as_mut().is_some_and(|tap| !tap(&frame)) {
+            self.tap = None;
+        }
+        self.frames.push_back(frame);
         // The newest keyframe that is a full window old becomes the start; everything
         // before it can no longer be part of a clip.
         let cutoff = time - self.window;
@@ -142,6 +171,50 @@ mod tests {
             buffer.push(time, false, time);
         }
         assert_eq!(times(&buffer).len(), 101);
+    }
+
+    #[test]
+    fn a_tap_is_shown_every_frame_until_it_has_had_enough() {
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut buffer = ReplayBuffer::new(30);
+        fill(&mut buffer, 0, 4, 10);
+        let record = Arc::clone(&seen);
+        buffer.tap(Box::new(move |frame: &Frame<i64>| {
+            record.lock().unwrap().push(frame.time);
+            frame.time < 7
+        }));
+        fill(&mut buffer, 5, 9, 10);
+        // Nothing from before it was there, and nothing after it answered false at 7.
+        assert_eq!(*seen.lock().unwrap(), vec![5, 6, 7]);
+        // The buffer holds every frame all the same.
+        assert_eq!(times(&buffer), (0..=9).collect::<Vec<_>>());
+
+        let record = Arc::clone(&seen);
+        buffer.tap(Box::new(move |frame: &Frame<i64>| {
+            record.lock().unwrap().push(frame.time);
+            true
+        }));
+        buffer.push(10, true, 10);
+        buffer.untap();
+        buffer.push(11, false, 11);
+        assert_eq!(*seen.lock().unwrap(), vec![5, 6, 7, 10]);
+    }
+
+    #[test]
+    fn a_file_can_start_at_the_newest_keyframe() {
+        let mut buffer = ReplayBuffer::new(30);
+        assert!(buffer.since_keyframe().is_empty());
+        buffer.push(1, false, 1);
+        assert!(buffer.since_keyframe().is_empty(), "no keyframe yet");
+        fill(&mut buffer, 2, 27, 10);
+        let since: Vec<i64> = buffer
+            .since_keyframe()
+            .iter()
+            .map(|frame| frame.time)
+            .collect();
+        assert_eq!(since, (20..=27).collect::<Vec<_>>());
     }
 
     #[test]

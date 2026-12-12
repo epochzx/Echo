@@ -1,11 +1,12 @@
 //! How the running recorder is told to do things from outside, and how it says what it is
-//! doing: named Windows events and a block of shared memory. `replay-recorder clip` and
-//! `replay-recorder stop` set the events, the viewer sets them too, and the hotkey sets the
-//! clip event, so there is one path for every trigger. The names are in `replay_core`.
+//! doing: named Windows events and a block of shared memory. `replay-recorder clip`,
+//! `record` and `stop` set the events, the viewer sets them too, and the hotkeys set the
+//! clip and record events, so there is one path for every trigger. The names are in
+//! `replay_core`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub use replay_core::control::{CLIP, STOP};
+pub use replay_core::control::{CLIP, RECORD, STOP};
 use replay_core::control::{
     INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status, WANTED, WANTED_SIZE,
 };
@@ -27,6 +28,7 @@ pub struct Control {
     pub stop: HANDLE,
     pub reload: HANDLE,
     pub switch: HANDLE,
+    pub record: HANDLE,
     /// The shared memory the status is written to. It goes when the process does.
     status: *mut u8,
     /// The shared memory a game asked for with `switch` is named in.
@@ -72,6 +74,7 @@ impl Control {
                 stop: CreateEventW(None, false, false, &HSTRING::from(STOP))?,
                 reload: CreateEventW(None, false, false, &HSTRING::from(RELOAD))?,
                 switch: CreateEventW(None, false, false, &HSTRING::from(SWITCH))?,
+                record: CreateEventW(None, false, false, &HSTRING::from(RECORD))?,
                 status: status.cast(),
                 wanted: wanted.cast(),
                 _instance: instance,

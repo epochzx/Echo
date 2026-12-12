@@ -15,8 +15,17 @@ pub struct Config {
     pub library_dir: PathBuf,
     pub capture: Capture,
     pub audio: Audio,
+    pub recording: Recording,
     pub hotkeys: Hotkeys,
     pub sounds: Sounds,
+}
+
+/// Recording a whole session to one file, beside the clips cut from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Recording {
+    /// Start recording a game's session when the game starts being played.
+    pub auto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +86,9 @@ impl<'de> Deserialize<'de> for PcAudio {
 pub struct Hotkeys {
     /// Saves the last [`Capture::clip_seconds`] as a clip.
     pub clip: Hotkey,
+    /// Starts recording the whole session to a file, and stops it. Not listened for while
+    /// it is the same key as `clip`.
+    pub record: Hotkey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +146,7 @@ impl Default for Config {
             library_dir: home_dir().join("Videos").join("Replay"),
             capture: Capture::default(),
             audio: Audio::default(),
+            recording: Recording::default(),
             hotkeys: Hotkeys::default(),
             sounds: Sounds::default(),
         }
@@ -157,6 +170,8 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             clip: Hotkey::parse("F7").expect("F7 is a key"),
+            // The user's Medal key for the same thing.
+            record: Hotkey::parse("Alt+F7").expect("Alt+F7 is a key"),
         }
     }
 }
@@ -354,6 +369,25 @@ mod tests {
         let config = Config::parse("[hotkeys]\nclip = \"Ctrl+F9\"\n").unwrap();
         assert_eq!(config.hotkeys.clip.to_string(), "Ctrl+F9");
         assert!(Config::parse("[hotkeys]\nclip = \"F99\"\n").is_err());
+    }
+
+    #[test]
+    fn a_session_is_recorded_whole_only_when_asked() {
+        let config = Config::default();
+        assert!(!config.recording.auto);
+        assert_eq!(config.hotkeys.record.to_string(), "Alt+F7");
+        // A file written before there was such a thing still reads, and says neither.
+        let old = Config::parse("[hotkeys]\nclip = \"F9\"\n").unwrap();
+        assert_eq!(old.hotkeys.record, config.hotkeys.record);
+        assert_eq!(old.recording, config.recording);
+        let set =
+            Config::parse("[recording]\nauto = true\n[hotkeys]\nrecord = \"Ctrl+F8\"\n").unwrap();
+        assert!(set.recording.auto);
+        assert_eq!(set.hotkeys.record.to_string(), "Ctrl+F8");
+        assert_eq!(set.hotkeys.clip, config.hotkeys.clip);
+        assert!(Config::parse("[recording]\nautomatic = true\n").is_err());
+        // The same key for both is not an error: a file that has it must still read.
+        assert!(Config::parse("[hotkeys]\nclip = \"F8\"\nrecord = \"F8\"\n").is_ok());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Hears the clip hotkey while a game has the keyboard. It registers for raw keyboard input
+//! Hears the hotkeys (clip, and record) while a game has the keyboard. It registers for raw keyboard input
 //! on a hidden window, which Windows delivers to it alongside the foreground app: the key
 //! still reaches the game and any other program listening for it, and nothing is hooked.
 
@@ -23,22 +23,28 @@ const KEY_UP: u16 = 1;
 /// The code Windows gives for parts of a multi-byte key sequence that are not keys.
 const NOT_A_KEY: u16 = 0xFF;
 
+/// One hotkey listened for.
 struct Listener {
-    tracker: Tracker,
+    /// `None` while the hotkey is not listened for.
+    tracker: Option<Tracker>,
     /// The event to set when the hotkey is pressed, as a raw handle.
     event: isize,
 }
 
 /// The window procedure has no other way to reach its state.
-static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
-/// Starts listening on the calling thread, which must then run a message loop. Sets
-/// `event` each time `hotkey` is pressed.
-pub fn listen(hotkey: Hotkey, event: HANDLE) -> Result<()> {
-    *LISTENER.lock().unwrap() = Some(Listener {
-        tracker: Tracker::new(hotkey),
-        event: event.0 as isize,
-    });
+/// Starts listening on the calling thread, which must then run a message loop. Each
+/// event is set each time the hotkey given with it is pressed; an event given no hotkey
+/// is never set.
+pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
+    *LISTENERS.lock().unwrap() = hotkeys
+        .iter()
+        .map(|(hotkey, event)| Listener {
+            tracker: hotkey.map(Tracker::new),
+            event: event.0 as isize,
+        })
+        .collect();
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = w!("ReplayRecorderInput");
@@ -76,10 +82,11 @@ pub fn listen(hotkey: Hotkey, event: HANDLE) -> Result<()> {
     }
 }
 
-/// Listens for a different hotkey from now on.
-pub fn rebind(hotkey: Hotkey) {
-    if let Some(listener) = LISTENER.lock().unwrap().as_mut() {
-        listener.tracker = Tracker::new(hotkey);
+/// Listens for different hotkeys from now on: one for each event `listen` was given, in
+/// that order.
+pub fn rebind(hotkeys: &[Option<Hotkey>]) {
+    for (listener, hotkey) in LISTENERS.lock().unwrap().iter_mut().zip(hotkeys) {
+        listener.tracker = hotkey.map(Tracker::new);
     }
 }
 
@@ -116,9 +123,12 @@ fn key_event(input: HRAWINPUT) {
         return;
     }
     let pressed = keyboard.Flags & KEY_UP == 0;
-    if let Some(listener) = LISTENER.lock().unwrap().as_mut()
-        && listener.tracker.key(keyboard.VKey, pressed)
-    {
-        let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
+    // Every tracker is told of every key: each keeps its own count of what is held.
+    for listener in LISTENERS.lock().unwrap().iter_mut() {
+        if let Some(tracker) = &mut listener.tracker
+            && tracker.key(keyboard.VKey, pressed)
+        {
+            let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
+        }
     }
 }

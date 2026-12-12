@@ -37,7 +37,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, S
 use windows::core::{HSTRING, Interface, PWSTR, Ref, Result, implement};
 
 use crate::aac::{Aac, FRAME, FRAME_TIME};
-use crate::buffer::{Frame, ReplayBuffer};
+use crate::buffer::{Frame, ReplayBuffer, Tap as FileTap};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
 use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix};
@@ -190,6 +190,25 @@ impl Audio {
 }
 
 impl Tracks {
+    /// Each track's stream type, in the order the tracks go in a file.
+    pub fn streams(&self) -> Vec<Agile<IMFMediaType>> {
+        self.0.iter().map(|track| track.stream.clone()).collect()
+    }
+
+    /// Has every track's frames go to a session's file too: the ones held now, then each
+    /// as it is made. `tap` gives the tap for the track with this number, counted from 0.
+    /// The file leaves out what is from before its picture starts.
+    pub fn tap(&self, tap: impl Fn(usize) -> FileTap<Agile<IMFSample>>) {
+        for (number, track) in self.0.iter().enumerate() {
+            let mut tap = tap(number);
+            // Under the one lock, so no frame is missed and none goes twice.
+            let mut buffer = track.buffer.lock().unwrap();
+            if buffer.snapshot().iter().all(&mut tap) {
+                buffer.tap(tap);
+            }
+        }
+    }
+
     /// Each track's frames from `start` up to `end`. Sound reaches its buffer a moment after
     /// the picture it belongs to, so this waits up to `patience` for the buffers to get there.
     pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {

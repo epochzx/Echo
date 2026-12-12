@@ -1,6 +1,6 @@
 //! What a clip's file says about the clip, read from the MP4's own boxes without decoding
-//! anything: how long it runs, whether it was cut down from a longer one, and which of its
-//! sounds the viewer plays it without.
+//! anything: how long it runs, whether it was cut down from a longer one, which of its
+//! sounds the viewer plays it without, and, for a session recorded whole, its bookmarks.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -24,6 +24,24 @@ const MUTED: [u8; 16] = [
 ];
 const GAME: u8 = 1;
 const MIC: u8 = 2;
+
+/// The name of our third box, which lists the bookmarks in a session recorded whole. Eight
+/// bytes follow the name for each: where the clip starts and when the clip key was
+/// pressed, each in milliseconds from the start of the file.
+const BOOKMARKS: [u8; 16] = [
+    0x8e, 0x21, 0xd4, 0x0b, 0x65, 0x9c, 0x47, 0x3a, 0xa1, 0x5f, 0x0d, 0xc8, 0x72, 0xe6, 0x39, 0xb4,
+];
+/// The most of that box that is read: over a hundred thousand bookmarks.
+const BOOKMARKS_LIMIT: u64 = 1024 * 1024;
+
+/// A moment in a session recorded whole at which the clip key was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bookmark {
+    /// Where the clip that press saved starts in the recording.
+    pub start: Duration,
+    /// When the key was pressed, which is where that clip ends.
+    pub pressed: Duration,
+}
 
 /// Which of a clip's sounds the viewer plays it without. Every sound track stays in the
 /// file, and other players go by none of this.
@@ -95,6 +113,69 @@ pub fn mark_muted(path: &Path, muted: Muted) -> io::Result<()> {
     let details = file.metadata()?;
     mute_in(&mut file, details.len(), muted)?;
     file.set_modified(details.modified()?)
+}
+
+/// The bookmarks the file at `path` holds, in the order they were made. None for a clip,
+/// and for a file that cannot be read.
+pub fn bookmarks(path: &Path) -> Vec<Bookmark> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(details) = file.metadata() else {
+        return Vec::new();
+    };
+    bookmarks_in(&mut file, details.len())
+}
+
+/// Writes `bookmarks` into the recording at `path`, as a box of our own added to the end
+/// of the file. No bookmarks adds no box. A file is given them once: of two such boxes
+/// the last is the one read.
+pub fn mark_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    bookmark_in(&mut file, length, bookmarks)
+}
+
+fn bookmarks_in(file: &mut (impl Read + Seek), length: u64) -> Vec<Bookmark> {
+    let mut bookmarks = Vec::new();
+    // A file that stops making sense part of the way through keeps what it said until then.
+    let _ = each_box(file, length, |kind, contents, file| {
+        if contents <= BOOKMARKS_LIMIT && our_box(kind, contents, file)? == Some(BOOKMARKS) {
+            let mut listed = vec![0; contents as usize - BOOKMARKS.len()];
+            file.read_exact(&mut listed)?;
+            let moment =
+                |bytes: [u8; 4]| Duration::from_millis(u64::from(u32::from_be_bytes(bytes)));
+            bookmarks = listed
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&[a, b, c, d, e, f, g, h]| Bookmark {
+                    start: moment([a, b, c, d]),
+                    pressed: moment([e, f, g, h]),
+                })
+                .collect();
+        }
+        Ok(())
+    });
+    bookmarks
+}
+
+fn bookmark_in(
+    file: &mut (impl Read + Write + Seek),
+    length: u64,
+    bookmarks: &[Bookmark],
+) -> io::Result<()> {
+    let whole = each_box(file, length, |_, _, _| Ok(()))?;
+    if bookmarks.is_empty() {
+        return Ok(());
+    }
+    let milliseconds = |moment: Duration| moment.as_millis().min(u128::from(u32::MAX)) as u32;
+    let listed: Vec<u8> = bookmarks
+        .iter()
+        .flat_map(|bookmark| [bookmark.start, bookmark.pressed])
+        .flat_map(|moment| milliseconds(moment).to_be_bytes())
+        .collect();
+    add_box(file, length, whole, &BOOKMARKS, &listed)
 }
 
 fn mark_in(file: &mut (impl Read + Write + Seek), length: u64) -> io::Result<()> {
@@ -377,6 +458,53 @@ mod tests {
         let other = marked(muted(clip(), true, false).unwrap()).unwrap();
         assert_eq!(about_of(other.clone()), said);
         assert_eq!(marked(other.clone()).unwrap(), other);
+    }
+
+    fn bookmarked(file: Vec<u8>, bookmarks: &[Bookmark]) -> io::Result<Vec<u8>> {
+        let length = file.len() as u64;
+        let mut file = Cursor::new(file);
+        bookmark_in(&mut file, length, bookmarks)?;
+        Ok(file.into_inner())
+    }
+
+    fn bookmarks_of(file: Vec<u8>) -> Vec<Bookmark> {
+        let length = file.len() as u64;
+        bookmarks_in(&mut Cursor::new(file), length)
+    }
+
+    #[test]
+    fn a_recording_lists_its_bookmarks() {
+        let at = |start, pressed| Bookmark {
+            start: Duration::from_millis(start),
+            pressed: Duration::from_millis(pressed),
+        };
+        assert!(bookmarks_of(clip()).is_empty());
+        // None to write leaves the file as it is.
+        assert_eq!(bookmarked(clip(), &[]).unwrap(), clip());
+        let two = [at(0, 12_500), at(3_570_000, 3_600_000)];
+        let marked_up = bookmarked(clip(), &two).unwrap();
+        assert_eq!(marked_up.len(), clip().len() + 24 + 16);
+        assert_eq!(marked_up[..clip().len()], clip()[..]);
+        assert_eq!(bookmarks_of(marked_up.clone()), two);
+        // It still says the rest, and the other marks sit beside this one.
+        assert_eq!(about_of(marked_up.clone()), about_of(clip()));
+        let all = muted(marked(marked_up).unwrap(), true, false).unwrap();
+        assert_eq!(bookmarks_of(all.clone()), two);
+        assert!(about_of(all).trimmed);
+        // Written a second time, the later list is the one read.
+        let again = bookmarked(bookmarked(clip(), &two).unwrap(), &two[1..]).unwrap();
+        assert_eq!(bookmarks_of(again), two[1..]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_whole_row_of_boxes_is_not_bookmarked() {
+        let mut loose = clip();
+        loose.extend_from_slice(&[0; 5]);
+        let one = [Bookmark {
+            start: Duration::ZERO,
+            pressed: Duration::from_secs(30),
+        }];
+        assert!(bookmarked(loose, &one).is_err());
     }
 
     #[test]

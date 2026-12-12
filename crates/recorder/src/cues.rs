@@ -196,22 +196,36 @@ struct Made {
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
 /// Has the sounds follow the settings from now on: which are played, and how loud. Called
-/// when the recorder starts and whenever it reads the settings again.
-pub fn set(sounds: &Sounds) {
+/// when the recorder starts and whenever it reads the settings again. True if they were
+/// there already and are now louder or quieter.
+pub fn set(sounds: &Sounds) -> bool {
     let mut made = MADE.lock().unwrap();
     if let Some(made) = made
         .as_mut()
         .filter(|made| made.sounds.volume == sounds.volume)
     {
         made.sounds = *sounds;
-        return;
+        return false;
     }
     // A sound still playing is playing from the memory about to go.
     hush();
-    *made = Some(Made {
+    let before = made.replace(Made {
         sounds: *sounds,
         wavs: CUES.map(|cue| cue.sound().wav(sounds.volume)),
     });
+    before.is_some()
+}
+
+/// Plays one of the sounds that are on, for hearing how loud they are now.
+pub fn sample() {
+    let on = MADE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|made| CUES.into_iter().find(|cue| cue.wanted(&made.sounds)));
+    if let Some(cue) = on {
+        play(cue);
+    }
 }
 
 /// Plays a sound, if the settings have it on, and returns at once. A sound still playing
@@ -345,16 +359,17 @@ mod tests {
     fn the_sounds_are_made_again_only_for_another_volume() {
         // Nothing is played here: `set` only makes the sounds.
         let on = Sounds::default();
-        set(&on);
+        assert!(!set(&on), "made for the first time, not changed");
         let made = || MADE.lock().unwrap().as_ref().unwrap().wavs[0].as_ptr();
         let first = made();
-        set(&Sounds {
+        let switched = set(&Sounds {
             clip_saved: false,
             ..on
         });
+        assert!(!switched);
         assert_eq!(made(), first, "a switch alone keeps the sounds");
         assert!(!MADE.lock().unwrap().as_ref().unwrap().sounds.clip_saved);
-        set(&Sounds { volume: 80, ..on });
+        assert!(set(&Sounds { volume: 80, ..on }));
         let louder = MADE.lock().unwrap();
         let wav = &louder.as_ref().unwrap().wavs[0];
         assert!(loudest(&samples_of(wav)) > i32::from(i16::MAX) / 2);

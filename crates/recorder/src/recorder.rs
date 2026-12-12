@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use crate::com::{Agile, enter_apartment};
 use crate::convert::Converter;
 use crate::encoder::{Encoder, EncoderSettings};
 use crate::gpu::Gpu;
+use crate::session::{self, SessionFile};
 
 /// How long a clip being saved waits for its last moment of sound. Sound is buffered in
 /// blocks and a silent source is only filled in after a pause, so it trails the picture.
@@ -65,7 +67,13 @@ pub struct Recorder {
     encoder: Arc<Encoder>,
     audio: Option<Audio>,
     buffer: Arc<Mutex<ReplayBuffer<Agile<IMFSample>>>>,
+    /// The file the session is being written to whole, while it is.
+    file: Option<SessionFile>,
     stats: Arc<Stats>,
+    /// The moment recording started, which every timestamp counts from.
+    origin: i64,
+    /// How much a clip holds, in 100 ns units.
+    window: i64,
     interval: i64,
     settings: EncoderSettings,
     _gpu: Gpu,
@@ -172,7 +180,10 @@ impl Recorder {
             encoder,
             audio: starting.audio.take(),
             buffer,
+            file: None,
             stats,
+            origin,
+            window,
             interval,
             settings,
             _gpu: gpu,
@@ -212,13 +223,75 @@ impl Recorder {
         })
     }
 
+    /// Starts writing the session to `path` whole, from the newest keyframe the replay
+    /// buffer holds: up to a keyframe interval before now, so that nothing of the moment
+    /// it was asked for is missed. The replay buffers go on as they were. A session
+    /// already being written is ended first.
+    pub fn record(&mut self, path: &Path) {
+        self.end_recording();
+        let encoder = Arc::clone(&self.encoder);
+        let sound = self.audio.as_ref().map(Audio::tracks);
+        let file = SessionFile::start(
+            path,
+            move || encoder.output_type(),
+            sound
+                .as_ref()
+                .map_or_else(Vec::new, |sound| sound.streams()),
+            self.interval,
+        );
+        {
+            // Under the one lock, so no frame is missed and none goes twice.
+            let mut buffer = self.buffer.lock().unwrap();
+            let mut tap = file.tap(session::PICTURE);
+            if buffer.since_keyframe().iter().all(&mut tap) {
+                buffer.tap(tap);
+            }
+        }
+        if let Some(sound) = sound {
+            sound.tap(|track| file.tap(session::PICTURE + 1 + track));
+        }
+        self.file = Some(file);
+    }
+
+    /// The file the session is being written to, while it is.
+    pub fn recording(&self) -> Option<&Path> {
+        self.file.as_ref().map(SessionFile::path)
+    }
+
+    /// Whether the session's file has stopped being written without being asked to.
+    pub fn recording_gave_out(&self) -> bool {
+        self.file.as_ref().is_some_and(SessionFile::gave_out)
+    }
+
+    /// Marks, in the session's file, the clip a press of the clip key now saves. Nothing
+    /// if the session is not being written.
+    pub fn bookmark(&self) {
+        if let Some(file) = &self.file {
+            let pressed = clock::now() - self.origin;
+            file.bookmark(pressed - self.window, pressed);
+        }
+    }
+
+    /// Ends the session's file with the newest picture. The file is finished off on a
+    /// thread of its own. What comes back hears when it has the sound of its last moment.
+    pub fn end_recording(&mut self) -> Option<Receiver<()>> {
+        let file = self.file.take()?;
+        self.buffer.lock().unwrap().untap();
+        Some(file.end())
+    }
+
     pub fn stop(mut self) {
         if let Some((stopping, pacer)) = self.pacer.take() {
             stopping.store(true, Ordering::Release);
             let _ = pacer.join();
         }
         self.capture = None;
+        // What is still inside the encoder comes out, and goes to a session's file too.
         self.encoder.stop();
+        // The file has its last picture: the sound runs on until it has caught up.
+        if let Some(collected) = self.end_recording() {
+            let _ = collected.recv_timeout(2 * session::SOUND_PATIENCE);
+        }
         if let Some(audio) = self.audio.take() {
             audio.stop();
         }
@@ -540,6 +613,73 @@ mod tests {
         }
         assert_eq!(threads_named("audio"), 0);
         assert_eq!(threads_named("encoder events"), 0);
+    }
+
+    /// Records for a few seconds, the session to a file for the last four of them, and
+    /// reads back what the file says. The file is deleted unless `REPLAY_TEST_KEEP` is
+    /// set, for `ffprobe` to measure it; it shows the screen, so it is never looked at.
+    #[test]
+    #[ignore = "records the main display and the PC's sound, not the microphone, to a file \
+                in REPLAY_TEST_FOLDER, or the temporary folder, for a few seconds"]
+    fn a_session_is_written_to_a_file_while_clips_are_still_kept() {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::All,
+            mic: false,
+            ..Audio::default()
+        };
+        let path = std::env::var_os("REPLAY_TEST_FOLDER")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join("replay-recorded-test.mp4");
+        let _ = std::fs::remove_file(&path);
+
+        let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(recorder.recording().is_none());
+        recorder.record(&path);
+        assert_eq!(recorder.recording(), Some(path.as_path()));
+        std::thread::sleep(Duration::from_secs(3));
+        // The clip key: the clip is saved from the buffer as ever, and marked in the file.
+        let clip = recorder.clip().unwrap();
+        recorder.bookmark();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!recorder.recording_gave_out());
+        recorder.stop();
+        session::finish();
+
+        let about = replay_core::mp4::about(&path);
+        let bookmarks = replay_core::mp4::bookmarks(&path);
+        let size = std::fs::metadata(&path).map_or(0, |file| file.len());
+        println!(
+            "{}: {size} bytes, runs {:?}, holds {bookmarks:?}; the clip holds {} frames",
+            path.display(),
+            about.duration,
+            clip.frames.len()
+        );
+        if std::env::var_os("REPLAY_TEST_KEEP").is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
+        // From the keyframe before it was asked for, up to a second early, to the end.
+        let length = about.duration.expect("a file that says how long it runs");
+        assert!(
+            (3.9..5.4).contains(&length.as_secs_f64()),
+            "it runs {length:?}"
+        );
+        // The clip starts before the file does, so its mark is at the file's start.
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].start, Duration::ZERO);
+        assert!(
+            (2.9..4.2).contains(&bookmarks[0].pressed.as_secs_f64()),
+            "pressed at {:?}",
+            bookmarks[0].pressed
+        );
+        // The replay buffer went on holding everything since the start.
+        assert!(clip.frames.len() > 200, "{} frames", clip.frames.len());
     }
 
     #[test]

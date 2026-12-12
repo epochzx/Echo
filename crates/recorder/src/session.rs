@@ -1,0 +1,640 @@
+//! A session recorded whole: one MP4 written while the game is played, holding everything
+//! from when recording began to when it ended. It is given the same compressed frames the
+//! replay buffers are, picture and sound, so nothing is encoded twice and a clip can still
+//! be saved while it is written.
+//!
+//! One thread writes each file. Frames reach it through a channel from the threads that
+//! make them (see [`SessionFile::tap`]), so a slow disk holds up neither the encoder nor
+//! the sound. The file is `<name>.mp4.partial` until it is whole.
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use replay_core::mp4::{self, Bookmark};
+use replay_core::tracks;
+use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample, IMFSinkWriter};
+use windows::core::Result;
+
+use crate::aac::FRAME_TIME;
+use crate::buffer::{Frame, Tap};
+use crate::clip::{mp4_writer, stamped};
+use crate::clock::SECOND;
+use crate::com::{Agile, enter_apartment};
+
+/// The picture's stream. The sound tracks are the streams after it, in their own order.
+pub const PICTURE: usize = 0;
+
+/// How long a file that has ended waits for the sound of its last moment. Sound reaches
+/// its buffer a moment after the picture it belongs to.
+pub const SOUND_PATIENCE: Duration = Duration::from_millis(600);
+
+/// The most frames of sound kept while a file waits for its first picture: about ten
+/// seconds of three tracks.
+const WAITING_MOST: usize = 1500;
+
+/// How far a sound track may fall behind the picture before the file is told the track has
+/// a gap there. Sound trails the picture by a fifth of a second at most while it runs.
+const STARVED: i64 = 2 * SECOND;
+
+type Sample = Frame<Agile<IMFSample>>;
+
+enum Message {
+    /// A frame of the stream with this number.
+    Frame(usize, Sample),
+    /// The clip key was pressed: where that clip starts and when the key was pressed, on
+    /// the recorder's clock.
+    Bookmark { start: i64, pressed: i64 },
+    /// The picture has ended.
+    End,
+}
+
+/// The threads still writing the end of a file that was ended.
+static FINISHING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// A session being written to a file. Dropped, or ended, the file is finished off on its
+/// own thread: [`finish`] waits for that.
+pub struct SessionFile {
+    path: PathBuf,
+    to: Sender<Message>,
+    /// Told once the file has every frame it is going to get.
+    collected: Option<Receiver<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SessionFile {
+    /// Starts a file at `path`. Nothing is written, and no file made, until the picture's
+    /// first keyframe arrives: that frame is the start of the file, and sound from before
+    /// it is left out.
+    ///
+    /// `picture` gives the picture's stream type, asked for when that first frame is here:
+    /// an encoder only knows its headers once it has made a frame. `sound` is each sound
+    /// track's type, and `frame_time` how long one picture lasts.
+    pub fn start(
+        path: &Path,
+        picture: impl Fn() -> Result<IMFMediaType> + Send + 'static,
+        sound: Vec<Agile<IMFMediaType>>,
+        frame_time: i64,
+    ) -> Self {
+        let (to, from) = mpsc::channel();
+        let (collected, told) = mpsc::channel();
+        let into = path.to_owned();
+        let thread = std::thread::Builder::new()
+            .name("session file".into())
+            .spawn(move || {
+                enter_apartment();
+                Writer {
+                    path: into,
+                    picture: Box::new(picture),
+                    sound,
+                    frame_time,
+                    open: None,
+                    waiting: VecDeque::new(),
+                    bookmarks: Vec::new(),
+                }
+                .run(from, &collected);
+            })
+            .expect("spawning a thread");
+        Self {
+            path: path.to_owned(),
+            to,
+            collected: Some(told),
+            thread: Some(thread),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What the buffer holding stream `stream`'s frames is tapped with, to have its frames
+    /// go to the file too. It lets go by itself once the file has ended.
+    pub fn tap(&self, stream: usize) -> Tap<Agile<IMFSample>> {
+        let to = self.to.clone();
+        Box::new(move |frame| to.send(Message::Frame(stream, frame.clone())).is_ok())
+    }
+
+    /// Marks the clip from `start` to `pressed`, both on the recorder's clock.
+    pub fn bookmark(&self, start: i64, pressed: i64) {
+        let _ = self.to.send(Message::Bookmark { start, pressed });
+    }
+
+    /// Whether the file has stopped being written without being ended: it could not be
+    /// written.
+    pub fn gave_out(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Ends the file with the last picture it was given. What comes back hears once the
+    /// sound of that last moment is in too, or has been given up on: until then the sound
+    /// must be left running.
+    pub fn end(mut self) -> Receiver<()> {
+        self.collected.take().expect("a file is ended once")
+    }
+}
+
+impl Drop for SessionFile {
+    fn drop(&mut self) {
+        let _ = self.to.send(Message::End);
+        if let Some(thread) = self.thread.take() {
+            let mut finishing = FINISHING.lock().unwrap();
+            finishing.retain(|thread| !thread.is_finished());
+            finishing.push(thread);
+        }
+    }
+}
+
+/// Waits until every file ended so far is whole on disk.
+pub fn finish() {
+    let finishing = std::mem::take(&mut *FINISHING.lock().unwrap());
+    for thread in finishing {
+        let _ = thread.join();
+    }
+}
+
+/// The writing thread's side of a file.
+struct Writer {
+    path: PathBuf,
+    picture: Box<dyn Fn() -> Result<IMFMediaType> + Send>,
+    sound: Vec<Agile<IMFMediaType>>,
+    frame_time: i64,
+    /// The file, once its first picture has come.
+    open: Option<Open>,
+    /// Sound that came before the first picture.
+    waiting: VecDeque<(usize, Sample)>,
+    bookmarks: Vec<(i64, i64)>,
+}
+
+struct Open {
+    writer: IMFSinkWriter,
+    /// The writer's own number for each stream.
+    indexes: Vec<u32>,
+    /// The time on the recorder's clock that is zero in the file: its first picture's.
+    start: i64,
+    /// Where the picture ended, once it has.
+    end: Option<i64>,
+    /// The newest frame of each stream, kept until the next one says how long it lasts.
+    held: Vec<Option<Sample>>,
+    /// Where each stream reaches to: the end of the newest frame it was given.
+    reach: Vec<i64>,
+}
+
+/// What a finished file came out as.
+struct Finished {
+    /// In 100 ns units.
+    length: i64,
+    bookmarks: usize,
+}
+
+impl Writer {
+    fn partial(&self) -> PathBuf {
+        self.path.with_extension("mp4.partial")
+    }
+
+    fn run(mut self, from: Receiver<Message>, collected: &Sender<()>) {
+        let mut failed = None;
+        loop {
+            match from.recv() {
+                Ok(Message::Frame(stream, frame)) => {
+                    if let Err(e) = self.frame(stream, frame) {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                Ok(Message::Bookmark { start, pressed }) => self.bookmarks.push((start, pressed)),
+                Ok(Message::End) | Err(_) => break,
+            }
+        }
+        if failed.is_none() {
+            self.collect(&from);
+        }
+        // Every tap lets go at the next frame it is shown.
+        drop(from);
+        let _ = collected.send(());
+
+        if let Some(e) = &failed {
+            eprintln!(
+                "recording to {} stopped: {e}; keeping what was written",
+                self.path.display()
+            );
+        }
+        let (path, partial) = (self.path.clone(), self.partial());
+        match self.finish() {
+            Ok(Some(finished)) => println!(
+                "recorded {} ({}, {} MB, {})",
+                path.display(),
+                length_in_words(finished.length),
+                std::fs::metadata(&path).map_or(0, |file| file.len() / 1_000_000),
+                match finished.bookmarks {
+                    0 => "no bookmarks".to_owned(),
+                    1 => "1 bookmark".to_owned(),
+                    bookmarks => format!("{bookmarks} bookmarks"),
+                },
+            ),
+            Ok(None) => println!("nothing was recorded to {}", path.display()),
+            Err(e) => {
+                // Without its last part the file is frames no player can find.
+                let _ = std::fs::remove_file(&partial);
+                eprintln!("recording not saved to {}: {e}", path.display());
+            }
+        }
+    }
+
+    /// Takes the sound that belongs before the picture's end and is still on its way.
+    fn collect(&mut self, from: &Receiver<Message>) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let end = open.reach[PICTURE];
+        open.end = Some(end);
+        let deadline = Instant::now() + SOUND_PATIENCE;
+        while self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.reach[PICTURE + 1..].iter().any(|reach| *reach < end))
+        {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match from.recv_timeout(left) {
+                Ok(Message::Frame(stream, frame)) if stream != PICTURE => {
+                    if self.frame(stream, frame).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Bookmark { start, pressed }) => self.bookmarks.push((start, pressed)),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn frame(&mut self, stream: usize, frame: Sample) -> Result<()> {
+        if self.open.is_none() {
+            if stream != PICTURE {
+                if self.waiting.len() == WAITING_MOST {
+                    self.waiting.pop_front();
+                }
+                self.waiting.push_back((stream, frame));
+                return Ok(());
+            }
+            // A picture can only start on a keyframe.
+            if !frame.keyframe {
+                return Ok(());
+            }
+            self.open = Some(self.begin(frame.time)?);
+            for (stream, frame) in std::mem::take(&mut self.waiting) {
+                self.frame(stream, frame)?;
+            }
+        }
+        let lasts = if stream == PICTURE {
+            self.frame_time
+        } else {
+            FRAME_TIME
+        };
+        let open = self.open.as_mut().expect("opened above");
+        // The picture decides where the file starts and ends; sound is cut to fit.
+        if frame.time < open.start {
+            return Ok(());
+        }
+        open.reach[stream] = open.reach[stream].max(frame.time + lasts);
+        if open.end.is_some_and(|end| frame.time >= end) {
+            return Ok(());
+        }
+        let time = frame.time;
+        if let Some(before) = open.held[stream].replace(frame) {
+            open.write(stream, &before, (time - before.time).max(1))?;
+        }
+        if stream == PICTURE {
+            open.mind_the_gaps(time)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the file, with its first picture at `start`.
+    fn begin(&self, start: i64) -> Result<Open> {
+        let partial = self.partial();
+        if let Some(folder) = partial.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let begun = (|| -> Result<(IMFSinkWriter, Vec<u32>)> {
+            let writer = mp4_writer(&partial)?;
+            let picture = (self.picture)()?;
+            let mut indexes = Vec::with_capacity(1 + self.sound.len());
+            for stream in std::iter::once(&picture).chain(self.sound.iter().map(|sound| &sound.0)) {
+                unsafe {
+                    let index = writer.AddStream(stream)?;
+                    // Input type equal to the stream type means "already encoded, copy it".
+                    writer.SetInputMediaType(index, stream, None)?;
+                    indexes.push(index);
+                }
+            }
+            unsafe { writer.BeginWriting()? };
+            Ok((writer, indexes))
+        })();
+        let (writer, indexes) = begun.inspect_err(|_| {
+            let _ = std::fs::remove_file(&partial);
+        })?;
+        let streams = indexes.len();
+        Ok(Open {
+            writer,
+            indexes,
+            start,
+            end: None,
+            held: vec![None; streams],
+            reach: vec![start; streams],
+        })
+    }
+
+    /// Writes what is left and closes the file. `None` if there never was a picture, and
+    /// so no file.
+    fn finish(mut self) -> std::result::Result<Option<Finished>, Box<dyn Error>> {
+        let Some(mut open) = self.open.take() else {
+            return Ok(None);
+        };
+        // The last frame of each stream lasts as long as any other: nothing follows it.
+        for stream in 0..open.held.len() {
+            if let Some(last) = open.held[stream].take() {
+                let lasts = if stream == PICTURE {
+                    self.frame_time
+                } else {
+                    FRAME_TIME
+                };
+                open.write(stream, &last, lasts)?;
+            }
+        }
+        unsafe { open.writer.Finalize()? };
+        let Open {
+            writer,
+            start,
+            reach,
+            ..
+        } = open;
+        // The file is the writer's until the writer is gone.
+        drop(writer);
+
+        let partial = self.partial();
+        // The file is whole and plays either way, so neither failure here is a failed save.
+        if let Err(e) = tracks::play_first_sound_track_only(&partial) {
+            eprintln!("every sound track is marked to play at once: {e}");
+        }
+        let length = reach[PICTURE] - start;
+        let bookmarks: Vec<Bookmark> = self
+            .bookmarks
+            .iter()
+            .filter(|(_, pressed)| *pressed >= start)
+            .map(|(clip, pressed)| Bookmark {
+                start: moment(clip - start),
+                pressed: moment(pressed - start),
+            })
+            .collect();
+        if let Err(e) = mp4::mark_bookmarks(&partial, &bookmarks) {
+            eprintln!("the recording's bookmarks were not written into it: {e}");
+        }
+        std::fs::rename(&partial, &self.path)?;
+        Ok(Some(Finished {
+            length,
+            bookmarks: bookmarks.len(),
+        }))
+    }
+}
+
+impl Open {
+    fn write(&self, stream: usize, frame: &Sample, lasts: i64) -> Result<()> {
+        let sample = stamped(frame, frame.time - self.start, lasts)?;
+        unsafe { self.writer.WriteSample(self.indexes[stream], &sample) }
+    }
+
+    /// Tells the file of a gap in any sound track that has fallen well behind the picture,
+    /// which is now at `time`. The file lays its tracks side by side as it goes, and waits
+    /// for the one furthest behind: a track that has stopped coming (its device's thread
+    /// has ended) would otherwise hold every other track in memory until the file ends.
+    fn mind_the_gaps(&mut self, time: i64) -> Result<()> {
+        for stream in PICTURE + 1..self.indexes.len() {
+            if time - self.reach[stream] > STARVED {
+                unsafe {
+                    self.writer
+                        .SendStreamTick(self.indexes[stream], time - self.start)?;
+                }
+                self.reach[stream] = time;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A time in 100 ns units from the start of a file, none before it.
+fn moment(ticks: i64) -> Duration {
+    Duration::from_nanos(ticks.max(0) as u64 * 100)
+}
+
+/// A length in 100 ns units as `1:02:03` or `2:05`.
+fn length_in_words(ticks: i64) -> String {
+    let seconds = (ticks.max(0) + SECOND / 2) / SECOND;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Media::MediaFoundation::{
+        MF_VERSION, MFCreateMemoryBuffer, MFCreateSample, MFSTARTUP_FULL, MFStartup,
+    };
+
+    use super::*;
+    use crate::aac::Aac;
+
+    #[test]
+    fn lengths_are_told_in_hours_minutes_and_seconds() {
+        assert_eq!(length_in_words(0), "0:00");
+        assert_eq!(length_in_words(125 * SECOND), "2:05");
+        assert_eq!(length_in_words(3723 * SECOND + SECOND / 2), "1:02:04");
+        assert_eq!(length_in_words(-5), "0:00");
+    }
+
+    /// A frame of `bytes` zeros at frame number `at`, a frame of sound apart. Nothing
+    /// decodes it; a file is made of it all the same.
+    fn frame(at: i64, bytes: u32) -> Sample {
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(bytes).unwrap();
+            buffer.SetCurrentLength(bytes).unwrap();
+            let sample = MFCreateSample().unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            Frame {
+                time: at * FRAME_TIME,
+                keyframe: true,
+                payload: Agile(sample),
+            }
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::var_os("REPLAY_TEST_FOLDER")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join(name)
+    }
+
+    /// Writes a file the way a session is written, with frames of nothing standing in for
+    /// the picture, and reads back what the viewer reads of it. With `REPLAY_TEST_GB=5` it
+    /// is written past 4 GB, where an MP4 needs its long offsets; a recording is that big
+    /// after twelve minutes. `REPLAY_TEST_FOLDER` says where; the file is deleted.
+    #[test]
+    #[ignore = "writes a large file to REPLAY_TEST_FOLDER, or the temporary folder"]
+    fn a_long_session_is_a_file_the_viewer_reads() {
+        const FRAMES: i64 = 4000;
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let gigabytes: f64 = std::env::var("REPLAY_TEST_GB")
+            .ok()
+            .and_then(|size| size.parse().ok())
+            .unwrap_or(0.2);
+        let bytes = (gigabytes * 1e9 / FRAMES as f64) as u32;
+        let path = scratch("replay-session-test.mp4");
+        let partial = path.with_extension("mp4.partial");
+        let _ = std::fs::remove_file(&path);
+
+        // Sound's type for every stream: the file does not look inside a frame.
+        let kind = || Aac::new(192_000).unwrap().stream().unwrap();
+        let picture = Agile(kind());
+        let file = SessionFile::start(
+            &path,
+            // The whole `Agile`, which may cross threads, not the type inside it.
+            move || Ok(Agile::clone(&picture).0),
+            vec![Agile(kind()), Agile(kind())],
+            FRAME_TIME,
+        );
+        let mut taps: Vec<_> = (0..3).map(|stream| file.tap(stream)).collect();
+        // Sound from before the picture, which the file is to leave out.
+        for early in 0..10 {
+            taps[1](&frame(early, 300));
+        }
+        let (large, small) = (frame(0, bytes), frame(0, 300));
+        let at = |from: &Sample, at: i64| Frame {
+            time: at * FRAME_TIME,
+            ..from.clone()
+        };
+        let mut halfway = 0;
+        for number in 10..10 + FRAMES {
+            taps[PICTURE](&at(&large, number));
+            taps[1](&at(&small, number));
+            taps[2](&at(&small, number));
+            if number == 10 + FRAMES / 2 {
+                // Written as it goes, not kept until the end.
+                std::thread::sleep(Duration::from_secs(3));
+                halfway = std::fs::metadata(&partial).map_or(0, |file| file.len());
+            }
+        }
+        file.bookmark(5 * FRAME_TIME, 110 * FRAME_TIME);
+        file.bookmark(1010 * FRAME_TIME, 2010 * FRAME_TIME);
+        assert!(!file.gave_out());
+        let collected = file.end();
+        collected.recv_timeout(Duration::from_secs(60)).unwrap();
+        finish();
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        let about = mp4::about(&path);
+        let bookmarks = mp4::bookmarks(&path);
+        println!(
+            "{} bytes, {} of them written half way; it says it runs {:?} and holds {bookmarks:?}",
+            size, halfway, about.duration
+        );
+        // Muted and marked as any clip is.
+        let muted = mp4::Muted {
+            game: false,
+            mic: true,
+        };
+        mp4::mark_muted(&path, muted).unwrap();
+        assert_eq!(mp4::about(&path).muted, muted);
+        assert_eq!(mp4::bookmarks(&path), bookmarks);
+        if std::env::var_os("REPLAY_TEST_KEEP").is_none() {
+            std::fs::remove_file(&path).unwrap();
+        }
+
+        assert!(!partial.exists());
+        assert!(size as f64 > gigabytes * 1e9);
+        assert!(
+            halfway as f64 > gigabytes * 1e9 / 4.,
+            "little of it was on disk half way"
+        );
+        let length = about.duration.unwrap().as_secs_f64();
+        let expected = (FRAMES * FRAME_TIME) as f64 / SECOND as f64;
+        assert!(
+            (length - expected).abs() < 0.1,
+            "{length} s, not {expected}"
+        );
+        // The first starts before the file does, so at its start; times count from the
+        // first picture, frame 10.
+        let milliseconds =
+            |frames: i64| Duration::from_millis((frames * FRAME_TIME / 10_000) as u64);
+        assert_eq!(
+            bookmarks,
+            [
+                Bookmark {
+                    start: Duration::ZERO,
+                    pressed: milliseconds(100),
+                },
+                Bookmark {
+                    start: milliseconds(1000),
+                    pressed: milliseconds(2000),
+                },
+            ]
+        );
+    }
+
+    /// One sound track stops coming part of the way through, as when its device's thread
+    /// has ended. The file must go on being written to disk, not be kept in memory until
+    /// it ends. Prints how much was on disk two seconds after the last frame.
+    #[test]
+    #[ignore = "writes a file to REPLAY_TEST_FOLDER, or the temporary folder"]
+    fn a_sound_track_that_stops_does_not_hold_the_file_up() {
+        const FRAMES: i64 = 2000;
+        const BYTES: u32 = 100_000;
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let path = scratch("replay-starved-test.mp4");
+        let partial = path.with_extension("mp4.partial");
+        let _ = std::fs::remove_file(&path);
+        let kind = || Aac::new(192_000).unwrap().stream().unwrap();
+        let picture = Agile(kind());
+        let file = SessionFile::start(
+            &path,
+            // The whole `Agile`, which may cross threads, not the type inside it.
+            move || Ok(Agile::clone(&picture).0),
+            vec![Agile(kind())],
+            FRAME_TIME,
+        );
+        let mut taps: Vec<_> = (0..2).map(|stream| file.tap(stream)).collect();
+        let (large, small) = (frame(0, BYTES), frame(0, 300));
+        for number in 0..FRAMES {
+            taps[PICTURE](&Frame {
+                time: number * FRAME_TIME,
+                ..large.clone()
+            });
+            if number < 50 {
+                taps[1](&Frame {
+                    time: number * FRAME_TIME,
+                    ..small.clone()
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let on_disk = std::fs::metadata(&partial).map_or(0, |file| file.len());
+        let sent = FRAMES as u64 * u64::from(BYTES);
+        println!("{on_disk} of {sent} bytes on disk before the file ended");
+        drop(file);
+        finish();
+        let length = mp4::about(&path).duration;
+        std::fs::remove_file(&path).unwrap();
+        println!("it says it runs {length:?}");
+        assert!(
+            on_disk > sent / 2,
+            "the file was held back: {on_disk} bytes"
+        );
+    }
+}
