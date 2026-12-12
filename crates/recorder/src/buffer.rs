@@ -361,11 +361,24 @@ mod tests {
         let held: usize = buffer.frames.iter().map(|frame| frame.payload.len()).sum();
         let frames = buffer.frames.len();
         println!(
-            "{minutes} min of frames: the buffer holds {frames} frames, {:.1} MB; the process \
-             {:.1} MB above that on average once full, {most_over:.1} MB at the most",
+            "{minutes} min of frames on the {} heap: the buffer holds {frames} frames, {:.1} MB; \
+             the process {:.1} MB above that on average once full, {most_over:.1} MB at the \
+             most",
+            heap_kind(),
             held as f64 / MB,
             over_full / samples as f64
         );
+    }
+
+    /// Which heap Windows gave the process, by the signature each kind keeps 16 bytes in.
+    /// ⚠️ Undocumented, so only ever printed.
+    fn heap_kind() -> &'static str {
+        let heap = unsafe { windows::Win32::System::Memory::GetProcessHeap() }.unwrap();
+        match unsafe { (heap.0 as *const u32).add(4).read() } {
+            0xDDEE_DDEE => "segment",
+            0xFFEE_FFEE => "older",
+            _ => "unknown",
+        }
     }
 
     /// A buffer of five minutes at 50 Mbps, of made-up frames given at ten times their
