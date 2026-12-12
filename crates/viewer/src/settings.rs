@@ -52,7 +52,7 @@ const BOXES_BEFORE: usize = 1;
 const TOP_AIR: f32 = 24.;
 /// A list that drops down: how wide its button is, how wide the list is (wider, so a
 /// sound device's long name still reads), and how tall it gets before it scrolls.
-const LIST_BUTTON_WIDTH: f32 = 160.;
+const LIST_BUTTON_WIDTH: f32 = 240.;
 const LIST_WIDTH: f32 = 320.;
 const LIST_HEIGHT: f32 = 320.;
 /// Windows' icon for a list that drops down.
