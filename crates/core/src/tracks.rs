@@ -1,22 +1,58 @@
-//! One correction to the MP4s Windows writes. Its writer marks every track as on, and some
-//! players then play all the sound tracks at once: the mix, plus the PC and the microphone
-//! again on top. Only the first sound track should play unless the viewer picks another, so
-//! the rest are marked off. Nothing moves in the file; one bit per track changes.
+//! A clip's sound tracks: which sounds each holds, and which one plays.
+//!
+//! A clip holds one sound track for every way its sounds can be heard together: with the
+//! game's sound, the microphone and Discord, seven, from all three mixed down to each
+//! alone. A player plays one track at a time, so muting a sound is playing the track
+//! without it. Every track but the first is marked off in the file: Windows' writer marks
+//! them all on, and some players then play them all at once. Nothing moves in the file for
+//! that; one bit per track changes.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
-/// The sound tracks of a clip recorded with the PC's sound and the microphone both on,
-/// counted from 0 in the order the recorder writes them: both together, which is the one
-/// that plays, then each alone. The viewer picks among them by these.
-pub const MIX: usize = 0;
-pub const PC: usize = 1;
-pub const MIC: usize = 2;
-/// How many sound tracks such a clip has. One recorded with either off has one track, of
-/// whichever was on.
-pub const APART: usize = 3;
+/// The sounds a track can hold, one bit each, together in a byte: the game's sound (or
+/// all the PC's, by the settings), the microphone and Discord. The same bits say which
+/// are muted (`crate::mp4::Muted`).
+pub const GAME: u8 = 1;
+pub const MIC: u8 = 2;
+pub const DISCORD: u8 = 4;
+
+/// The tracks a clip of these sounds holds, each as the sounds in it, in the order the
+/// recorder writes them: every way of hearing them together, most sounds first, so the
+/// first is all of them mixed and the one other players play. Ties go by the bits, the
+/// game's sound first. The game's sound and the microphone make the three tracks clips
+/// had before Discord had one: both, the game's sound, the microphone.
+pub fn layout(sounds: u8) -> Vec<u8> {
+    let mut tracks: Vec<u8> = (1..=sounds).filter(|held| held & !sounds == 0).collect();
+    tracks.sort_by_key(|held| (std::cmp::Reverse(held.count_ones()), *held));
+    tracks
+}
+
+/// What each of a clip's `count` sound tracks holds: as its file says (`marked`), or for
+/// a clip from before files said, the three tracks of the game's sound and the microphone.
+/// `None` when it cannot be told, which a single track never needs.
+pub fn held(count: usize, marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match marked {
+        Some(marked) if marked.len() == count => Some(marked),
+        _ if count == 3 => Some(layout(GAME | MIC)),
+        _ => None,
+    }
+}
+
+/// The track, counted among the sound tracks, that plays with `muted` sounds left out:
+/// the one holding exactly the rest. `None` when every sound the clip has is muted.
+pub fn heard(held: &[u8], muted: u8) -> Option<usize> {
+    let all = held.iter().fold(0, |all, held| all | held);
+    let wanted = all & !muted;
+    held.iter().position(|held| *held == wanted)
+}
+
+/// Every sound in any of these tracks.
+pub fn sounds(held: &[u8]) -> u8 {
+    held.iter().fold(0, |all, held| all | held)
+}
 
 /// As `play_first_sound_track_only`, of a file just written: it is whole and plays
 /// either way, so a failure is said and is not a failure of whatever wrote the file.
@@ -153,6 +189,57 @@ mod tests {
                 inside[header][3] & 1 == 1
             })
             .collect()
+    }
+
+    #[test]
+    fn the_game_and_the_microphone_keep_the_three_tracks_clips_had() {
+        assert_eq!(layout(GAME | MIC), [GAME | MIC, GAME, MIC]);
+        assert_eq!(layout(GAME), [GAME]);
+        assert_eq!(layout(MIC), [MIC]);
+        assert!(layout(0).is_empty());
+    }
+
+    #[test]
+    fn three_sounds_make_seven_tracks_all_of_them_first() {
+        let all = GAME | MIC | DISCORD;
+        assert_eq!(
+            layout(all),
+            [
+                all,
+                GAME | MIC,
+                GAME | DISCORD,
+                MIC | DISCORD,
+                GAME,
+                MIC,
+                DISCORD
+            ]
+        );
+        assert_eq!(layout(GAME | DISCORD), [GAME | DISCORD, GAME, DISCORD]);
+    }
+
+    #[test]
+    fn a_clip_from_before_files_said_is_the_game_and_the_microphone() {
+        assert_eq!(held(3, None), Some(layout(GAME | MIC)));
+        assert_eq!(held(1, None), None);
+        let marked = layout(GAME | DISCORD);
+        assert_eq!(held(3, Some(marked.clone())), Some(marked));
+        // A mark that does not fit the file is not believed.
+        assert_eq!(held(7, Some(layout(GAME | MIC))), None);
+    }
+
+    #[test]
+    fn the_track_heard_is_the_one_without_what_is_muted() {
+        let seven = layout(GAME | MIC | DISCORD);
+        assert_eq!(heard(&seven, 0), Some(0));
+        assert_eq!(seven[heard(&seven, DISCORD).unwrap()], GAME | MIC);
+        assert_eq!(seven[heard(&seven, GAME | MIC).unwrap()], DISCORD);
+        assert_eq!(heard(&seven, GAME | MIC | DISCORD), None);
+        // Muting a sound the clip does not have changes nothing.
+        let three = layout(GAME | MIC);
+        assert_eq!(heard(&three, DISCORD), Some(0));
+        assert_eq!(heard(&three, MIC | DISCORD), Some(1));
+        assert_eq!(heard(&three, GAME | MIC), None);
+        assert_eq!(sounds(&three), GAME | MIC);
     }
 
     #[test]

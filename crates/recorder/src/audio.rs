@@ -1,10 +1,15 @@
-//! Sound: what the PC plays and what the microphone hears, compressed and kept in replay
-//! buffers beside the video.
+//! Sound: what the PC plays, what the microphone hears and, apart, what Discord plays,
+//! compressed and kept in replay buffers beside the video.
 //!
-//! One thread does all of it. It reads both devices, lays each on a gapless timeline (see
-//! `timeline`), and whenever both timelines have a block ready it writes the tracks: the mix
-//! first, because most players only play a file's first track, then each source on its own
-//! so a clip can be rebalanced later.
+//! One thread does all of it. It reads every source, lays each on a gapless timeline (see
+//! `timeline`), and whenever every timeline has a block ready it writes the tracks: one for
+//! every way of hearing the sources together (`echo_core::tracks::layout`), all of them
+//! mixed first because most players only play a file's first track, so the viewer can
+//! mute any of them by playing another.
+//!
+//! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
+//! and Discord's own stream beside it; both change together when Discord starts, ends or
+//! starts again.
 //!
 //! A device that is missing, refused or unplugged never stops the recording. Its track
 //! carries silence and the device is tried again every few seconds. A device chosen in the
@@ -18,6 +23,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use echo_core::config::{self, PcAudio};
+use echo_core::tracks::{self, DISCORD, GAME, MIC};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
@@ -44,7 +50,8 @@ use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix};
 
 /// Bits a second for a track with game sound in it: the encoder's highest setting.
 const FULL_BITRATE: u32 = 192_000;
-/// Bits a second for the microphone alone. Speech needs far less.
+/// Bits a second for a track of voices only: the microphone, Discord, or both. Speech
+/// needs far less.
 const VOICE_BITRATE: u32 = 96_000;
 
 /// How often the devices are read. They hold half a second, so this has room to be late.
@@ -61,7 +68,7 @@ pub struct Audio {
     tracks: Arc<Tracks>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    summary: &'static str,
+    summary: String,
 }
 
 /// The sound replay buffers, one per track, in the order the tracks go in a file.
@@ -69,6 +76,8 @@ pub struct Tracks(Vec<Track>);
 
 struct Track {
     stream: Agile<IMFMediaType>,
+    /// The sounds the track holds, as `echo_core::tracks` writes them.
+    holds: u8,
     buffer: Mutex<ReplayBuffer<Agile<IMFSample>>>,
 }
 
@@ -85,6 +94,10 @@ impl Audio {
     /// `game` is the process of the game being recorded, if there is one. When the settings
     /// ask for the game's sound alone, that process is all the PC track holds; with no
     /// game, or where Windows cannot single it out, the track holds everything instead.
+    ///
+    /// With Discord kept apart, it is left out of the PC's sound and has tracks of its own,
+    /// silent while it is not running. Not with a playback device named in the settings:
+    /// Windows' stream of everything but one program holds what every device plays.
     pub fn start(
         settings: &config::Audio,
         game: Option<u32>,
@@ -92,57 +105,67 @@ impl Audio {
         window: i64,
     ) -> Result<Option<Self>> {
         let game = game.filter(|_| settings.pc == PcAudio::Game);
-        // The playback device chosen is also where a game's sound is looked for when
-        // Windows will not single the game out.
-        let pc = || match game {
-            Some(process) => {
-                Source::new("game audio", Tap::Process(process), &settings.output_device)
-            }
-            None => Source::new("pc audio", Tap::Device(eRender), &settings.output_device),
-        };
-        let mic = || Source::new("microphone", Tap::Device(eCapture), &settings.input_device);
-        let (summary, sources, plan) = match (settings.pc != PcAudio::Off, settings.mic) {
-            (true, true) => (
-                if game.is_some() {
-                    "game audio and microphone, mixed and on their own tracks"
-                } else {
-                    "pc audio and microphone, mixed and on their own tracks"
-                },
-                vec![pc(), mic()],
-                // In the order `echo_core::tracks` names (`MIX`, `PC`, `MIC`), which is
-                // what the viewer picks among them by.
-                vec![
-                    (Recipe::Mix, FULL_BITRATE),
-                    (Recipe::Only(0), FULL_BITRATE),
-                    (Recipe::Only(1), VOICE_BITRATE),
-                ],
-            ),
-            (true, false) => (
-                if game.is_some() {
-                    "game audio"
-                } else {
-                    "pc audio"
-                },
-                vec![pc()],
-                vec![(Recipe::Only(0), FULL_BITRATE)],
-            ),
-            (false, true) => (
+        let apart =
+            settings.discord && settings.pc != PcAudio::Off && settings.output_device.is_empty();
+        // What the PC's sound is when it is not the game's alone. The playback device
+        // chosen is also where a game's sound is looked for when Windows will not single
+        // the game out.
+        let everything = if apart { Tap::Pc } else { Tap::Device(eRender) };
+        let mut sources = Vec::new();
+        let mut said = Vec::new();
+        if settings.pc != PcAudio::Off {
+            let (label, from) = match game {
+                Some(process) => ("game audio", Tap::Process(process)),
+                None => ("pc audio", everything),
+            };
+            let mut pc = Source::new(label, from, &settings.output_device, GAME);
+            pc.instead = everything;
+            sources.push(pc);
+            said.push(label);
+        }
+        if settings.mic {
+            sources.push(Source::new(
                 "microphone",
-                vec![mic()],
-                vec![(Recipe::Only(0), VOICE_BITRATE)],
-            ),
-            (false, false) => return Ok(None),
+                Tap::Device(eCapture),
+                &settings.input_device,
+                MIC,
+            ));
+            said.push("microphone");
+        }
+        if apart {
+            sources.push(Source::new("discord", Tap::Discord, "", DISCORD));
+            said.push("discord");
+        }
+        let sounds = sources.iter().fold(0, |all, source| all | source.sound);
+        if sounds == 0 {
+            return Ok(None);
+        }
+        let summary = match said.as_slice() {
+            [one] => (*one).to_owned(),
+            [first @ .., last] => {
+                format!(
+                    "{} and {last}, mixed and on their own tracks",
+                    first.join(", ")
+                )
+            }
+            [] => unreachable!("a sound is on"),
         };
 
         let mut tracks = Vec::new();
         let mut outputs = Vec::new();
-        for (recipe, bitrate) in plan {
+        for holds in tracks::layout(sounds) {
+            let bitrate = if holds & GAME != 0 {
+                FULL_BITRATE
+            } else {
+                VOICE_BITRATE
+            };
             let encoder = Aac::new(bitrate)?;
             tracks.push(Track {
                 stream: Agile(encoder.stream()?),
+                holds,
                 buffer: Mutex::new(ReplayBuffer::new(window + SLACK)),
             });
-            outputs.push(Output { recipe, encoder });
+            outputs.push(Output { holds, encoder });
         }
 
         let tracks = Arc::new(Tracks(tracks));
@@ -156,6 +179,9 @@ impl Audio {
             mic_gain: settings.mic_volume as f32 / 100.0,
             tracks: Arc::clone(&tracks),
             failures: 0,
+            apart,
+            discord: None,
+            look_for_discord: Instant::now(),
         });
         let stopping = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -175,8 +201,8 @@ impl Audio {
         }))
     }
 
-    pub fn describe(&self) -> &'static str {
-        self.summary
+    pub fn describe(&self) -> &str {
+        &self.summary
     }
 
     pub fn tracks(&self) -> Arc<Tracks> {
@@ -195,6 +221,12 @@ impl Tracks {
     /// Each track's stream type, in the order the tracks go in a file.
     pub fn streams(&self) -> Vec<Agile<IMFMediaType>> {
         self.0.iter().map(|track| track.stream.clone()).collect()
+    }
+
+    /// What each track holds, in the order the tracks go in a file: the sounds' bits as
+    /// `echo_core::mp4::mark_sounds` writes them.
+    pub fn held(&self) -> Vec<u8> {
+        self.0.iter().map(|track| track.holds).collect()
     }
 
     /// Has every track's frames go to a session's file too: the ones held now, then each
@@ -243,21 +275,16 @@ impl Tracks {
     }
 }
 
-enum Recipe {
-    /// Every source together, the microphone at its level.
-    Mix,
-    /// The source at this index alone.
-    Only(usize),
-}
-
 struct Output {
-    recipe: Recipe,
+    /// The sounds the track is made of: one alone as it is, or several mixed with the
+    /// microphone at its level.
+    holds: u8,
     encoder: Aac,
 }
 
 struct Engine {
     origin: i64,
-    /// Two with both on: the PC, then the microphone.
+    /// Those on, in this order: the PC, the microphone, Discord.
     sources: Vec<Source>,
     /// One block per source, taken from its timeline for the tracks to be made from.
     blocks: Vec<[i16; FRAME * CHANNELS]>,
@@ -268,6 +295,12 @@ struct Engine {
     mic_gain: f32,
     tracks: Arc<Tracks>,
     failures: u64,
+    /// Discord is kept apart, and looked for.
+    apart: bool,
+    /// Discord's first process, while it runs.
+    discord: Option<u32>,
+    /// When to next look for Discord.
+    look_for_discord: Instant,
 }
 
 impl Engine {
@@ -298,8 +331,20 @@ impl Engine {
                 source.timeline.restart(self.position);
             }
         }
+        if self.apart && Instant::now() >= self.look_for_discord {
+            self.look_for_discord = Instant::now() + RECHECK;
+            let discord = crate::foreground::discord();
+            if discord != self.discord {
+                self.discord = discord;
+                // The PC's sound and Discord's change together, or Discord would be in
+                // both for a moment, or in neither.
+                for source in &mut self.sources {
+                    source.recheck = Instant::now();
+                }
+            }
+        }
         for source in &mut self.sources {
-            source.poll(devices, self.origin, now);
+            source.poll(devices, self.origin, now, self.discord);
         }
         while self
             .sources
@@ -317,12 +362,23 @@ impl Engine {
     fn write_tracks(&mut self) {
         let mut mixed = [0; FRAME * CHANNELS];
         for (output, track) in self.outputs.iter_mut().zip(&self.tracks.0) {
-            let pcm = match output.recipe {
-                Recipe::Mix => {
-                    mix(&self.blocks[0], &self.blocks[1], self.mic_gain, &mut mixed);
-                    &mixed
+            let mut parts = Vec::with_capacity(self.sources.len());
+            for (source, block) in self.sources.iter().zip(&self.blocks) {
+                if output.holds & source.sound != 0 {
+                    let level = if source.sound == MIC {
+                        self.mic_gain
+                    } else {
+                        1.0
+                    };
+                    parts.push((&block[..], level));
                 }
-                Recipe::Only(source) => &self.blocks[source],
+            }
+            // A sound alone is as it is, the microphone at full level too.
+            let pcm = if let [(alone, _)] = parts.as_slice() {
+                *alone
+            } else {
+                mix(&parts, &mut mixed);
+                &mixed[..]
             };
             let encoded = output.encoder.encode(pcm, self.position, |frame, time| {
                 // Every frame of sound can start a clip, so each counts as a keyframe.
@@ -346,12 +402,21 @@ enum Tap {
     Device(EDataFlow),
     /// What this process and the processes it started play, and nothing else.
     Process(u32),
+    /// Everything the PC plays but Discord: the default playback device while Discord is
+    /// not running, and Windows' stream of everything but Discord while it is.
+    Pc,
+    /// What Discord plays, and silence while it is not running.
+    Discord,
 }
 
 /// One device being recorded, or waiting to be.
 struct Source {
     label: &'static str,
     from: Tap,
+    /// What a game's sound gives way to when Windows will not single the game out.
+    instead: Tap,
+    /// Which sound this is, as `echo_core::tracks` names them.
+    sound: u8,
     /// The device the settings name, by Windows' id for it. Empty for Windows' default.
     chosen: String,
     timeline: Timeline,
@@ -371,10 +436,12 @@ struct Open {
 }
 
 impl Source {
-    fn new(label: &'static str, from: Tap, chosen: &str) -> Self {
+    fn new(label: &'static str, from: Tap, chosen: &str, sound: u8) -> Self {
         Self {
             label,
             from,
+            instead: Tap::Device(eRender),
+            sound,
             chosen: chosen.to_owned(),
             timeline: Timeline::new(),
             open: None,
@@ -385,10 +452,11 @@ impl Source {
     }
 
     /// Reads whatever the device has, and keeps the timeline moving when it has nothing.
-    fn poll(&mut self, devices: &IMMDeviceEnumerator, origin: i64, now: i64) {
+    /// `discord` is Discord's first process while it runs, when it is looked for.
+    fn poll(&mut self, devices: &IMMDeviceEnumerator, origin: i64, now: i64, discord: Option<u32>) {
         if Instant::now() >= self.recheck {
             self.recheck = Instant::now() + RECHECK;
-            self.follow_device(devices);
+            self.follow_device(devices, discord);
         }
         if self.open.is_some()
             && let Err(e) = unsafe { self.read(origin) }
@@ -401,27 +469,48 @@ impl Source {
 
     /// Opens the device to record if none is open, and moves to another when that
     /// changes: the user switched Windows' default, say from speakers to a headset, or
-    /// the device chosen in the settings was unplugged or plugged back in.
-    fn follow_device(&mut self, devices: &IMMDeviceEnumerator) {
+    /// the device chosen in the settings was unplugged or plugged back in. A source of
+    /// one program's sound, or of everything but Discord, moves when Discord starts, ends
+    /// or starts again.
+    fn follow_device(&mut self, devices: &IMMDeviceEnumerator, discord: Option<u32>) {
         let flow = match self.from {
             Tap::Device(flow) => flow,
             Tap::Process(process) => {
-                if self.open.is_some() {
-                    return;
+                if let Err(e) = self.follow_process(process, true, "the game's own sound") {
+                    // Better everything than nothing: the PC's sound from here on.
+                    self.say(format!(
+                        "cannot single out the game, recording all pc audio ({e})"
+                    ));
+                    self.from = self.instead;
+                    self.recheck = Instant::now();
                 }
-                match unsafe { open_process(process, true) } {
-                    Ok(open) => {
-                        self.open = Some(open);
-                        self.timeline.resync();
-                        self.say("the game's own sound, nothing else".to_owned());
+                return;
+            }
+            Tap::Pc => match discord {
+                Some(discord) => {
+                    match self.follow_process(discord, false, "everything but discord") {
+                        Ok(()) => return,
+                        // Discord twice in the mix is better than nothing at all.
+                        Err(e) => self.say(format!(
+                            "cannot leave discord out, recording all pc audio ({e})"
+                        )),
                     }
-                    Err(e) => {
-                        // Better everything than nothing: the default device from here on.
-                        self.say(format!(
-                            "cannot single out the game, recording all pc audio ({e})"
-                        ));
-                        self.from = Tap::Device(eRender);
-                        self.recheck = Instant::now();
+                    eRender
+                }
+                None => eRender,
+            },
+            Tap::Discord => {
+                match discord {
+                    Some(discord) => {
+                        if let Err(e) = self.follow_process(discord, true, "discord's own sound") {
+                            self.say(format!(
+                                "cannot single out discord, recording silence ({e})"
+                            ));
+                        }
+                    }
+                    None => {
+                        self.open = None;
+                        self.say("not running, recording silence".to_owned());
                     }
                 }
                 return;
@@ -457,6 +546,26 @@ impl Source {
                 unsafe { name(&device) }
             )),
         }
+    }
+
+    /// Opens Windows' stream of what `process` and the processes it started play
+    /// (`include`), or of everything but them, unless it is open already. Says `what` it
+    /// records once it is.
+    fn follow_process(&mut self, process: u32, include: bool, what: &str) -> Result<()> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.id == process_stream(process, include))
+        {
+            return Ok(());
+        }
+        // Dropped first: the old stream is stopped before a new one starts.
+        self.open = None;
+        let open = unsafe { open_process(process, include) }?;
+        self.open = Some(open);
+        self.timeline.resync();
+        self.say(what.to_owned());
+        Ok(())
     }
 
     unsafe fn read(&mut self, origin: i64) -> Result<()> {
@@ -638,7 +747,16 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
         let client: IAudioClient = made
             .ok_or_else(|| windows::core::Error::new(E_FAIL, "Windows gave no stream"))?
             .cast()?;
-        start(client, true, format!("process {process}"))
+        start(client, true, process_stream(process, include))
+    }
+}
+
+/// What a stream of one program's sound, or of everything but it, is known by.
+fn process_stream(process: u32, include: bool) -> String {
+    if include {
+        format!("process {process}")
+    } else {
+        format!("all but process {process}")
     }
 }
 

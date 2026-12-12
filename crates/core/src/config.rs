@@ -78,6 +78,9 @@ pub struct Audio {
     /// How loud the microphone is in the mixed track, in percent of what the device
     /// delivers. The microphone's own track is always at full level.
     pub mic_volume: u32,
+    /// Record what Discord plays apart from the rest of the PC's sound, so the viewer can
+    /// mute it. Off, Discord is part of the PC's sound as any program is.
+    pub discord: bool,
 }
 
 /// Which of the PC's sound goes into a clip.
@@ -261,6 +264,7 @@ impl Default for Audio {
             mic: true,
             input_device: String::new(),
             mic_volume: 50,
+            discord: true,
         }
     }
 }

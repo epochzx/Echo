@@ -785,6 +785,12 @@ fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>) {
     if let Err(e) = mp4::mark_bookmarks(made, &mp4::bookmarks(clip)) {
         eprintln!("the compressed recording does not have its bookmarks: {e}");
     }
+    // Every sound track is copied as it is, in the same order.
+    if let Some(held) = mp4::sounds(clip)
+        && let Err(e) = mp4::mark_sounds(made, &held)
+    {
+        eprintln!("the compressed clip does not say what its sound tracks hold: {e}");
+    }
     let muted = muted.unwrap_or(about.muted);
     if muted.any()
         && let Err(e) = mp4::mark_muted(made, muted)
@@ -1139,8 +1145,8 @@ mod tests {
             mp4::mark_trimmed(&clip).unwrap();
             mp4::mark_bookmarks(&clip, &marks).unwrap();
             let no_mic = Muted {
-                game: false,
                 mic: true,
+                ..Muted::default()
             };
             mp4::mark_muted(&clip, no_mic).unwrap();
             fs::File::options()
@@ -1241,7 +1247,7 @@ mod tests {
                 replace: true,
                 muted: Some(Muted {
                     game: true,
-                    mic: false,
+                    ..Muted::default()
                 }),
             };
             assert_eq!(

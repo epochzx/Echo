@@ -76,7 +76,8 @@ impl SessionFile {
     ///
     /// `picture` gives the picture's stream type, asked for when that first frame is here:
     /// an encoder only knows its headers once it has made a frame. `sound` is each sound
-    /// track's type, and `frame_time` how long one picture lasts.
+    /// track's type, `held` what each holds (`echo_core::tracks`), written into the file
+    /// when it ends, and `frame_time` how long one picture lasts.
     ///
     /// With `from`, a time on the recorder's clock, the file starts on the first keyframe
     /// at or after it and holds nothing from before: the recorder's own sound saying the
@@ -85,6 +86,7 @@ impl SessionFile {
         path: &Path,
         picture: impl Fn() -> Result<IMFMediaType> + Send + 'static,
         sound: Vec<Agile<IMFMediaType>>,
+        held: Vec<u8>,
         frame_time: i64,
         from: Option<i64>,
     ) -> Self {
@@ -99,6 +101,7 @@ impl SessionFile {
                     path: into,
                     picture: Box::new(picture),
                     sound,
+                    held,
                     frame_time,
                     from,
                     open: None,
@@ -170,6 +173,8 @@ struct Writer {
     path: PathBuf,
     picture: Box<dyn Fn() -> Result<IMFMediaType> + Send>,
     sound: Vec<Agile<IMFMediaType>>,
+    /// What each sound track holds.
+    held: Vec<u8>,
     frame_time: i64,
     /// The time the file may not start before, where it is held off.
     from: Option<i64>,
@@ -399,6 +404,11 @@ impl Writer {
         if let Err(e) = mp4::mark_bookmarks(&partial, &bookmarks) {
             eprintln!("the recording's bookmarks were not written into it: {e}");
         }
+        if !self.held.is_empty()
+            && let Err(e) = mp4::mark_sounds(&partial, &self.held)
+        {
+            eprintln!("what the recording's sound tracks hold was not written into it: {e}");
+        }
         std::fs::rename(&partial, &self.path)?;
         Ok(Some(Finished {
             length,
@@ -511,6 +521,7 @@ mod tests {
             // The whole `Agile`, which may cross threads, not the type inside it.
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind()), Agile(kind())],
+            vec![tracks::GAME, tracks::MIC],
             FRAME_TIME,
             None,
         );
@@ -551,12 +562,13 @@ mod tests {
         );
         // Muted and marked as any clip is.
         let muted = mp4::Muted {
-            game: false,
             mic: true,
+            ..mp4::Muted::default()
         };
         mp4::mark_muted(&path, muted).unwrap();
         assert_eq!(mp4::about(&path).muted, muted);
         assert_eq!(mp4::bookmarks(&path), bookmarks);
+        assert_eq!(mp4::sounds(&path), Some(vec![tracks::GAME, tracks::MIC]));
         if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             std::fs::remove_file(&path).unwrap();
         }
@@ -604,6 +616,7 @@ mod tests {
             &path,
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind())],
+            Vec::new(),
             FRAME_TIME,
             from,
         );
@@ -658,6 +671,7 @@ mod tests {
             // The whole `Agile`, which may cross threads, not the type inside it.
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind())],
+            Vec::new(),
             FRAME_TIME,
             None,
         );

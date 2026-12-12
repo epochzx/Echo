@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::tracks::boxes;
+use crate::tracks::{DISCORD, GAME, MIC, boxes};
 
 /// The largest `moov` box read into memory. A clip's is a few hundred kilobytes.
 const MOOV_LIMIT: u64 = 64 * 1024 * 1024;
@@ -23,12 +23,18 @@ const TRIMMED: [u8; 16] = [
 ];
 
 /// The name of our other box, which says which of the clip's sounds are muted. One byte
-/// follows the name: `GAME` and `MIC` together.
+/// follows the name: the sounds' bits (`tracks::GAME` and the rest) together.
 const MUTED: [u8; 16] = [
     0x5d, 0x1e, 0x93, 0xa7, 0x0c, 0x42, 0x4b, 0xd6, 0x9a, 0x38, 0xe1, 0x74, 0x2f, 0xb0, 0x6c, 0x15,
 ];
-const GAME: u8 = 1;
-const MIC: u8 = 2;
+
+/// The name of our fifth box, which says what each of the clip's sound tracks holds. A
+/// byte follows the name for each, in the file's order: its sounds' bits together.
+const SOUNDS: [u8; 16] = [
+    0xa9, 0x43, 0x0e, 0x7c, 0xd1, 0x26, 0x4f, 0x95, 0x8c, 0x5a, 0x12, 0xbe, 0x60, 0xf7, 0x3d, 0x48,
+];
+/// The most of that box that is read.
+const SOUNDS_LIMIT: u64 = 64;
 
 /// The name of our third box, which lists the bookmarks in a session recorded whole. Eight
 /// bytes follow the name for each: where the clip starts and when the clip key was
@@ -60,23 +66,26 @@ pub struct Bookmark {
 pub struct Muted {
     pub game: bool,
     pub mic: bool,
+    pub discord: bool,
 }
 
 impl Muted {
-    fn from_byte(byte: u8) -> Self {
+    pub fn from_byte(byte: u8) -> Self {
         Self {
             game: byte & GAME != 0,
             mic: byte & MIC != 0,
+            discord: byte & DISCORD != 0,
         }
     }
 
-    fn byte(self) -> u8 {
-        u8::from(self.game) * GAME + u8::from(self.mic) * MIC
+    /// The muted sounds' bits together, as `tracks` takes them.
+    pub fn byte(self) -> u8 {
+        u8::from(self.game) * GAME + u8::from(self.mic) * MIC + u8::from(self.discord) * DISCORD
     }
 
-    /// Whether either is muted.
+    /// Whether any is muted.
     pub fn any(self) -> bool {
-        self.game || self.mic
+        self.byte() != 0
     }
 }
 
@@ -189,6 +198,46 @@ pub fn mark_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
     bookmark_in(&mut file, length, bookmarks)
+}
+
+/// What each sound track of the clip at `path` holds, as its file says: the sounds' bits
+/// (`tracks::GAME` and the rest), one byte a track. `None` for a file that does not say,
+/// which `tracks::held` makes sense of.
+pub fn sounds(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    sounds_in(&mut file, length)
+}
+
+/// Writes into the clip at `path` what each of its sound tracks holds, as a box of our
+/// own added to the end of the file. A file is given it once: of two such boxes the last
+/// is the one read.
+pub fn mark_sounds(path: &Path, held: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    sounds_mark_in(&mut file, length, held)
+}
+
+fn sounds_mark_in(
+    file: &mut (impl Read + Write + Seek),
+    length: u64,
+    held: &[u8],
+) -> io::Result<()> {
+    let whole = each_box(file, length, |_, _, _| Ok(()))?;
+    add_box(file, length, whole, &SOUNDS, held)
+}
+
+fn sounds_in(file: &mut (impl Read + Seek), length: u64) -> Option<Vec<u8>> {
+    let mut held = None;
+    let _ = each_box(file, length, |kind, contents, file| {
+        if contents <= SOUNDS_LIMIT && our_box(kind, contents, file)? == Some(SOUNDS) {
+            let mut listed = vec![0; contents as usize - SOUNDS.len()];
+            file.read_exact(&mut listed)?;
+            held = Some(listed);
+        }
+        Ok(())
+    });
+    held
 }
 
 fn bookmarks_in(file: &mut (impl Read + Seek), length: u64) -> Vec<Bookmark> {
@@ -709,8 +758,45 @@ mod tests {
     fn muted(file: Vec<u8>, game: bool, mic: bool) -> io::Result<Vec<u8>> {
         let length = file.len() as u64;
         let mut file = Cursor::new(file);
-        mute_in(&mut file, length, Muted { game, mic })?;
+        let muted = Muted {
+            game,
+            mic,
+            discord: false,
+        };
+        mute_in(&mut file, length, muted)?;
         Ok(file.into_inner())
+    }
+
+    #[test]
+    fn discord_muted_is_a_bit_of_its_own() {
+        let all = Muted::from_byte(GAME | MIC | DISCORD);
+        assert!(all.game && all.mic && all.discord);
+        let discord = Muted::from_byte(DISCORD);
+        assert_eq!(
+            (discord.game, discord.mic, discord.discord),
+            (false, false, true)
+        );
+        assert!(discord.any());
+        assert_eq!(discord.byte(), DISCORD);
+    }
+
+    #[test]
+    fn a_clip_says_what_its_sound_tracks_hold() {
+        let held = crate::tracks::layout(GAME | MIC | DISCORD);
+        let length = clip().len() as u64;
+        let mut file = Cursor::new(clip());
+        assert_eq!(sounds_in(&mut file, length), None);
+        sounds_mark_in(&mut file, length, &held).unwrap();
+        let marked = file.into_inner();
+        assert_eq!(marked.len(), clip().len() + 24 + held.len());
+        assert_eq!(marked[..clip().len()], clip()[..]);
+        let length = marked.len() as u64;
+        assert_eq!(
+            sounds_in(&mut Cursor::new(marked.clone()), length),
+            Some(held)
+        );
+        // The clip still says everything else about itself.
+        assert_eq!(about_of(marked).duration, Some(Duration::from_secs(1)));
     }
 
     #[test]
@@ -811,6 +897,7 @@ mod tests {
         let both = Muted {
             game: true,
             mic: true,
+            discord: false,
         };
         mark_muted(&path, both).unwrap();
         let after = about(&path);
@@ -843,8 +930,8 @@ mod tests {
         let details = std::fs::metadata(&clip).unwrap();
         assert!(before.duration.is_some());
         let no_mic = Muted {
-            game: false,
             mic: true,
+            ..Muted::default()
         };
         mark_muted(&clip, no_mic).unwrap();
         let expected = About {

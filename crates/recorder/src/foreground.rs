@@ -304,7 +304,7 @@ fn read_steam() -> SteamGames {
 /// process list, so it is asked only when the process in front has changed.
 pub fn name_of(process: u32) -> Option<String> {
     let mut name = None;
-    each_process(|id, file| {
+    each_process(|id, _, file| {
         if id == process {
             name = Some(file.to_owned());
         }
@@ -318,16 +318,47 @@ pub fn name_of(process: u32) -> Option<String> {
 /// process list.
 pub fn running() -> HashMap<u32, String> {
     let mut running = HashMap::new();
-    each_process(|id, file| {
+    each_process(|id, _, file| {
         running.insert(id, file.to_owned());
         true
     });
     running
 }
 
-/// Walks Windows' list of the processes now running, giving each one's id and its file
-/// name without `.exe`, until `each` says to stop.
-fn each_process(mut each: impl FnMut(u32, &str) -> bool) {
+/// Discord's first process, which started the rest: all of Discord's sound comes from it
+/// or from the processes it started. `None` while Discord is not running. This walks the
+/// whole process list, and opens nothing.
+pub fn discord() -> Option<u32> {
+    let mut listed = Vec::new();
+    each_process(|id, parent, file| {
+        listed.push((id, parent, file.to_owned()));
+        true
+    });
+    first_of_discord(&listed)
+}
+
+/// Of processes listed as (id, parent's id, file name), the first Discord process not
+/// started by another: Discord, Discord PTB or Discord Canary.
+fn first_of_discord(listed: &[(u32, u32, String)]) -> Option<u32> {
+    let is_discord = |file: &str| {
+        ["Discord", "DiscordPTB", "DiscordCanary"]
+            .iter()
+            .any(|name| file.eq_ignore_ascii_case(name))
+    };
+    let discord: Vec<u32> = listed
+        .iter()
+        .filter(|(_, _, file)| is_discord(file))
+        .map(|(id, _, _)| *id)
+        .collect();
+    listed
+        .iter()
+        .find(|(_, parent, file)| is_discord(file) && !discord.contains(parent))
+        .map(|(id, _, _)| *id)
+}
+
+/// Walks Windows' list of the processes now running, giving each one's id, the id of the
+/// process that started it and its file name without `.exe`, until `each` says to stop.
+fn each_process(mut each: impl FnMut(u32, u32, &str) -> bool) {
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return;
@@ -348,7 +379,7 @@ fn each_process(mut each: impl FnMut(u32, &str) -> bool) {
                 .rsplit_once('.')
                 .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
                 .map_or(file.as_str(), |(stem, _)| stem);
-            if !each(entry.th32ProcessID, stem) {
+            if !each(entry.th32ProcessID, entry.th32ParentProcessID, stem) {
                 break;
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
@@ -360,6 +391,30 @@ fn each_process(mut each: impl FnMut(u32, &str) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_is_the_process_that_started_the_others() {
+        let listed = |rows: &[(u32, u32, &str)]| -> Vec<(u32, u32, String)> {
+            rows.iter()
+                .map(|(id, parent, file)| (*id, *parent, (*file).to_owned()))
+                .collect()
+        };
+        // Discord's helpers are listed before the one that started them.
+        let running = listed(&[
+            (4, 1, "explorer"),
+            (11, 10, "Discord"),
+            (12, 10, "Discord"),
+            (10, 7, "Discord"),
+            (20, 4, "Game"),
+        ]);
+        assert_eq!(first_of_discord(&running), Some(10));
+        // Its updater has gone, so the parent named is no process at all.
+        assert_eq!(
+            first_of_discord(&listed(&[(30, 999, "DiscordPTB"), (31, 30, "discordptb")])),
+            Some(30)
+        );
+        assert_eq!(first_of_discord(&listed(&[(4, 1, "explorer")])), None);
+    }
 
     #[test]
     fn this_program_is_found_by_its_process_id() {

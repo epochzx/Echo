@@ -59,6 +59,26 @@ const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
 const MICROPHONE: &str = "\u{e720}";
 pub const MICROPHONE_OFF: &str = "\u{ec54}";
+/// A headset with a microphone, for Discord. Not Discord's own mark: the app is not
+/// Discord's, nor made to look it.
+const HEADSET: &str = "\u{e95b}";
+/// A circle crossed through, laid over the headset's corner when Discord is muted, as the
+/// microphone's own crossed-out icon has it. The font has no crossed-out headset.
+const CROSSED: &str = "\u{e733}";
+
+/// The headset crossed out, `size` high: the headset with a smaller crossed circle over
+/// its lower right corner, on `behind` so the headset's line stops short of it.
+pub fn headset_off(size: f32, behind: impl Into<gpui::Fill>) -> gpui::Div {
+    icon_by_words(HEADSET).text_size(px(size)).child(
+        div()
+            .absolute()
+            .right(px(-size * 0.1))
+            .bottom(px(-size * 0.1))
+            .rounded_full()
+            .bg(behind)
+            .child(icon(CROSSED).text_size(px(size * 0.55))),
+    )
+}
 /// How many times a mute is written into a clip's file, and how long between: whatever
 /// was reading the clip may take a moment to have let go of it.
 const WRITE_TRIES: u32 = 10;
@@ -76,6 +96,18 @@ const SHARING_VIOLATION: i32 = 32;
 enum Source {
     Game,
     Mic,
+    Discord,
+}
+
+impl Source {
+    /// Its bit, as `echo_core::tracks` names the sounds.
+    fn bit(self) -> u8 {
+        match self {
+            Source::Game => tracks::GAME,
+            Source::Mic => tracks::MIC,
+            Source::Discord => tracks::DISCORD,
+        }
+    }
 }
 
 /// What of a clip's sound plays.
@@ -86,23 +118,19 @@ enum Heard {
     Nothing,
 }
 
-/// What plays with the game's sound and the microphone each on or off. A clip holds every
-/// choice ready made, as the recorder writes it: both together, then the game alone, then
-/// the microphone alone. Nothing is mixed here.
-fn heard(game: bool, mic: bool) -> Heard {
-    match (game, mic) {
-        (true, true) => Heard::Track(tracks::MIX),
-        (true, false) => Heard::Track(tracks::PC),
-        (false, true) => Heard::Track(tracks::MIC),
-        (false, false) => Heard::Nothing,
-    }
+/// What plays with `muted` sounds left out of a clip whose sound tracks hold these
+/// (`echo_core::tracks`). A clip holds every choice ready made, as the recorder writes it;
+/// nothing is mixed here.
+fn heard(held: &[u8], muted: u8) -> Heard {
+    tracks::heard(held, muted).map_or(Heard::Nothing, Heard::Track)
 }
 
-/// Whether a clip with these tracks (each: is it sound, as `Video::tracks` gives them)
-/// holds the game's sound and the microphone apart: three sound tracks. A clip recorded
-/// with either one off has one track, of whichever was on.
-fn holds_both_apart(tracks: &[(bool, bool)]) -> bool {
-    tracks.iter().filter(|(sound, _)| *sound).count() == echo_core::tracks::APART
+/// What each sound track of a clip holds, when it holds sounds that can be muted apart:
+/// more than one track. `tracks` are the clip's tracks as `Video::tracks` gives them (each:
+/// is it sound), and `marked` what its file says they hold.
+fn held_apart(tracks: &[(bool, bool)], marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let count = tracks.iter().filter(|(sound, _)| *sound).count();
+    tracks::held(count, marked).filter(|held| held.len() > 1)
 }
 
 /// What the player tells the window.
@@ -142,13 +170,16 @@ pub struct Player {
     /// Where play is, or is on its way to.
     at: f64,
     playing: bool,
-    /// Whether the clip holds the game's sound and the microphone apart, so that either
-    /// can be muted; not known until the engine has read it.
-    apart: bool,
-    /// Whether each is heard: as the clip's file says when it is opened, then as the two
+    /// What each of the clip's sound tracks holds, when it holds its sounds apart so that
+    /// any can be muted; not known until the engine has read the clip.
+    apart: Option<Vec<u8>>,
+    /// What the clip's file says its sound tracks hold, read when it is opened.
+    marked: Option<Vec<u8>>,
+    /// Whether each is heard: as the clip's file says when it is opened, then as the
     /// buttons leave it.
     game: bool,
     mic: bool,
+    discord: bool,
     /// Which of them the clip's file says are muted.
     said: Muted,
     /// The clip's file says it was compressed already, and its menu does not offer it.
@@ -214,6 +245,7 @@ impl Player {
     ) -> Self {
         // A clip is opened as it was left: with what was muted in it still muted.
         let about = echo_core::mp4::about(&clip.path);
+        let marked = echo_core::mp4::sounds(&clip.path);
         let said = about.muted;
         let mut player = Self {
             clip,
@@ -226,9 +258,11 @@ impl Player {
             end: 0.,
             at: 0.,
             playing: false,
-            apart: false,
+            apart: None,
+            marked,
             game: !said.game,
             mic: !said.mic,
+            discord: !said.discord,
             said,
             compressed: about.compressed,
             compressing: false,
@@ -350,7 +384,7 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
-                self.apart = holds_both_apart(&video.tracks());
+                self.apart = held_apart(&video.tracks(), self.marked.clone());
                 self.sound(&video);
                 if let Some(length) = video.length() {
                     self.length = length;
@@ -410,23 +444,23 @@ impl Player {
         cx.notify();
     }
 
-    /// What of the clip's sound plays. A clip that does not hold the game and the
-    /// microphone apart plays its first track whatever was muted in it before a save.
+    /// What of the clip's sound plays. A clip that does not hold its sounds apart plays
+    /// its first track whatever was muted in it before a save.
     fn heard(&self) -> Heard {
-        if self.apart {
-            heard(self.game, self.mic)
-        } else {
-            Heard::Track(0)
+        match &self.apart {
+            Some(held) => heard(held, self.muted().byte()),
+            None => Heard::Track(0),
         }
     }
 
     /// Which of the clip's sounds are muted now. A clip that does not hold them apart has
     /// no buttons to change what its file says.
     fn muted(&self) -> Muted {
-        if self.apart {
+        if self.apart.is_some() {
             Muted {
                 game: !self.game,
                 mic: !self.mic,
+                discord: !self.discord,
             }
         } else {
             self.said
@@ -494,6 +528,7 @@ impl Player {
         match source {
             Source::Game => self.game = !self.game,
             Source::Mic => self.mic = !self.mic,
+            Source::Discord => self.discord = !self.discord,
         }
         if let Some(video) = &self.video {
             if self.playing && self.rolling {
@@ -1146,14 +1181,21 @@ impl Player {
             )
     }
 
-    /// The button that mutes the game's sound or the microphone: its icon crossed out and
-    /// its word dimmed while it is muted.
+    /// The button that mutes the game's sound, the microphone or Discord: its icon crossed
+    /// out and its word dimmed while it is muted.
     fn sound_switch(&self, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let (id, label, on, glyph) = match source {
-            Source::Game if self.game => ("game-sound", "Game", true, SPEAKER),
-            Source::Game => ("game-sound", "Game", false, SPEAKER_OFF),
-            Source::Mic if self.mic => ("mic-sound", "Mic", true, MICROPHONE),
-            Source::Mic => ("mic-sound", "Mic", false, MICROPHONE_OFF),
+        let (id, label, on) = match source {
+            Source::Game => ("game-sound", "Game", self.game),
+            Source::Mic => ("mic-sound", "Mic", self.mic),
+            Source::Discord => ("discord-sound", "Discord", self.discord),
+        };
+        let glyph = match (source, on) {
+            (Source::Game, true) => icon_by_words(SPEAKER).text_size(px(13.)),
+            (Source::Game, false) => icon_by_words(SPEAKER_OFF).text_size(px(13.)),
+            (Source::Mic, true) => icon_by_words(MICROPHONE).text_size(px(13.)),
+            (Source::Mic, false) => icon_by_words(MICROPHONE_OFF).text_size(px(13.)),
+            (Source::Discord, true) => icon_by_words(HEADSET).text_size(px(13.)),
+            (Source::Discord, false) => headset_off(13., theme::raised()),
         };
         div()
             .id(id)
@@ -1172,7 +1214,7 @@ impl Player {
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover()))
             .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
-            .child(icon_by_words(glyph).text_size(px(13.)))
+            .child(glyph)
             .child(label)
     }
 
@@ -1305,18 +1347,18 @@ impl Player {
                     ),
             )
             .child(div().flex_none().text_sm().child(times))
-            .when(self.apart, |row| {
+            .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
                 row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap_2()
-                        .child(self.sound_switch(Source::Game, cx))
-                        .child(self.sound_switch(Source::Mic, cx)),
+                    div().flex().flex_none().gap_2().children(
+                        [Source::Game, Source::Mic, Source::Discord]
+                            .into_iter()
+                            .filter(|source| sounds & source.bit() != 0)
+                            .map(|source| self.sound_switch(source, cx)),
+                    ),
                 )
             })
-            // After the two switches, so that the slider coming and going moves nothing
-            // but the room left over.
+            // After the switches, so that the slider coming and going moves nothing but
+            // the room left over.
             .child(self.volume_control(cx))
             .child(
                 div()
@@ -1802,10 +1844,17 @@ mod tests {
 
     #[test]
     fn muting_picks_the_track_that_holds_what_is_left() {
-        assert_eq!(heard(true, true), Heard::Track(0));
-        assert_eq!(heard(true, false), Heard::Track(1));
-        assert_eq!(heard(false, true), Heard::Track(2));
-        assert_eq!(heard(false, false), Heard::Nothing);
+        use tracks::{DISCORD, GAME, MIC};
+        // A clip of the game's sound and the microphone, as clips were before Discord.
+        let three = tracks::layout(GAME | MIC);
+        assert_eq!(heard(&three, 0), Heard::Track(0));
+        assert_eq!(heard(&three, MIC), Heard::Track(1));
+        assert_eq!(heard(&three, GAME), Heard::Track(2));
+        assert_eq!(heard(&three, GAME | MIC), Heard::Nothing);
+        // With Discord: muting it plays the game's sound and the microphone together.
+        let seven = tracks::layout(GAME | MIC | DISCORD);
+        assert_eq!(heard(&seven, DISCORD), Heard::Track(1));
+        assert_eq!(heard(&seven, GAME | MIC | DISCORD), Heard::Nothing);
     }
 
     #[test]
@@ -1825,15 +1874,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_clip_with_three_sound_tracks_holds_both_apart() {
+    fn a_clip_holds_its_sounds_apart_with_more_than_one_track() {
+        use tracks::{DISCORD, GAME, MIC};
         let (picture, sound) = ((false, true), (true, false));
-        assert!(holds_both_apart(&[picture, sound, sound, sound]));
-        // Recorded with the game's sound or the microphone off, with both off, or not
-        // one of ours.
-        assert!(!holds_both_apart(&[picture, sound]));
-        assert!(!holds_both_apart(&[picture]));
-        assert!(!holds_both_apart(&[picture, sound, sound]));
-        assert!(!holds_both_apart(&[]));
+        // From before files said what their tracks hold: three are the game and the
+        // microphone.
+        assert_eq!(
+            held_apart(&[picture, sound, sound, sound], None),
+            Some(tracks::layout(GAME | MIC))
+        );
+        // As the file says.
+        let seven = tracks::layout(GAME | MIC | DISCORD);
+        assert_eq!(
+            held_apart(&[&[picture][..], &[sound; 7]].concat(), Some(seven.clone())),
+            Some(seven)
+        );
+        // One sound alone, none, or a mark that does not fit the file.
+        assert_eq!(held_apart(&[picture, sound], Some(vec![GAME])), None);
+        assert_eq!(held_apart(&[picture], None), None);
+        assert_eq!(held_apart(&[picture, sound, sound], None), None);
+        assert_eq!(held_apart(&[], None), None);
     }
 
     #[test]

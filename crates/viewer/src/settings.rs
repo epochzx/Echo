@@ -1203,6 +1203,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mic = self.draft.audio.mic;
+        let discord = self.draft.audio.discord;
         let auto = self.draft.recording.auto;
         let switch = self.draft.recording.switch;
         let sounds = self.draft.sounds;
@@ -1360,6 +1361,14 @@ impl Render for Settings {
                         section(Section::Audio)
                             .child(self.pc_audio_row(cx))
                             .child(self.device_row(Kind::Output, cx))
+                            .child(self.toggle_row(
+                                "discord",
+                                "Discord on its own",
+                                "Record Discord apart, so it can be muted in a clip",
+                                discord,
+                                |draft| draft.audio.discord = !draft.audio.discord,
+                                cx,
+                            ))
                             .child(self.toggle_row(
                                 "mic",
                                 "Microphone",

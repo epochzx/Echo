@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use echo_core::{config, displays};
+use echo_core::{config, displays, mp4};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
@@ -196,7 +196,7 @@ impl Recorder {
     }
 
     /// What sound is recorded.
-    pub fn sound(&self) -> &'static str {
+    pub fn sound(&self) -> &str {
         self.audio.as_ref().map_or("none", Audio::describe)
     }
 
@@ -238,6 +238,7 @@ impl Recorder {
             sound
                 .as_ref()
                 .map_or_else(Vec::new, |sound| sound.streams()),
+            sound.as_ref().map_or_else(Vec::new, |sound| sound.held()),
             self.interval,
             from,
         );
@@ -365,6 +366,12 @@ impl Clip {
             last_duration: FRAME_TIME,
         }));
         write_mp4(path, start, &streams)?;
+        if let Some(tracks) = self.sound.as_ref().filter(|_| !sound.is_empty())
+            && let Err(e) = mp4::mark_sounds(path, &tracks.held())
+        {
+            // The clip is whole and plays; only muting one of its sounds is lost.
+            eprintln!("what the clip's sound tracks hold was not written into it: {e}");
+        }
         Ok(Written {
             duration: end - start,
             sound_tracks: sound.len(),
@@ -662,6 +669,7 @@ mod tests {
 
         let about = echo_core::mp4::about(&path);
         let bookmarks = echo_core::mp4::bookmarks(&path);
+        let sounds = echo_core::mp4::sounds(&path);
         let size = std::fs::metadata(&path).map_or(0, |file| file.len());
         println!(
             "{}: {size} bytes, runs {:?}, holds {bookmarks:?}; the clip holds {} frames",
@@ -678,6 +686,10 @@ mod tests {
             (9.9..11.6).contains(&length.as_secs_f64()),
             "it runs {length:?}"
         );
+        // The PC's sound with Discord kept apart, as the settings have it by default: the
+        // two mixed, then each alone.
+        use echo_core::tracks::{DISCORD, GAME};
+        assert_eq!(sounds, Some(vec![GAME | DISCORD, GAME, DISCORD]));
         // The first clip starts before the file does, so its mark is at the file's start.
         assert_eq!(bookmarks.len(), 2);
         assert_eq!(bookmarks[0].start, Duration::ZERO);

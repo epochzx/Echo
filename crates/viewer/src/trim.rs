@@ -79,6 +79,12 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     if let Err(e) = echo_core::mp4::mark_bookmarks(into, &bookmarks) {
         eprintln!("the cut does not have the recording's bookmarks: {e}");
     }
+    // Every sound track is copied, in the clip's order.
+    if let Some(held) = echo_core::mp4::sounds(clip)
+        && let Err(e) = echo_core::mp4::mark_sounds(into, &held)
+    {
+        eprintln!("the cut does not say what its sound tracks hold: {e}");
+    }
     Ok(cut)
 }
 
@@ -484,8 +490,8 @@ mod tests {
         // Over the clip: the same name and date, the cut inside, nothing left beside it,
         // and muted as it was in the player.
         let no_mic = Muted {
-            game: false,
             mic: true,
+            ..Muted::default()
         };
         let cut = save_over(&mine, from, to, no_mic).unwrap();
         assert_eq!(echo_core::mp4::about(&mine).muted, no_mic);

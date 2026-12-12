@@ -25,7 +25,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
-use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
+use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, headset_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_ending, button,
@@ -985,7 +985,7 @@ impl Gallery {
                     .when_some(about.duration, |frame, length| {
                         // A sound muted in the clip: its icon crossed out, in red, in a
                         // box of its own as tall as the length's.
-                        let muted = |glyph| {
+                        let muted = |glyph: gpui::Div| {
                             div()
                                 .px_1()
                                 .flex()
@@ -993,8 +993,9 @@ impl Gallery {
                                 .rounded_sm()
                                 .bg(theme::badge())
                                 .text_color(theme::recording())
-                                .child(icon(glyph).text_size(px(11.)))
+                                .child(glyph)
                         };
+                        let glyph = |glyph| icon(glyph).text_size(px(11.));
                         frame.child(
                             div()
                                 .absolute()
@@ -1002,8 +1003,13 @@ impl Gallery {
                                 .bottom_2()
                                 .flex()
                                 .gap_1()
-                                .when(about.muted.game, |row| row.child(muted(SPEAKER_OFF)))
-                                .when(about.muted.mic, |row| row.child(muted(MICROPHONE_OFF)))
+                                .when(about.muted.game, |row| row.child(muted(glyph(SPEAKER_OFF))))
+                                .when(about.muted.mic, |row| {
+                                    row.child(muted(glyph(MICROPHONE_OFF)))
+                                })
+                                .when(about.muted.discord, |row| {
+                                    row.child(muted(headset_off(11., theme::badge())))
+                                })
                                 .child(
                                     div()
                                         .px_1p5()

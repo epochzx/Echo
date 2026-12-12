@@ -133,10 +133,13 @@ impl Timeline {
     }
 }
 
-/// The PC's sound plus the microphone's at `mic_gain`, clipped where the sum is too loud.
-pub fn mix(pc: &[i16], mic: &[i16], mic_gain: f32, out: &mut [i16]) {
-    for ((out, &pc), &mic) in out.iter_mut().zip(pc).zip(mic) {
-        let sum = f32::from(pc) + f32::from(mic) * mic_gain;
+/// Sources added together, each at its level, clipped where the sum is too loud.
+pub fn mix(sources: &[(&[i16], f32)], out: &mut [i16]) {
+    for (at, out) in out.iter_mut().enumerate() {
+        let sum: f32 = sources
+            .iter()
+            .map(|(samples, level)| f32::from(samples[at]) * level)
+            .sum();
         *out = sum.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
     }
 }
@@ -288,14 +291,27 @@ mod tests {
     #[test]
     fn the_mix_adds_the_microphone_at_its_level() {
         let mut out = [0; 2];
-        mix(&[1000, -1000], &[400, 400], 0.5, &mut out);
+        mix(&[(&[1000, -1000], 1.0), (&[400, 400], 0.5)], &mut out);
         assert_eq!(out, [1200, -800]);
+    }
+
+    #[test]
+    fn the_mix_takes_any_number_of_sources() {
+        let mut out = [0; 2];
+        mix(
+            &[(&[1000, -1000], 1.0), (&[400, 400], 0.5), (&[-50, 50], 1.0)],
+            &mut out,
+        );
+        assert_eq!(out, [1150, -750]);
     }
 
     #[test]
     fn the_mix_clips_and_does_not_wrap() {
         let mut out = [0; 2];
-        mix(&[30000, -30000], &[30000, -30000], 1.0, &mut out);
+        mix(
+            &[(&[30000, -30000], 1.0), (&[30000, -30000], 1.0)],
+            &mut out,
+        );
         assert_eq!(out, [i16::MAX, i16::MIN]);
     }
 }
