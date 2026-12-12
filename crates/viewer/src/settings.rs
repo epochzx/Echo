@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use echo_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
+use echo_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio};
 use echo_core::displays::{self, Display};
 use echo_core::hotkey::{self, Hotkey};
 use echo_core::library::Library;
@@ -670,16 +670,11 @@ impl Settings {
                     self.change(cx, |draft| draft.capture.bitrate_mbps = bitrate);
                 }
             }
-            Slider::Mic => {
-                let level = (along * MIC_LEVEL_MOST as f32).round() as u32;
-                if level != self.draft.audio.mic_volume {
-                    self.change(cx, |draft| draft.audio.mic_volume = level);
-                }
-            }
-            Slider::Sounds => {
-                let volume = (along * SOUND_VOLUME_MOST as f32).round() as u32;
-                if volume != self.draft.sounds.volume {
-                    self.change(cx, |draft| draft.sounds.volume = volume);
+            Slider::Mic | Slider::Sounds => {
+                let (most, level) = level_of(slider);
+                let wanted = (along * most as f32).round() as u32;
+                if wanted != *level(&mut self.draft) {
+                    self.change(cx, |draft| *level(draft) = wanted);
                 }
             }
         }
@@ -1130,17 +1125,19 @@ impl Settings {
         )
     }
 
-    fn mic_level_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let level = self.draft.audio.mic_volume;
+    /// A level out of a hundred, on a slider: the microphone's, or the sounds'.
+    fn level_row(
+        &self,
+        name: &'static str,
+        slider: Slider,
+        level: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (most, _) = level_of(slider);
         row(
-            "Microphone volume",
+            name,
             "",
-            self.slider(
-                Slider::Mic,
-                level as f32 / MIC_LEVEL_MOST as f32,
-                format!("{level}%"),
-                cx,
-            ),
+            self.slider(slider, level as f32 / most as f32, format!("{level}%"), cx),
         )
     }
 
@@ -1173,21 +1170,21 @@ impl Settings {
         )
     }
 
-    /// One of the sounds the recorder plays, and whether it does. `flip` turns it on or
+    /// One of the settings that is on or off, and whether it is on. `flip` turns it on or
     /// off in the settings.
-    fn sound_row(
+    fn toggle_row(
         &self,
+        id: &'static str,
         name: &'static str,
+        about: &'static str,
         on: bool,
-        flip: fn(&mut Sounds),
+        flip: fn(&mut Config),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         row(
             name,
-            "",
-            toggle(name, on).on_click(cx.listener(move |this, _, _, cx| {
-                this.change(cx, |draft| flip(&mut draft.sounds));
-            })),
+            about,
+            toggle(id, on).on_click(cx.listener(move |this, _, _, cx| this.change(cx, flip))),
         )
     }
 
@@ -1199,39 +1196,6 @@ impl Settings {
             toggle("startup", on).on_click(cx.listener(move |this, _, _, cx| {
                 this.start_with_windows(!on, cx);
             })),
-        )
-    }
-
-    /// One of the System settings the file holds, and whether it is on. `flip` turns it
-    /// on or off in the settings.
-    fn system_row(
-        &self,
-        name: &'static str,
-        about: &'static str,
-        on: bool,
-        flip: fn(&mut System),
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        row(
-            name,
-            about,
-            toggle(name, on).on_click(cx.listener(move |this, _, _, cx| {
-                this.change(cx, |draft| flip(&mut draft.system));
-            })),
-        )
-    }
-
-    fn sound_volume_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let volume = self.draft.sounds.volume;
-        row(
-            "Volume",
-            "",
-            self.slider(
-                Slider::Sounds,
-                volume as f32 / SOUND_VOLUME_MOST as f32,
-                format!("{volume}%"),
-                cx,
-            ),
         )
     }
 }
@@ -1357,17 +1321,14 @@ impl Render for Settings {
                         section(Section::Capture)
                             .child(self.target_row(cx))
                             .child(self.monitor_row(cx))
-                            .child(row(
+                            .child(self.toggle_row(
+                                "switch-game",
                                 "Automatically switch game",
                                 "Switch to the new game if you open one. When off, this \
                                          will keep capturing the original game",
-                                toggle("switch-game", switch).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.change(cx, |draft| {
-                                            draft.recording.switch = !draft.recording.switch;
-                                        });
-                                    },
-                                )),
+                                switch,
+                                |draft| draft.recording.switch = !draft.recording.switch,
+                                cx,
                             ))
                             .child(self.folder_row(cx)),
                     ))
@@ -1379,16 +1340,13 @@ impl Render for Settings {
                     .child(placed(
                         section(Section::Recording)
                             .child(self.hotkey_row(Key::Record, cx))
-                            .child(row(
+                            .child(self.toggle_row(
+                                "auto-record",
                                 "Automatic recording",
                                 "Automatically start recording every game session",
-                                toggle("auto-record", auto).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.change(cx, |draft| {
-                                            draft.recording.auto = !draft.recording.auto;
-                                        });
-                                    },
-                                )),
+                                auto,
+                                |draft| draft.recording.auto = !draft.recording.auto,
+                                cx,
                             )),
                     ))
                     .child(placed(
@@ -1402,47 +1360,65 @@ impl Render for Settings {
                         section(Section::Audio)
                             .child(self.pc_audio_row(cx))
                             .child(self.device_row(Kind::Output, cx))
-                            .child(row(
+                            .child(self.toggle_row(
+                                "mic",
                                 "Microphone",
                                 "",
-                                toggle("mic", mic).on_click(cx.listener(|this, _, _, cx| {
-                                    this.change(cx, |draft| draft.audio.mic = !draft.audio.mic);
-                                })),
+                                mic,
+                                |draft| draft.audio.mic = !draft.audio.mic,
+                                cx,
                             ))
                             .child(self.device_row(Kind::Input, cx))
-                            .child(self.mic_level_row(cx)),
+                            .child(self.level_row(
+                                "Microphone volume",
+                                Slider::Mic,
+                                self.draft.audio.mic_volume,
+                                cx,
+                            )),
                     ))
                     .child(placed(
                         section(Section::Sounds)
-                            .child(self.sound_row(
+                            .child(self.toggle_row(
                                 "Clip saved",
+                                "Clip saved",
+                                "",
                                 sounds.clip_saved,
-                                |sounds| sounds.clip_saved = !sounds.clip_saved,
+                                |draft| draft.sounds.clip_saved = !draft.sounds.clip_saved,
                                 cx,
                             ))
-                            .child(self.sound_row(
+                            .child(self.toggle_row(
                                 "Recording started",
+                                "Recording started",
+                                "",
                                 sounds.recording_started,
-                                |sounds| {
-                                    sounds.recording_started = !sounds.recording_started;
+                                |draft| {
+                                    draft.sounds.recording_started =
+                                        !draft.sounds.recording_started;
                                 },
                                 cx,
                             ))
-                            .child(self.sound_row(
+                            .child(self.toggle_row(
                                 "Automatic recording started",
+                                "Automatic recording started",
+                                "",
                                 sounds.auto_recording_started,
-                                |sounds| {
-                                    sounds.auto_recording_started = !sounds.auto_recording_started;
+                                |draft| {
+                                    draft.sounds.auto_recording_started =
+                                        !draft.sounds.auto_recording_started;
                                 },
                                 cx,
                             ))
-                            .child(self.sound_row(
+                            .child(self.toggle_row(
                                 "Recording ended",
+                                "Recording ended",
+                                "",
                                 sounds.recording_ended,
-                                |sounds| sounds.recording_ended = !sounds.recording_ended,
+                                |draft| {
+                                    draft.sounds.recording_ended = !draft.sounds.recording_ended
+                                },
                                 cx,
                             ))
-                            .child(self.sound_volume_row(cx)),
+                            .child(self.level_row("Volume", Slider::Sounds, sounds.volume, cx)),
                     ))
                     .child(placed(
                         section(Section::Excluded)
@@ -1452,20 +1428,24 @@ impl Render for Settings {
                     .child(placed(
                         section(Section::System)
                             .child(self.startup_row(cx))
-                            .child(self.system_row(
+                            .child(self.toggle_row(
+                                "Start Minimized",
                                 "Start Minimized",
                                 "Start in the background without opening the window \
                                          when your computer starts",
                                 system.start_minimized,
-                                |system| system.start_minimized = !system.start_minimized,
+                                |draft| {
+                                    draft.system.start_minimized = !draft.system.start_minimized
+                                },
                                 cx,
                             ))
-                            .child(self.system_row(
+                            .child(self.toggle_row(
+                                "Quit on Close",
                                 "Quit on Close",
                                 "Quit Echo when you close the window instead of \
                                          keeping it running in the system tray",
                                 system.quit_on_close,
-                                |system| system.quit_on_close = !system.quit_on_close,
+                                |draft| draft.system.quit_on_close = !draft.system.quit_on_close,
                                 cx,
                             )),
                     ))
@@ -1568,6 +1548,14 @@ fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
             other.named()
         )
     })
+}
+
+/// For a slider of a level out of a hundred: the most it goes to, and the setting it sets.
+fn level_of(slider: Slider) -> (u32, fn(&mut Config) -> &mut u32) {
+    match slider {
+        Slider::Sounds => (SOUND_VOLUME_MOST, |draft| &mut draft.sounds.volume),
+        _ => (MIC_LEVEL_MOST, |draft| &mut draft.audio.mic_volume),
+    }
 }
 
 /// The values a row offers: the `usual` ones, and `current` among them in its place if
