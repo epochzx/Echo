@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, Rgba, SharedString, Stateful, Window, div, prelude::*, px,
-    relative,
+    App, ClickEvent, Div, ElementId, MouseButton, MouseDownEvent, Pixels, Rgba, SharedString,
+    Stateful, Window, div, prelude::*, px, relative,
 };
 
 use crate::theme;
@@ -299,6 +299,82 @@ fn dangerous_menu_item(
         .child(label)
 }
 
+/// A scrollbar of our own, GPUI drawing none: how tall its handle is and how far down it
+/// sits, with what it takes to turn a drag back into scrolling. The clips and the
+/// settings have the same one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrollbar {
+    pub handle: Pixels,
+    pub top: Pixels,
+    /// How far the page is scrolled.
+    pub offset: Pixels,
+    /// How far it can be.
+    pub most: Pixels,
+    /// How far the handle can move.
+    pub travel: Pixels,
+}
+
+/// A scrollbar's handle being dragged: where the mouse went down and how far the page was
+/// scrolled then.
+#[derive(Clone, Copy)]
+pub struct ScrollDrag {
+    pub from: Pixels,
+    pub offset: Pixels,
+}
+
+impl Scrollbar {
+    /// The bar of a box `view` tall, scrolled `offset` down of the `most` it can be.
+    /// `None` when everything fits, or the box has not been laid out yet.
+    pub fn new(view: Pixels, offset: Pixels, most: Pixels) -> Option<Self> {
+        if view <= px(0.) || most <= px(0.) {
+            return None;
+        }
+        let handle = (view * (view / (view + most))).max(px(36.));
+        let travel = view - handle;
+        Some(Self {
+            handle,
+            top: travel * (offset / most).clamp(0., 1.),
+            offset,
+            most,
+            travel,
+        })
+    }
+
+    /// How far down the page is with the handle grabbed at `drag` and the mouse now at `y`.
+    pub fn dragged(&self, drag: ScrollDrag, y: Pixels) -> Option<Pixels> {
+        if self.travel <= px(0.) {
+            return None;
+        }
+        let moved = (y - drag.from) * (self.most / self.travel);
+        Some((drag.offset + moved).max(px(0.)).min(self.most))
+    }
+
+    /// The bar, down the right of the box it is laid over: put it in one that holds the
+    /// scrolling box, not in the scrolling box, or it scrolls away. `grab` hears the handle
+    /// pressed.
+    pub fn draw(&self, grab: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(14.))
+            .child(
+                div()
+                    .id("scrollbar")
+                    .absolute()
+                    .top(self.top)
+                    .right(px(4.))
+                    .w(px(6.))
+                    .h(self.handle)
+                    .rounded_full()
+                    .bg(theme::hover())
+                    .hover(|style| style.bg(theme::faint()))
+                    .on_mouse_down(MouseButton::Left, grab),
+            )
+    }
+}
+
 /// A small label in a box, like a key cap.
 pub fn key_cap(label: impl Into<SharedString>) -> Div {
     div()
@@ -319,6 +395,34 @@ pub fn key_cap(label: impl Into<SharedString>) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scrollbar_shows_how_much_of_the_page_is_in_view_and_where() {
+        // Everything fits, or nothing has been laid out yet: no bar.
+        assert_eq!(Scrollbar::new(px(400.), px(0.), px(0.)), None);
+        assert_eq!(Scrollbar::new(px(0.), px(0.), px(300.)), None);
+        // A page four times the window, half way down.
+        let bar = Scrollbar::new(px(400.), px(600.), px(1200.)).unwrap();
+        assert_eq!(bar.handle, px(100.));
+        assert_eq!(bar.travel, px(300.));
+        assert_eq!(bar.top, px(150.));
+        // A very long page keeps a handle big enough to grab.
+        let long = Scrollbar::new(px(400.), px(0.), px(100_000.)).unwrap();
+        assert_eq!(long.handle, px(36.));
+    }
+
+    #[test]
+    fn dragging_a_scrollbar_moves_the_page_by_as_much_more_and_no_further_than_its_ends() {
+        let bar = Scrollbar::new(px(400.), px(600.), px(1200.)).unwrap();
+        let grabbed = ScrollDrag {
+            from: px(200.),
+            offset: px(600.),
+        };
+        // The handle's 300 px of travel is the page's 1,200.
+        assert_eq!(bar.dragged(grabbed, px(250.)), Some(px(800.)));
+        assert_eq!(bar.dragged(grabbed, px(-1000.)), Some(px(0.)));
+        assert_eq!(bar.dragged(grabbed, px(5000.)), Some(px(1200.)));
+    }
 
     #[test]
     fn a_clips_menu_offers_compress_only_when_no_clip_is_being_compressed() {

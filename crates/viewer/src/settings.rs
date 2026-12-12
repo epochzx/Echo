@@ -17,7 +17,7 @@ use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
 use replay_core::{encoders, games};
 
-use crate::widgets::{button, choice, choice_off, icon, key_cap, toggle};
+use crate::widgets::{ScrollDrag, Scrollbar, button, choice, choice_off, icon, key_cap, toggle};
 use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
@@ -42,6 +42,9 @@ const PAGE_WIDTH: f32 = 820.;
 const SIDEBAR_WIDTH: f32 = 150.;
 /// How many boxes the page holds before its first section: the one for what is wrong.
 const BOXES_BEFORE: usize = 1;
+/// The air over the page's first card at its top, where the scrollbar starts: the box
+/// for what is wrong's `pt_2`, then the `pt_4` over a warning or a section (`placed`).
+const TOP_AIR: f32 = 24.;
 /// A list that drops down: how wide it and its button are, and how tall it gets before
 /// it scrolls.
 const LIST_WIDTH: f32 = 320.;
@@ -181,6 +184,8 @@ pub struct Settings {
     list_buttons: [Rc<Cell<Bounds<Pixels>>>; 4],
     /// How far down the page is, and where each of its boxes lies in it.
     scroll: ScrollHandle,
+    /// The scrollbar's handle being dragged.
+    drag: Option<ScrollDrag>,
     /// The section last clicked in the sidebar, until the page is scrolled by hand: the
     /// one the sidebar marks, even where the page ends before it reaches the top.
     picked: Option<Section>,
@@ -246,6 +251,7 @@ impl Settings {
             .find_map(|(name, list)| crate::shown(name).then_some(list)),
             list_buttons: Default::default(),
             scroll: ScrollHandle::new(),
+            drag: None,
             picked: None,
             startup: system::starts_with_windows(),
             problem: None,
@@ -358,6 +364,39 @@ impl Settings {
             Section::Capture => 0,
             section => BOXES_BEFORE + section as usize,
         });
+        cx.notify();
+    }
+
+    /// The page's scrollbar, as the page was last laid out, running from the first card's
+    /// top down. `None` when it all fits.
+    fn scrollbar(&self) -> Option<Scrollbar> {
+        Scrollbar::new(
+            self.scroll.bounds().size.height - px(TOP_AIR),
+            -self.scroll.offset().y,
+            self.scroll.max_offset().y,
+        )
+    }
+
+    /// Moves the page with the scrollbar's handle. That is scrolling by hand, which
+    /// `on_scroll` does not hear: what it does is done here.
+    fn drag_scrollbar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // Let go somewhere the window did not see.
+            self.drag = None;
+            return;
+        }
+        let Some(offset) = self
+            .scrollbar()
+            .and_then(|bar| bar.dragged(drag, event.position.y))
+        else {
+            return;
+        };
+        self.scroll.set_offset(point(px(0.), -offset));
+        self.listing = None;
+        self.picked = None;
         cx.notify();
     }
 
@@ -1216,10 +1255,18 @@ impl Render for Settings {
         {
             window.request_animation_frame();
         }
+        // The bar is worked out from where the page was last laid out: one not laid out yet
+        // has nothing to show it by, so it is drawn again next frame.
+        if self.scroll.bounds().size.height <= px(0.) {
+            window.request_animation_frame();
+        }
+        let bar = self.scrollbar();
         div()
+            .relative()
             .size_full()
             .flex()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.drag_scrollbar(event, cx);
                 if let Some(slider) = this.sliding {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.slide_to(slider, event.position.x, cx);
@@ -1233,6 +1280,7 @@ impl Render for Settings {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.drag = None;
                     if this.sliding.take().is_some() {
                         this.save(cx);
                     }
@@ -1395,6 +1443,29 @@ impl Render for Settings {
                     // The page's foot: the air under the last section.
                     .child(div().h_6()),
             )
+            // Over the page's right edge, which is the window's, from the first card's top
+            // down: outside the scrolling box, so it neither scrolls away nor counts among
+            // its boxes.
+            .when_some(bar, |settings, bar| {
+                let offset = bar.offset;
+                settings.child(
+                    div()
+                        .absolute()
+                        .top(px(TOP_AIR))
+                        .right_0()
+                        .bottom_0()
+                        .w(px(14.))
+                        .child(bar.draw(cx.listener(
+                            move |this, event: &MouseDownEvent, _, cx| {
+                                this.drag = Some(ScrollDrag {
+                                    from: event.position.y,
+                                    offset,
+                                });
+                                cx.stop_propagation();
+                            },
+                        ))),
+                )
+            })
     }
 }
 

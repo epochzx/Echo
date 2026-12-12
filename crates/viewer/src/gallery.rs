@@ -28,7 +28,8 @@ use replay_core::mp4::About;
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
-    ClipAction, Compression, button, clip_menu, danger_button, dots, icon, icon_by_words,
+    ClipAction, Compression, ScrollDrag, Scrollbar, button, clip_menu, danger_button, dots, icon,
+    icon_by_words,
 };
 use crate::{files, format, theme};
 
@@ -83,7 +84,7 @@ pub struct Gallery {
     about: HashMap<PathBuf, About>,
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
-    drag: Option<Drag>,
+    drag: Option<ScrollDrag>,
     /// The clip whose menu is open, and where on the window the menu's corner is.
     menu: Option<(PathBuf, Point<Pixels>)>,
     /// The clip being compressed, or waiting to be: its card says so where its size is,
@@ -197,14 +198,6 @@ impl EventEmitter<Open> for Gallery {}
 pub struct Compress(pub ClipFile);
 
 impl EventEmitter<Compress> for Gallery {}
-
-/// The scrollbar being dragged: where the mouse went down and how far the list was
-/// scrolled then.
-#[derive(Clone, Copy)]
-struct Drag {
-    from: Pixels,
-    offset: Pixels,
-}
 
 impl Gallery {
     pub fn new(library: Library, cx: &mut Context<Self>) -> Self {
@@ -1296,21 +1289,11 @@ impl Gallery {
     /// How tall the scrollbar's handle is and how far down it sits, with what it takes to
     /// turn a drag back into scrolling. `None` when everything fits.
     fn scrollbar(&self) -> Option<Scrollbar> {
-        let view = self.list.viewport_bounds().size.height;
-        let most = self.list.max_offset_for_scrollbar().y;
-        if view <= px(0.) || most <= px(0.) {
-            return None;
-        }
-        let handle = (view * (view / (view + most))).max(px(36.));
-        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
-        let travel = view - handle;
-        Some(Scrollbar {
-            handle,
-            top: travel * (offset / most).clamp(0., 1.),
-            offset,
-            most,
-            travel,
-        })
+        Scrollbar::new(
+            self.list.viewport_bounds().size.height,
+            -self.list.scroll_px_offset_for_scrollbar().y,
+            self.list.max_offset_for_scrollbar().y,
+        )
     }
 
     fn drag_scrollbar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1321,14 +1304,12 @@ impl Gallery {
             self.end_drag();
             return;
         }
-        let Some(bar) = self.scrollbar() else {
+        let Some(offset) = self
+            .scrollbar()
+            .and_then(|bar| bar.dragged(drag, event.position.y))
+        else {
             return;
         };
-        if bar.travel <= px(0.) {
-            return;
-        }
-        let moved = (event.position.y - drag.from) * (bar.most / bar.travel);
-        let offset = (drag.offset + moved).max(px(0.)).min(bar.most);
         self.list.set_offset_from_scrollbar(point(px(0.), -offset));
         cx.notify();
     }
@@ -1480,17 +1461,6 @@ fn games_in(all: &[ClipFile]) -> Vec<String> {
     games
 }
 
-struct Scrollbar {
-    handle: Pixels,
-    top: Pixels,
-    /// How far the list is scrolled.
-    offset: Pixels,
-    /// How far it can be.
-    most: Pixels,
-    /// How far the handle can move.
-    travel: Pixels,
-}
-
 impl Render for Gallery {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(window.viewport_size().width);
@@ -1552,49 +1522,35 @@ impl Render for Gallery {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.end_drag()),
             )
+            // The bar runs the height of the list alone, from its first heading down: the
+            // toolbar over it does not scroll.
             .child(
-                list(
-                    self.list.clone(),
-                    cx.processor(|this, index: usize, _window, cx| this.row(index, cx)),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full(),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        list(
+                            self.list.clone(),
+                            cx.processor(|this, index: usize, _window, cx| this.row(index, cx)),
+                        )
+                        .size_full(),
+                    )
+                    .when_some(bar, |area, bar| {
+                        let offset = bar.offset;
+                        area.child(bar.draw(cx.listener(
+                            move |this, event: &MouseDownEvent, _, cx| {
+                                this.drag = Some(ScrollDrag {
+                                    from: event.position.y,
+                                    offset,
+                                });
+                                this.list.scrollbar_drag_started();
+                                cx.stop_propagation();
+                            },
+                        )))
+                    }),
             )
-            .when_some(bar, |gallery, bar| {
-                let offset = bar.offset;
-                gallery.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .bottom_0()
-                        .w(px(14.))
-                        .child(
-                            div()
-                                .id("scrollbar")
-                                .absolute()
-                                .top(bar.top)
-                                .right(px(4.))
-                                .w(px(6.))
-                                .h(bar.handle)
-                                .rounded_full()
-                                .bg(theme::hover())
-                                .hover(|style| style.bg(theme::faint()))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                        this.drag = Some(Drag {
-                                            from: event.position.y,
-                                            offset,
-                                        });
-                                        this.list.scrollbar_drag_started();
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        ),
-                )
-            })
             .into_any_element()
     }
 }
