@@ -30,7 +30,6 @@ use std::time::{Duration, Instant};
 
 use replay_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use replay_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
-use replay_core::hotkey::Hotkey;
 use replay_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -262,10 +261,15 @@ fn cue_for(was: bool, is: bool, keyed: bool) -> Option<(Cue, bool)> {
 }
 
 /// The keys listened for: the clip key, then the record key. The record key is not
-/// listened for while it is the clip key too, pressed or held, which then only clips.
-fn hotkeys(config: &Config) -> [Option<Hotkey>; 2] {
+/// listened for while it is the clip key too, which then only clips. Where the two are
+/// the same keys, one pressed and one held, both are, and the one pressed acts only as
+/// its key comes up (`Hotkey::waits_for`): until then it could be either.
+fn hotkeys(config: &Config) -> [Option<keys::Heard>; 2] {
     let Hotkeys { clip, record } = config.hotkeys;
-    [Some(clip), (!record.same_keys(clip)).then_some(record)]
+    [
+        Some((clip, clip.waits_for(record))),
+        (record != clip).then_some((record, record.waits_for(clip))),
+    ]
 }
 
 fn announce(config: &Config, library: &Library) {
@@ -275,8 +279,9 @@ fn announce(config: &Config, library: &Library) {
         config.capture.clip_seconds,
         library.root().display()
     );
-    match hotkeys(config)[1] {
-        Some(record) => println!(
+    let heard = hotkeys(config);
+    match heard[1] {
+        Some((record, _)) => println!(
             "{record} starts recording the whole session to a file, and stops it{}",
             if config.recording.auto {
                 "; every game is recorded from when it starts being played"
@@ -285,6 +290,9 @@ fn announce(config: &Config, library: &Library) {
             }
         ),
         None => println!("no record key: it is set to the clip key"),
+    }
+    if let Some((pressed, _)) = heard.into_iter().flatten().find(|(_, waits)| *waits) {
+        println!("{pressed} is the other key too, held: pressed, it acts as it is let go");
     }
     if !config.recording.switch {
         println!("the game recorded stays the same one until it ends, whichever is in front");
@@ -827,18 +835,36 @@ mod tests {
     #[test]
     fn the_record_key_is_not_heard_while_it_is_the_clip_key() {
         let mut config = Config::default();
+        let (clip, record) = (config.hotkeys.clip, config.hotkeys.record);
         assert_eq!(
             hotkeys(&config),
-            [Some(config.hotkeys.clip), Some(config.hotkeys.record)]
+            [Some((clip, false)), Some((record, false))]
         );
-        config.hotkeys.record = config.hotkeys.clip;
-        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
-        // Nor while it is the clip key held: the press would clip before the hold ended.
-        config.hotkeys.record = config.hotkeys.clip.held();
-        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
-        config.hotkeys.clip = config.hotkeys.record;
-        config.hotkeys.record = config.hotkeys.clip.keys();
-        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
+        config.hotkeys.record = clip;
+        assert_eq!(hotkeys(&config), [Some((clip, false)), None]);
+        config.hotkeys = Hotkeys {
+            clip: clip.held(),
+            record: clip.held(),
+        };
+        assert_eq!(hotkeys(&config), [Some((clip.held(), false)), None]);
+        // The same keys pressed for one and held for the other are both heard, and
+        // the one pressed waits for its key to come up.
+        config.hotkeys = Hotkeys {
+            clip,
+            record: clip.held(),
+        };
+        assert_eq!(
+            hotkeys(&config),
+            [Some((clip, true)), Some((clip.held(), false))]
+        );
+        config.hotkeys = Hotkeys {
+            clip: clip.held(),
+            record: clip,
+        };
+        assert_eq!(
+            hotkeys(&config),
+            [Some((clip.held(), false)), Some((clip, true))]
+        );
     }
 
     #[test]

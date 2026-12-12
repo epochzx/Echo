@@ -475,8 +475,8 @@ impl Settings {
         }
     }
 
-    /// Ends the wait with the hotkey it was for set to this, pressed or held. One whose
-    /// keys are the other hotkey's already is refused.
+    /// Ends the wait with the hotkey it was for set to this, pressed or held. One that
+    /// is the other hotkey already is refused (`taken`).
     fn set_hotkey(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
         self.pressing = None;
         let Some(key) = self.capturing.take() else {
@@ -607,16 +607,13 @@ impl Settings {
             _ if capturing => "Press or hold a key\u{2026}".into(),
             _ => key.of(&self.draft.hotkeys).to_string().into(),
         };
-        let (name, about) = match key {
-            Key::Clip => ("Clip hotkey", ""),
-            Key::Record => (
-                "Recording hotkey",
-                "Hotkey to begin recording your entire game session",
-            ),
+        let name = match key {
+            Key::Clip => "Clip hotkey",
+            Key::Record => "Recording hotkey",
         };
         row(
             name,
-            about,
+            about_hotkey(key, &self.draft.hotkeys),
             div()
                 .id(("hotkey", key as usize))
                 .track_focus(&self.keys[key as usize])
@@ -1329,14 +1326,29 @@ fn is_key(hotkey: Hotkey, key: &str) -> bool {
     hotkey_from(false, false, false, false, key).is_some_and(|named| named.key == hotkey.key)
 }
 
-/// Why a hotkey cannot be set to this: its keys are the other hotkey's already, pressed
-/// or held, and the recorder would hear them as the clip key alone.
+/// What a hotkey's row says under its name. One that is pressed while its keys, held,
+/// are the other hotkey says that it acts as the key is let go (`Hotkey::waits_for`).
+fn about_hotkey(key: Key, hotkeys: &Hotkeys) -> &'static str {
+    let waits = key.of(hotkeys).waits_for(key.other().of(hotkeys));
+    match (key, waits) {
+        (Key::Clip, false) => "",
+        (Key::Clip, true) => "Clips when the key is let go: holding it is the recording hotkey",
+        (Key::Record, false) => "Hotkey to begin recording your entire game session",
+        (Key::Record, true) => {
+            "Hotkey to begin recording your entire game session. It acts when the key is \
+             let go: holding it is the clip hotkey"
+        }
+    }
+}
+
+/// Why a hotkey cannot be set to this: it is the other hotkey already, and the recorder
+/// would hear it as the clip key alone. The other's keys held, or pressed where the
+/// other is held, are not the other: the recorder tells them apart as the key comes up.
 fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
     let other = key.other();
-    other.of(hotkeys).same_keys(hotkey).then(|| {
+    (other.of(hotkeys) == hotkey).then(|| {
         format!(
-            "{} is the {} already. Pick another key.",
-            hotkey.keys(),
+            "{hotkey} is the {} already. Pick another key.",
             other.named()
         )
     })
@@ -1546,24 +1558,46 @@ mod tests {
     }
 
     #[test]
-    fn keys_that_are_the_other_hotkey_s_are_refused_pressed_or_held() {
+    fn a_pressed_key_that_is_also_the_other_held_says_it_acts_when_let_go() {
+        let mut hotkeys = Hotkeys::default();
+        let recording = about_hotkey(Key::Record, &hotkeys);
+        assert_eq!(about_hotkey(Key::Clip, &hotkeys), "");
+        // F7 clips, and held it records: only the clip key's row says more.
+        hotkeys.record = hotkeys.clip.held();
+        assert!(about_hotkey(Key::Clip, &hotkeys).contains("let go"));
+        assert_eq!(about_hotkey(Key::Record, &hotkeys), recording);
+        // And the other way round.
+        hotkeys.record = hotkeys.clip;
+        hotkeys.clip = hotkeys.clip.held();
+        assert_eq!(about_hotkey(Key::Clip, &hotkeys), "");
+        let waits = about_hotkey(Key::Record, &hotkeys);
+        assert!(waits.starts_with(recording) && waits.contains("let go"));
+        // Both held, or other keys, neither waits.
+        hotkeys.record = hotkeys.clip;
+        assert_eq!(about_hotkey(Key::Record, &hotkeys), recording);
+    }
+
+    #[test]
+    fn a_key_that_is_the_other_hotkey_is_refused_unless_one_is_held() {
         let hotkeys = Hotkeys::default();
         let (clip, record) = (hotkeys.clip, hotkeys.record);
         assert_eq!(taken(Key::Clip, clip.held(), &hotkeys), None);
         assert_eq!(taken(Key::Record, record.held(), &hotkeys), None);
-        let said = "F7 is the clip hotkey already. Pick another key.";
-        assert_eq!(taken(Key::Record, clip, &hotkeys).as_deref(), Some(said));
         assert_eq!(
-            taken(Key::Record, clip.held(), &hotkeys).as_deref(),
-            Some(said)
+            taken(Key::Record, clip, &hotkeys).as_deref(),
+            Some("F7 is the clip hotkey already. Pick another key.")
         );
+        // The other's keys held are another hotkey, and so are they pressed where
+        // the other is held.
+        assert_eq!(taken(Key::Record, clip.held(), &hotkeys), None);
         let held = Hotkeys {
             clip,
             record: record.held(),
         };
+        assert_eq!(taken(Key::Clip, record, &held), None);
         assert_eq!(
-            taken(Key::Clip, record, &held).as_deref(),
-            Some("Alt+F7 is the recording hotkey already. Pick another key.")
+            taken(Key::Clip, record.held(), &held).as_deref(),
+            Some("Alt+F7 (Hold) is the recording hotkey already. Pick another key.")
         );
     }
 

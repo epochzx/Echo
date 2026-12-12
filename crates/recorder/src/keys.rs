@@ -50,14 +50,18 @@ static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 /// The hidden window, which the timers of hotkeys that are held belong to.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
+/// A hotkey to listen for, and whether, pressed, it acts only as its key comes up: its
+/// keys are then another hotkey's too, which is held (`Hotkey::waits_for`).
+pub type Heard = (Hotkey, bool);
+
 /// Starts listening on the calling thread, which must then run a message loop. Each
 /// event is set each time the hotkey given with it is pressed, or for one that is held,
 /// each time it has been held long enough; an event given no hotkey is never set.
-pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
+pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
     *LISTENERS.lock().unwrap() = hotkeys
         .iter()
         .map(|(hotkey, event)| Listener {
-            tracker: hotkey.map(Tracker::new),
+            tracker: hotkey.map(|(hotkey, waits)| Tracker::new(hotkey, waits)),
             event: event.0 as isize,
         })
         .collect();
@@ -103,13 +107,15 @@ pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
 /// that order. Called on the thread that listens. A hold under way ends with the hotkey
 /// it was of, and the keys that are down stay known, so a key still down from being set
 /// in the viewer is not heard as pressed again.
-pub fn rebind(hotkeys: &[Option<Hotkey>]) {
+pub fn rebind(hotkeys: &[Option<Heard>]) {
     let mut listeners = LISTENERS.lock().unwrap();
     for (index, (listener, hotkey)) in listeners.iter_mut().zip(hotkeys).enumerate() {
         let was_due = listener.due();
         match (&mut listener.tracker, *hotkey) {
-            (Some(tracker), Some(hotkey)) => tracker.rebind(hotkey),
-            (tracker, hotkey) => *tracker = hotkey.map(Tracker::new),
+            (Some(tracker), Some((hotkey, waits))) => tracker.rebind(hotkey, waits),
+            (tracker, hotkey) => {
+                *tracker = hotkey.map(|(hotkey, waits)| Tracker::new(hotkey, waits));
+            }
         }
         if listener.due() != was_due {
             set_timer(index, listener.due());
@@ -202,7 +208,7 @@ fn heard(code: u16, pressed: bool) {
         {
             let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
         }
-        // A hold has begun, or ended early.
+        // A hold has begun, or ended: early, or heard here before its timer ran out.
         if listener.due() != was_due {
             set_timer(index, listener.due());
         }
@@ -243,45 +249,67 @@ mod tests {
         }
     }
 
-    /// The timer itself, on the real window, with the key told to the listener by hand:
-    /// no key is sent. It listens to the keyboard for the ten seconds it takes and keeps
-    /// nothing. ⚠️ It hears the real keys too: Ctrl, Alt, Shift or Win going down while
-    /// it runs ends the hold it is waiting on, and it fails.
+    /// The timer itself, on the real window, with the key told to the listeners by hand:
+    /// no key is sent. One key is pressed for one event and held for the other, as the
+    /// clip and record keys can be. It listens to the keyboard for the ten seconds it
+    /// takes and keeps nothing. ⚠️ It hears the real keys too: Ctrl, Alt, Shift or Win
+    /// going down while it runs ends the hold it is waiting on, and it fails.
     /// `cargo test -p replay-recorder a_key_held_sets_its_event -- --ignored`
     #[test]
     #[ignore = "listens to the keyboard for ten seconds, and fails if a modifier is pressed meanwhile"]
-    fn a_key_held_sets_its_event_once_and_one_let_go_early_does_not() {
-        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
-        let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
-        let held = Hotkey::parse("F24 (Hold)").unwrap();
-        listen(&[(Some(held), event)]).unwrap();
+    fn a_key_held_sets_its_event_once_and_let_go_early_sets_the_other() {
+        let [pressed, held] =
+            [(); 2].map(|()| unsafe { CreateEventW(None, false, false, None) }.unwrap());
+        // Which of the two has been set since last asked: (pressed, held).
+        let set = || {
+            [pressed, held].map(|event| unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0)
+        };
+        let key = Hotkey::parse("F24").unwrap();
+        listen(&[
+            (Some((key, key.waits_for(key.held()))), pressed),
+            (Some((key.held(), false)), held),
+        ])
+        .unwrap();
         let short = HOLD - Duration::from_millis(300);
         let over = Duration::from_millis(600);
 
-        // Let go early: nothing, however long is waited after.
+        // Let go early: the press, as the key comes up, and nothing after however long.
         heard(F24, true);
         run_messages(short);
+        assert_eq!(set(), [false, false], "nothing while it is down");
         heard(F24, false);
+        assert_eq!(set(), [true, false], "let go early");
         run_messages(over);
-        assert!(!set(), "let go early");
+        assert_eq!(set(), [false, false], "the hold ended with it");
 
-        // Kept down, with other keys going down and up meanwhile: once, at two seconds.
+        // Kept down, with other keys going down and up meanwhile: the hold, once, at two
+        // seconds, and nothing as the key comes up.
         heard(F24, true);
         run_messages(short);
         heard(u16::from(b'W'), true);
         heard(u16::from(b'W'), false);
-        assert!(!set(), "not yet");
+        assert_eq!(set(), [false, false], "not yet");
         run_messages(over);
-        assert!(set(), "held");
+        assert_eq!(set(), [false, true], "held");
         run_messages(HOLD + over);
-        assert!(!set(), "once for each hold");
         heard(F24, false);
+        assert_eq!(set(), [false, false], "once for each hold");
 
-        // Set as another key while it is down: the hold ends with the key it was of.
+        // Set as other keys while it is down: the hold ends with the key it was of, and
+        // the key pressed, no longer another's too, acts as it next goes down.
         heard(F24, true);
-        rebind(&[Some(Hotkey::parse("F23 (Hold)").unwrap())]);
+        rebind(&[
+            Some((key, false)),
+            Some((Hotkey::parse("F23 (Hold)").unwrap(), false)),
+        ]);
         run_messages(HOLD + over);
-        assert!(!set(), "no longer the key");
-        unsafe { CloseHandle(event) }.unwrap();
+        heard(F24, false);
+        assert_eq!(set(), [false, false], "no longer the keys");
+        heard(F24, true);
+        assert_eq!(set(), [true, false], "on the press again");
+        heard(F24, false);
+        for event in [pressed, held] {
+            unsafe { CloseHandle(event) }.unwrap();
+        }
     }
 }

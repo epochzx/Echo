@@ -135,10 +135,16 @@ impl Hotkey {
         Self { hold: true, ..self }
     }
 
-    /// Whether the two are the same keys, pressed or held. Two such cannot be told apart
-    /// as they go down, so they are never both listened for.
+    /// Whether the two are the same keys, pressed or held.
     pub fn same_keys(self, other: Self) -> bool {
         self.keys() == other.keys()
+    }
+
+    /// Whether this one, pressed, has to wait for its key to come up before it acts:
+    /// its keys are also `other`'s, which is held, and the two cannot be told apart as
+    /// they go down. Let go within `HOLD` it is this one, and kept down it is the other.
+    pub fn waits_for(self, other: Self) -> bool {
+        !self.hold && other.hold && self.same_keys(other)
     }
 }
 
@@ -180,34 +186,52 @@ impl From<Hotkey> for String {
 /// one that is held, when it has been kept down for `HOLD`.
 pub struct Tracker {
     hotkey: Hotkey,
+    /// Whether the hotkey, pressed, acts only as its key comes up (`Hotkey::waits_for`).
+    waits: bool,
     down: [bool; 256],
     /// When the keys of a hotkey that is held went down. None once they are let go, a
     /// modifier is changed, or the hold has been heard.
     since: Option<Instant>,
+    /// When the keys of a hotkey that waits went down, until one of them comes up.
+    armed: Option<Instant>,
 }
 
 impl Tracker {
-    pub fn new(hotkey: Hotkey) -> Self {
+    /// `waits` is whether the hotkey, pressed, acts only as its key comes up, for one
+    /// whose keys are another's that is held (`Hotkey::waits_for`).
+    pub fn new(hotkey: Hotkey, waits: bool) -> Self {
         Self {
             hotkey,
+            waits,
             down: [false; 256],
             since: None,
+            armed: None,
         }
     }
 
     /// Listens for another hotkey from now on. Which keys are down is kept: a key still
     /// down from setting the hotkey is not taken for a new press of it.
-    pub fn rebind(&mut self, hotkey: Hotkey) {
+    pub fn rebind(&mut self, hotkey: Hotkey, waits: bool) {
         self.hotkey = hotkey;
+        self.waits = waits;
         self.since = None;
+        self.armed = None;
     }
 
-    /// Records one key going down or up at `now`. True when that completes a hotkey that
-    /// is pressed: its key has just gone down, not repeated from being held, with exactly
-    /// its modifiers held. Never true for a hotkey that is held: its keys going down that
-    /// way start the wait `due` and `held` tell of. Keys that are no part of the hotkey
-    /// going down or up leave the wait alone, as a game is played all through it.
+    /// Records one key going down or up at `now`, and is true when the hotkey acts.
+    ///
+    /// One that is pressed acts as its key goes down, not repeated from being held, with
+    /// exactly its modifiers held. One that waits acts instead as that key, or one of its
+    /// own modifiers, comes up within `HOLD` of that: a press kept down longer is the
+    /// other hotkey's, and other modifiers going down meanwhile change nothing.
+    ///
+    /// One that is held starts the wait `due` and `held` tell of as its keys go down
+    /// that way. It is true here only when a key is heard after that wait is over and
+    /// before `held` was asked: the clock decides, not whoever asks first. Keys that are
+    /// no part of the hotkey leave the wait alone, as a game is played all through it.
     pub fn key(&mut self, code: u16, pressed: bool, now: Instant) -> bool {
+        // Kept down long enough before this key was heard, whatever this key is.
+        let held = self.held(now);
         // Left and right variants count as the one modifier.
         let code = match code {
             0xA0 | 0xA1 => SHIFT,
@@ -217,7 +241,7 @@ impl Tracker {
             other => other,
         };
         let Some(slot) = self.down.get_mut(usize::from(code)) else {
-            return false;
+            return held;
         };
         let was_down = std::mem::replace(slot, pressed);
         let modifiers = self.down(CONTROL) == self.hotkey.ctrl
@@ -228,20 +252,36 @@ impl Tracker {
             if !modifiers {
                 self.since = None;
             }
-            return false;
+            let own = match code {
+                CONTROL => self.hotkey.ctrl,
+                ALT => self.hotkey.alt,
+                SHIFT => self.hotkey.shift,
+                WIN => self.hotkey.win,
+                _ => false,
+            };
+            return held || (own && !pressed && self.let_go(now));
         }
         if !pressed {
             self.since = None;
-            return false;
+            return held || self.let_go(now);
         }
         if was_down || !modifiers {
-            return false;
+            return held;
         }
         if self.hotkey.hold {
             self.since = Some(now);
-            return false;
+        } else if self.waits {
+            self.armed = Some(now);
+        } else {
+            return true;
         }
-        true
+        held
+    }
+
+    /// Ends the press of a hotkey that waits. True when it was let go soon enough to be
+    /// that hotkey, and not the one held.
+    fn let_go(&mut self, now: Instant) -> bool {
+        self.armed.take().is_some_and(|armed| now < armed + HOLD)
     }
 
     /// When the keys of a hotkey that is held will have been down long enough, while
@@ -332,7 +372,7 @@ mod tests {
     #[test]
     fn fires_once_per_press() {
         let now = Instant::now();
-        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap(), false);
         assert!(tracker.key(F7, true, now));
         assert!(!tracker.key(F7, true, now), "held key repeating");
         assert!(!tracker.key(F7, false, now));
@@ -345,11 +385,11 @@ mod tests {
     #[test]
     fn needs_exactly_its_modifiers() {
         let now = Instant::now();
-        let mut plain = Tracker::new(Hotkey::parse("F7").unwrap());
+        let mut plain = Tracker::new(Hotkey::parse("F7").unwrap(), false);
         plain.key(CONTROL, true, now);
         assert!(!plain.key(F7, true, now), "extra modifier held");
 
-        let mut combo = Tracker::new(Hotkey::parse("Ctrl+F7").unwrap());
+        let mut combo = Tracker::new(Hotkey::parse("Ctrl+F7").unwrap(), false);
         assert!(!combo.key(F7, true, now), "modifier missing");
         combo.key(F7, false, now);
         combo.key(0xA3, true, now); // right control
@@ -360,7 +400,7 @@ mod tests {
     fn a_held_key_fires_once_it_has_been_down_long_enough() {
         let start = Instant::now();
         let short = HOLD - Duration::from_millis(1);
-        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap(), false);
         assert!(
             !tracker.key(F7, true, start),
             "the press alone does nothing"
@@ -387,7 +427,7 @@ mod tests {
     #[test]
     fn a_held_key_let_go_early_does_nothing() {
         let start = Instant::now();
-        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap(), false);
         tracker.key(F7, true, start);
         tracker.key(F7, false, start + Duration::from_millis(300));
         assert_eq!(tracker.due(), None);
@@ -401,7 +441,7 @@ mod tests {
     #[test]
     fn a_held_key_needs_its_modifiers_all_the_way() {
         let start = Instant::now();
-        let mut plain = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap());
+        let mut plain = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap(), false);
         plain.key(F7, true, start);
         plain.key(SHIFT, true, start + Duration::from_secs(1));
         assert_eq!(plain.due(), None, "a modifier joined");
@@ -411,7 +451,7 @@ mod tests {
             "and leaving does not bring it back"
         );
 
-        let mut combo = Tracker::new(Hotkey::parse("Alt+F7 (Hold)").unwrap());
+        let mut combo = Tracker::new(Hotkey::parse("Alt+F7 (Hold)").unwrap(), false);
         combo.key(F7, true, start);
         assert_eq!(combo.due(), None, "modifier missing");
         combo.key(ALT, true, start);
@@ -426,30 +466,158 @@ mod tests {
     #[test]
     fn a_key_still_down_when_it_is_set_is_not_a_new_press() {
         let now = Instant::now();
-        let mut tracker = Tracker::new(Hotkey::parse("F9").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F9").unwrap(), false);
         // F7 goes down in the settings, is set as the key, and repeats.
         assert!(!tracker.key(F7, true, now));
-        tracker.rebind(Hotkey::parse("F7").unwrap());
+        tracker.rebind(Hotkey::parse("F7").unwrap(), false);
         assert!(!tracker.key(F7, true, now), "repeating from before");
         tracker.key(F7, false, now);
         assert!(tracker.key(F7, true, now));
         // The same for one that is held, and a wait under way ends with the old key.
         tracker.key(F7, false, now);
-        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap());
+        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap(), false);
         tracker.key(F7, true, now);
         assert!(tracker.due().is_some());
-        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap());
+        tracker.rebind(Hotkey::parse("F7 (Hold)").unwrap(), false);
         assert_eq!(tracker.due(), None);
         assert!(!tracker.key(F7, true, now));
         assert_eq!(tracker.due(), None);
     }
 
     #[test]
+    fn a_held_key_let_go_late_is_still_held_though_nothing_asked_in_time() {
+        // The timer that asks runs late when the recorder is busy: the clock decides.
+        let start = Instant::now();
+        let mut tracker = Tracker::new(Hotkey::parse("F7 (Hold)").unwrap(), false);
+        tracker.key(F7, true, start);
+        assert!(tracker.key(F7, false, start + HOLD), "let go as it ended");
+        assert!(!tracker.held(start + HOLD * 2), "once");
+        // Another key heard after the wait and before the timer says so too.
+        tracker.key(F7, true, start + HOLD * 2);
+        assert!(tracker.key(u16::from(b'W'), true, start + HOLD * 3));
+        assert!(!tracker.key(F7, false, start + HOLD * 4), "once");
+        // Even a code that is no key.
+        tracker.key(F7, true, start + HOLD * 4);
+        assert!(tracker.key(0x1FF, true, start + HOLD * 5));
+    }
+
+    #[test]
+    fn only_a_pressed_key_whose_keys_are_also_held_waits() {
+        let f7 = Hotkey::parse("F7").unwrap();
+        assert!(f7.waits_for(f7.held()));
+        assert!(!f7.held().waits_for(f7), "the one held never waits");
+        assert!(!f7.waits_for(f7), "the same key twice is one key");
+        assert!(!f7.held().waits_for(f7.held()));
+        let alt_f7 = Hotkey::parse("Alt+F7").unwrap();
+        assert!(!f7.waits_for(alt_f7.held()), "other keys");
+        assert!(!f7.waits_for(alt_f7));
+    }
+
+    /// The clip key pressed and the record key the same key held, each told every key
+    /// at the same moments, as the recorder tells them: (clips, records).
+    fn pair(clip: &str, record: &str) -> impl FnMut(u16, bool, Instant) -> (bool, bool) {
+        let clip = Hotkey::parse(clip).unwrap();
+        let record = Hotkey::parse(record).unwrap();
+        let mut clips = Tracker::new(clip, clip.waits_for(record));
+        let mut records = Tracker::new(record, record.waits_for(clip));
+        move |code, pressed, now| {
+            (
+                clips.key(code, pressed, now),
+                records.key(code, pressed, now),
+            )
+        }
+    }
+
+    #[test]
+    fn one_key_pressed_for_one_and_held_for_the_other_is_told_as_it_comes_up() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut key = pair("F7", "F7 (Hold)");
+        // Let go soon: a clip, as the key comes up and not before.
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(F7, true, start + ms(500)), (false, false), "repeating");
+        assert_eq!(key(F7, false, start + ms(1999)), (true, false));
+        // Kept down: a recording, and nothing as it then comes up.
+        let start = start + HOLD * 2;
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(F7, false, start + HOLD), (false, true));
+        // The same with the game's keys going down and up through both.
+        let start = start + HOLD * 2;
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(u16::from(b'W'), true, start + ms(100)), (false, false));
+        assert_eq!(key(u16::from(b'W'), false, start + ms(200)), (false, false));
+        assert_eq!(key(F7, false, start + ms(300)), (true, false));
+        assert_eq!(key(F7, true, start + ms(400)), (false, false));
+        assert_eq!(key(u16::from(b'W'), true, start + ms(500)), (false, false));
+        assert_eq!(key(F7, false, start + ms(400) + HOLD * 2), (false, true));
+    }
+
+    #[test]
+    fn the_pair_works_whichever_of_the_two_is_held() {
+        let start = Instant::now();
+        let mut key = pair("Alt+F7 (Hold)", "Alt+F7");
+        key(ALT, true, start);
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(
+            key(F7, false, start + Duration::from_secs(1)),
+            (false, true)
+        );
+        assert_eq!(key(F7, true, start + HOLD), (false, false));
+        assert_eq!(key(F7, false, start + HOLD * 2), (true, false));
+    }
+
+    #[test]
+    fn a_key_that_waits_ends_its_press_as_any_of_its_keys_comes_up() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut key = pair("Alt+F7", "Alt+F7 (Hold)");
+        // Alt let go first, as it often is: that is the press ending, and the key
+        // coming up after it is nothing more.
+        key(ALT, true, start);
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(ALT, false, start + second), (true, false));
+        assert_eq!(key(F7, false, start + second), (false, false));
+        // Let go late, it is neither: the hold ended with Alt, before it was done.
+        let start = start + HOLD * 2;
+        key(ALT, true, start);
+        key(F7, true, start);
+        assert_eq!(key(ALT, false, start + second), (true, false));
+        assert_eq!(key(F7, false, start + HOLD * 2), (false, false));
+        // Another modifier going down ends the hold and leaves the press a press.
+        let start = start + HOLD * 3;
+        let mut key = pair("F7", "F7 (Hold)");
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(SHIFT, true, start + second), (false, false));
+        assert_eq!(key(F7, false, start + second), (true, false));
+        key(SHIFT, false, start + second);
+        // And kept down past the wait after that, it is nothing.
+        let start = start + HOLD;
+        assert_eq!(key(F7, true, start), (false, false));
+        assert_eq!(key(SHIFT, true, start + second), (false, false));
+        assert_eq!(key(F7, false, start + HOLD), (false, false));
+        // Gone down with a modifier too many, it is no press at all.
+        assert_eq!(key(F7, true, start + HOLD), (false, false));
+        assert_eq!(key(F7, false, start + HOLD), (false, false));
+    }
+
+    #[test]
+    fn a_key_that_waits_no_longer_does_once_the_other_is_another_key() {
+        let now = Instant::now();
+        let f7 = Hotkey::parse("F7").unwrap();
+        let mut tracker = Tracker::new(f7, true);
+        assert!(!tracker.key(F7, true, now));
+        // Set again while its key is down, the press under way is dropped.
+        tracker.rebind(f7, false);
+        assert!(!tracker.key(F7, false, now));
+        assert!(tracker.key(F7, true, now), "on the press again");
+    }
+
+    #[test]
     fn a_key_with_a_modifier_is_not_the_same_key_without() {
         let now = Instant::now();
         // The clip key and the record key as they are at first, each told every key.
-        let mut clip = Tracker::new(Hotkey::parse("F7").unwrap());
-        let mut record = Tracker::new(Hotkey::parse("Alt+F7").unwrap());
+        let mut clip = Tracker::new(Hotkey::parse("F7").unwrap(), false);
+        let mut record = Tracker::new(Hotkey::parse("Alt+F7").unwrap(), false);
         let mut press =
             |code, pressed| (clip.key(code, pressed, now), record.key(code, pressed, now));
         assert_eq!(press(ALT, true), (false, false));
@@ -470,7 +638,7 @@ mod tests {
     #[test]
     fn other_keys_do_nothing() {
         let now = Instant::now();
-        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap());
+        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap(), false);
         assert!(!tracker.key(u16::from(b'W'), true, now));
         assert!(!tracker.key(0x1FF, true, now), "code outside the table");
     }

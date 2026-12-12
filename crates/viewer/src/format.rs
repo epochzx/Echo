@@ -115,11 +115,12 @@ pub fn played(status: Option<&Status>) -> Option<&str> {
 
 /// The session being recorded whole, as its card among the clips says it: what its file
 /// is filed under, which is the game's title or "Desktop", and the key that ends it. No
-/// key does while the record key is the clip key too, pressed or held.
+/// key does while the record key is the clip key too. The clip key's own keys, one
+/// pressed and the other held, are two keys.
 pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
     let status = status.filter(|status| status.session && !status.app.is_empty())?;
     let Hotkeys { clip, record } = status.config.hotkeys;
-    Some((&status.app, (!record.same_keys(clip)).then_some(record)))
+    Some((&status.app, (record != clip).then_some(record)))
 }
 
 /// What the card of a session being recorded says ends it: its key, pressed or held.
@@ -374,8 +375,14 @@ mod tests {
         let mut one_key = game.clone();
         one_key.config.hotkeys.record = one_key.config.hotkeys.clip;
         assert_eq!(recorded(Some(&one_key)), Some(("Battlefield 6", None)));
-        one_key.config.hotkeys.record = one_key.config.hotkeys.clip.held();
-        assert_eq!(recorded(Some(&one_key)), Some(("Battlefield 6", None)));
+        // The clip key held is a key of its own, and ends the recording.
+        let held = one_key.config.hotkeys.clip.held();
+        one_key.config.hotkeys.record = held;
+        assert_eq!(
+            recorded(Some(&one_key)),
+            Some(("Battlefield 6", Some(held)))
+        );
+        assert_eq!(how_to_stop(Some(held)), "Hold F7 to stop recording");
         // The card says how its key is used.
         let record = game.config.hotkeys.record;
         assert_eq!(how_to_stop(Some(record)), "Press Alt+F7 to stop recording");
