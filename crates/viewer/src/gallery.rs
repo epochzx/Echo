@@ -633,7 +633,7 @@ impl Gallery {
                                             .flex_none()
                                             .size(px(8.))
                                             .rounded_full()
-                                            .bg(theme::accent()),
+                                            .bg(theme::recording()),
                                     )
                                     .child("Recording in progress"),
                             ),
