@@ -26,7 +26,7 @@ use crate::crop::{self, Area, Grip as CropGrip};
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
 use crate::widgets::{
-    ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_by_words, list_box,
+    ClipAction, Compression, button, checkbox, clip_menu, dots_in, icon, icon_by_words, list_box,
 };
 use crate::zoom::Zoom;
 use crate::{compress, files, filmstrip, format, original, theme, trim};
@@ -61,8 +61,10 @@ const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
 /// Windows' icon for cropping a picture, which the gallery shows a cropped clip by.
 pub const CROP: &str = "\u{e7a8}";
-/// Windows' magnifying glass, before how far the picture is zoomed.
-const ZOOM: &str = "\u{e71e}";
+/// Windows' magnifying glass with a plus in it, before how far the picture is zoomed,
+/// and how far under the middle of the header it is drawn to sit level with the text.
+const ZOOM: &str = "\u{e8a3}";
+const ZOOM_DROP: f32 = 1.5;
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -1549,8 +1551,8 @@ impl Player {
                     .text_color(theme::muted())
                     .child(name),
             )
-            .child(self.zoom_level())
             .children(self.zoom_reset(cx))
+            .child(self.zoom_level())
             .children(self.crop_controls(cx))
             .child(self.crop_button(cx))
             .child(self.menu_button(cx))
@@ -1574,11 +1576,12 @@ impl Player {
                 theme::muted()
             })
             .when(self.cropping, |level| level.opacity(0.4))
-            .child(icon(ZOOM).text_size(px(13.)))
+            // Drawn high beside the letters, as the font's icons are, so moved down.
+            .child(icon(ZOOM).text_size(px(13.)).relative().top(px(ZOOM_DROP)))
             .child(format::zoom_level(self.zoom.scale()))
     }
 
-    /// Beside the crop's button while the picture is zoomed in: Reset zoom, which shows
+    /// Left of the zoom level while the picture is zoomed in: Reset zoom, which shows
     /// all of it again. Not while the crop is open, which shows all of it anyway.
     fn zoom_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         (!self.zoom.is_whole() && !self.cropping).then(|| {
@@ -1705,7 +1708,7 @@ impl Player {
                     .absolute()
                     .size_full(),
             )
-            .child(dots())
+            .child(dots_in(theme::text()))
     }
 
     /// The clip's menu, hung from its button's right end.

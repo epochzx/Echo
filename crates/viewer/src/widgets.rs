@@ -197,11 +197,17 @@ pub enum ClipAction {
 
 /// The three dots, one over another, on a button that opens a clip's menu.
 pub fn dots() -> Div {
+    dots_in(theme::muted())
+}
+
+/// The three dots in `color`: the player's header has them white.
+pub fn dots_in(color: impl Into<gpui::Hsla>) -> Div {
+    let color = color.into();
     div()
         .flex()
         .flex_col()
         .gap(px(3.))
-        .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme::muted())))
+        .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(color)))
 }
 
 /// What a clip's menu says of compressing it.
