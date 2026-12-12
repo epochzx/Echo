@@ -322,18 +322,18 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Whether every clip under a heading is selected.
-    fn day_selected(&self, day: usize) -> bool {
+    /// How much of what is under a heading is selected.
+    fn day_selected(&self, day: usize) -> Picked {
         let day = &self.days[day];
-        day.clips > 0
-            && self.clips[day.first..day.first + day.clips]
-                .iter()
-                .all(|clip| self.selected.contains(&clip.path))
+        picked(
+            &self.clips[day.first..day.first + day.clips],
+            &self.selected,
+        )
     }
 
     /// Selects every clip under a heading, or none of them if all were.
     fn toggle_day(&mut self, day: usize, cx: &mut Context<Self>) {
-        let all = self.day_selected(day);
+        let all = self.day_selected(day) == Picked::All;
         let day = &self.days[day];
         for clip in &self.clips[day.first..day.first + day.clips] {
             if all {
@@ -456,12 +456,19 @@ impl Gallery {
             .px(px(EDGE))
             .flex()
             .items_center()
-            .gap_3()
-            // Selects the whole day.
-            .child(
-                select_circle(("select-day", day), selected, theme::faint())
+            .gap_2()
+            // Selects the whole day. Only there once one of the day's clips is selected.
+            .when(selected != Picked::None, |heading| {
+                heading.child(
+                    select_circle(
+                        ("select-day", day),
+                        DAY_CIRCLE,
+                        selected == Picked::All,
+                        theme::faint(),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_day(day, cx))),
-            )
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -727,7 +734,7 @@ impl Gallery {
                         )
                     })
                     .child(
-                        select_circle(("select", index), selected, theme::text())
+                        select_circle(("select", index), CARD_CIRCLE, selected, theme::text())
                             .absolute()
                             .top_2()
                             .left_2()
@@ -1007,12 +1014,36 @@ const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
 const TICK: &str = "\u{e73e}";
 
-/// The circle that selects a clip or a day's clips: an outline in `rim`, filled and
-/// ticked when `on`.
-fn select_circle(id: impl Into<ElementId>, on: bool, rim: Rgba) -> Stateful<Div> {
+/// How wide the select circle is on a card, and the smaller one beside a heading.
+const CARD_CIRCLE: f32 = 22.;
+const DAY_CIRCLE: f32 = 16.;
+
+/// How many of some clips are selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Picked {
+    None,
+    Some,
+    All,
+}
+
+fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
+    let count = clips
+        .iter()
+        .filter(|clip| selected.contains(&clip.path))
+        .count();
+    match count {
+        0 => Picked::None,
+        all if all == clips.len() => Picked::All,
+        _ => Picked::Some,
+    }
+}
+
+/// The circle that selects a clip or a day's clips: `width` across, an outline in `rim`,
+/// filled and ticked when `on`.
+fn select_circle(id: impl Into<ElementId>, width: f32, on: bool, rim: Rgba) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(22.))
+        .size(px(width))
         .flex()
         .flex_none()
         .items_center()
@@ -1023,7 +1054,7 @@ fn select_circle(id: impl Into<ElementId>, on: bool, rim: Rgba) -> Stateful<Div>
         .when(on, |circle| {
             circle
                 .bg(theme::accent())
-                .child(icon(TICK).text_size(px(11.)))
+                .child(icon(TICK).text_size(px(width / 2.)))
         })
         .cursor_pointer()
         .hover(|style| style.border_color(theme::accent()))
@@ -1351,6 +1382,23 @@ mod tests {
         assert_eq!(columns(700.), 2);
         assert_eq!(columns(1280.), 4);
         assert_eq!(columns(2560.), 8);
+    }
+
+    #[test]
+    fn a_day_knows_whether_none_some_or_all_of_it_is_selected() {
+        let clip = |name: &str| ClipFile {
+            path: PathBuf::from(name),
+            game: "Game".to_owned(),
+            size: 1,
+            saved: SystemTime::UNIX_EPOCH,
+        };
+        let day = [clip("a.mp4"), clip("b.mp4")];
+        let selected = |names: &[&str]| names.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        assert_eq!(picked(&day, &selected(&[])), Picked::None);
+        assert_eq!(picked(&day, &selected(&["elsewhere.mp4"])), Picked::None);
+        assert_eq!(picked(&day, &selected(&["b.mp4"])), Picked::Some);
+        assert_eq!(picked(&day, &selected(&["a.mp4", "b.mp4"])), Picked::All);
+        assert_eq!(picked(&[], &selected(&["a.mp4"])), Picked::None);
     }
 
     #[test]
