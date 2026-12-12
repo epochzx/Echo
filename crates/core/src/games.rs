@@ -154,10 +154,23 @@ fn as_its_folder_spells_it(title: String, folder: &str) -> String {
 }
 
 /// Programs whose window can fill the display without being a game, by file name, lower
-/// case: browsers and players showing a video full screen.
-const FULL_SCREEN_BUT_NOT_GAMES: [&str; 12] = [
-    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "vlc", "mpv", "mpc-hc64",
-    "wmplayer", "explorer",
+/// case: browsers and players showing a video full screen, and Discord showing a stream.
+const FULL_SCREEN_BUT_NOT_GAMES: [&str; 15] = [
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "arc",
+    "vlc",
+    "mpv",
+    "mpc-hc64",
+    "wmplayer",
+    "explorer",
+    "discord",
+    "discordptb",
+    "discordcanary",
 ];
 
 /// Whether a program filling the display counts as a game. True for all but the few
@@ -292,6 +305,7 @@ mod tests {
     fn a_browser_filling_the_display_is_not_a_game() {
         assert!(!a_game_when_full_screen("chrome"));
         assert!(!a_game_when_full_screen("Explorer"));
+        assert!(!a_game_when_full_screen("Discord"));
         assert!(a_game_when_full_screen("RobloxPlayerBeta"));
     }
 
