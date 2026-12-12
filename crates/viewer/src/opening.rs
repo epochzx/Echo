@@ -191,6 +191,32 @@ mod tests {
         assert!(now - made < 3_600_000_000, "{made} long before {now}");
     }
 
+    /// How long GPUI takes to start, before any window is asked for: the `running` step,
+    /// less the few milliseconds before it. Nearly all of it is the graphics device, which
+    /// GPUI makes as it starts to run.
+    /// `cargo test -p replay-viewer gpui_starts -- --ignored --nocapture`
+    ///
+    /// With `REPLAY_TEST_HOLD=<seconds>` it then stays as it is for that long, so what a
+    /// started GPUI with no window holds (memory, memory on the graphics card) can be
+    /// read from outside.
+    #[test]
+    #[ignore = "starts GPUI, which makes a window of its own that is never shown"]
+    fn gpui_starts_without_a_window() {
+        let began = std::time::Instant::now();
+        let platform = gpui_platform::current_platform(false);
+        println!("Windows' side of GPUI was made in {:?}", began.elapsed());
+        let application = gpui::Application::with_platform(platform);
+        application.run(move |cx| {
+            println!("GPUI was running after {:?}", began.elapsed());
+            let hold = std::env::var("REPLAY_TEST_HOLD")
+                .ok()
+                .and_then(|seconds| seconds.parse().ok())
+                .unwrap_or(0);
+            std::thread::sleep(Duration::from_secs(hold));
+            cx.quit();
+        });
+    }
+
     #[test]
     fn the_log_keeps_the_newest_openings() {
         let log = std::env::temp_dir().join(format!("replay-opening-{}.log", std::process::id()));
