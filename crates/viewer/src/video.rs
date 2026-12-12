@@ -18,7 +18,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
     MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE,
     MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_REAL_TIME_MODE, MF_VERSION, MFCreateAttributes,
-    MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFVideoNormalizedRect,
 };
 use windows::Win32::Media::MediaFoundation::{MF_MT_MAJOR_TYPE, MFMediaType_Audio};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -55,6 +55,8 @@ pub struct Video {
     window: HWND,
     /// Where the window was last put: left, top, width, height.
     placed: Cell<(i32, i32, i32, i32)>,
+    /// The part of each frame shown: left, top, right and bottom, each from 0 to 1.
+    part: Cell<(f32, f32, f32, f32)>,
     /// The part of the parent window the picture is left out of, if any.
     hole: Cell<Option<Hole>>,
     closed: Cell<bool>,
@@ -135,6 +137,7 @@ impl Video {
                     engine,
                     window,
                     placed: Cell::new((0, 0, 0, 0)),
+                    part: Cell::new((0., 0., 1., 1.)),
                     hole: Cell::new(None),
                     closed: Cell::new(false),
                 }),
@@ -170,22 +173,47 @@ impl Video {
                     place.3,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                // The engine does not notice its window changing size: told nothing, it
-                // goes on painting at the size the window had when the clip was opened.
-                if let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() {
-                    let whole = RECT {
-                        left: 0,
-                        top: 0,
-                        right: place.2,
-                        bottom: place.3,
-                    };
-                    let _ = engine.UpdateVideoStream(None, Some(&whole), None);
-                }
             }
+            // The engine does not notice its window changing size: told nothing, it goes
+            // on painting at the size the window had when the clip was opened.
+            let _ = self.update_stream();
             // A hole is kept where it is in the parent, wherever the picture has moved.
             if self.hole.get().is_some() {
                 self.shape();
             }
+        }
+    }
+
+    /// Shows only this part of each frame (left, top, right and bottom, each from 0 to
+    /// 1), filling the whole window: the picture zoomed in. All of it is `(0, 0, 1, 1)`.
+    pub fn show_part(&self, part: (f32, f32, f32, f32)) {
+        if self.part.replace(part) != part {
+            let _ = self.update_stream();
+        }
+    }
+
+    /// Tells the engine what part of each frame to show, and the size of its window.
+    fn update_stream(&self) -> Result<()> {
+        let (_, _, width, height) = self.placed.get();
+        let (left, top, right, bottom) = self.part.get();
+        let source = MFVideoNormalizedRect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let whole = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        unsafe {
+            self.engine.cast::<IMFMediaEngineEx>()?.UpdateVideoStream(
+                Some(&source),
+                Some(&whole),
+                None,
+            )
         }
     }
 
@@ -898,6 +926,39 @@ mod tests {
         let at = video.position();
         println!("then moved to 3.0 s and played: at {at:.3} s after 1.5 s");
         assert!(at > 4.0 && at < 4.8);
+        video.close();
+    }
+
+    /// Whether the engine takes a part of the frame to show, as a zoom asks, standing still
+    /// and playing. What it then paints is the user's eye: `ECHO_TEST_CLIP=<silent clip>
+    /// cargo test -p echo-viewer takes_a_part -- --ignored --nocapture`. Nothing shows and
+    /// nothing is heard.
+    #[test]
+    #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
+    fn the_engine_takes_a_part_of_the_frame_to_show() {
+        let (_, video, mut happened) = opened(1.);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        video.place(0, 0, 640, 360);
+        for part in [
+            (0.25, 0.25, 0.75, 0.75),
+            (0., 0., 0.4, 0.4),
+            (0., 0., 1., 1.),
+        ] {
+            video.part.set(part);
+            let answer = video.update_stream();
+            println!("standing still, {part:?}: {answer:?}");
+            assert!(answer.is_ok());
+        }
+        video.play();
+        wait(None, Duration::from_millis(500));
+        video.part.set((0.1, 0.2, 0.6, 0.7));
+        let answer = video.update_stream();
+        println!("playing, {:?}: {answer:?}", video.part.get());
+        assert!(answer.is_ok());
+        let reported = wait(None, Duration::from_millis(500));
+        assert!(!reported.contains(&Happened::Failed), "{reported:?}");
         video.close();
     }
 

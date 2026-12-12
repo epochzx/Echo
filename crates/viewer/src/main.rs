@@ -29,6 +29,7 @@ mod viewer;
 mod volume;
 mod web;
 mod widgets;
+mod zoom;
 
 use echo_core::config::Config;
 use futures::StreamExt;

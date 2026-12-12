@@ -15,9 +15,9 @@ use futures::StreamExt;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
     Anchor, Bounds, Context, CursorStyle, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, SharedString,
-    Subscription, Task, WeakEntity, Window, anchored, canvas, deferred, div, img, point,
-    prelude::*, px, relative,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta,
+    ScrollEvent, SharedString, Subscription, Task, WeakEntity, Window, anchored, canvas, deferred,
+    div, img, point, prelude::*, px, relative,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
@@ -28,6 +28,7 @@ use crate::volume::{self, Volume};
 use crate::widgets::{
     ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_by_words, list_box,
 };
+use crate::zoom::Zoom;
 use crate::{compress, files, filmstrip, format, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
@@ -67,6 +68,9 @@ const CROP_CORNER: (f32, f32) = (22., 3.);
 const CROP_EDGE: f32 = 26.;
 /// How much of the picture outside the crop is dimmed.
 const CROP_DIM: f32 = 0.62;
+/// A press on the zoomed picture that moves this many of the window's pixels drags it,
+/// and plays nothing.
+const DRAG_FROM: f32 = 3.;
 /// The still the frame is drawn over fits inside this.
 const STILL_WITHIN: (u32, u32) = (1920, 1080);
 /// A list that drops up.
@@ -292,6 +296,12 @@ pub struct Player {
     space: Rc<Cell<Bounds<Pixels>>>,
     /// How far along a crop being saved is, from 0 to 1, and what stops it.
     crop_saving: Option<(f32, compress::Stop)>,
+    /// How far in the picture is zoomed, by the wheel, and where.
+    zoom: Zoom,
+    /// The zoomed picture is held to be dragged: the zoom then, and where it was taken.
+    pan_hold: Option<(Zoom, Point<Pixels>)>,
+    /// The last press on the picture dragged it, so its click plays nothing.
+    panned: bool,
     problem: Option<SharedString>,
     keys: FocusHandle,
     _events: Task<()>,
@@ -367,6 +377,9 @@ impl Player {
             crop_over: None,
             space: Default::default(),
             crop_saving: None,
+            zoom: Zoom::default(),
+            pan_hold: None,
+            panned: false,
             problem: None,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
@@ -410,6 +423,8 @@ impl Player {
         // A crop is of the file as it was: a saved one is the whole of the new picture.
         self.close_crop(cx);
         self.crop = None;
+        // A new engine shows the whole picture.
+        (self.zoom, self.pan_hold, self.panned) = (Zoom::default(), None, false);
         self.picture_size = echo_core::mp4::streams(&self.clip.path).and_then(|holds| holds.size);
         // Read each time: the file may be another, compressed since or a cut of this one.
         let about = echo_core::mp4::about(&self.clip.path);
@@ -971,6 +986,60 @@ impl Player {
         }
     }
 
+    /// Zooms the picture a notch in, or out, about the middle of what shows. Not while
+    /// the crop is open: its frame is drawn over the whole picture.
+    fn zoom_by_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.cropping || self.video.is_none() {
+            return;
+        }
+        // A notch at a time, whatever Windows says a notch scrolls.
+        let towards = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y,
+            ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
+        };
+        if towards == 0. {
+            return;
+        }
+        self.zoom_to(self.zoom.stepped(towards > 0.), cx);
+    }
+
+    fn zoom_to(&mut self, zoom: Zoom, cx: &mut Context<Self>) {
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            if let Some(video) = &self.video {
+                video.show_part(zoom.part());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Takes hold of the zoomed picture where it is pressed, to drag it.
+    fn take_picture(&mut self, event: &MouseDownEvent) {
+        self.panned = false;
+        if !self.cropping && !self.zoom.is_whole() {
+            self.pan_hold = Some((self.zoom, event.position));
+        }
+    }
+
+    /// Moves the zoomed picture with the mouse. Moved more than a little, the press is a
+    /// drag and its click plays nothing.
+    fn drag_picture(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some((held, from)), Some((shown, _))) = (self.pan_hold, self.framed()) else {
+            return;
+        };
+        let by = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+        if !self.panned && by.0.hypot(by.1) < DRAG_FROM {
+            return;
+        }
+        self.panned = true;
+        let (wide, high) = (
+            f32::from(shown.size.width).max(1.),
+            f32::from(shown.size.height).max(1.),
+        );
+        self.zoom_to(held.panned((by.0 / wide, by.1 / high)), cx);
+        cx.notify();
+    }
+
     /// Opens the clip's menu, or closes it. ⚠️ It hangs over the picture, which is a
     /// window of its own over anything drawn here: while the menu is open the picture has
     /// a hole the menu's size cut in it (`menu_list`), and is made whole again here.
@@ -1435,10 +1504,35 @@ impl Player {
                     .text_color(theme::muted())
                     .child(name),
             )
+            .children(self.zoom_reset(cx))
             .children(self.crop_controls(cx))
             .child(self.crop_button(cx))
             .child(self.menu_button(cx))
             .when(self.menu, |header| header.child(self.menu_list(cx)))
+    }
+
+    /// Beside the crop's button while the picture is zoomed in: Reset zoom, which shows
+    /// all of it again. Not while the crop is open, which shows all of it anyway.
+    fn zoom_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        (!self.zoom.is_whole() && !self.cropping).then(|| {
+            div()
+                .id("zoom-reset")
+                .px_2()
+                .h(px(26.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded_md()
+                .text_sm()
+                .text_color(theme::muted())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pan_hold = None;
+                    this.zoom_to(Zoom::default(), cx);
+                }))
+                .child("Reset zoom")
+        })
     }
 
     /// The button that opens the crop and closes it again: filled while it is open, and
@@ -1712,12 +1806,30 @@ impl Player {
             .bg(gpui::black())
             .text_sm()
             .text_color(theme::muted())
-            // With the crop open a press moves its frame, and plays nothing.
+            // With the crop open a press moves its frame, and plays nothing; nor does a
+            // press that dragged the zoomed picture.
             .on_click(cx.listener(|this, _, _, cx| {
-                if !this.cropping {
+                if !this.cropping && !this.panned {
                     this.toggle(cx);
                 }
             }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.zoom_by_wheel(event, cx);
+            }))
+            .when(!self.cropping, |space| {
+                space
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, _| this.take_picture(event)),
+                    )
+                    .when(!self.zoom.is_whole(), |space| {
+                        space.cursor(if self.panned && self.pan_hold.is_some() {
+                            CursorStyle::ClosedHand
+                        } else {
+                            CursorStyle::OpenHand
+                        })
+                    })
+            })
             .when(self.cropping, |space| {
                 space.cursor(self.crop_cursor()).on_mouse_down(
                     MouseButton::Left,
@@ -2550,6 +2662,15 @@ impl Render for Player {
                         this.let_go(cx);
                     }
                 }
+                if this.pan_hold.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.drag_picture(event.position, cx);
+                    } else {
+                        // Let go somewhere the window did not see.
+                        this.pan_hold = None;
+                        cx.notify();
+                    }
+                }
                 if this.crop_hold.is_some() {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.drag_crop(event.position, cx);
@@ -2571,7 +2692,7 @@ impl Render for Player {
                 cx.listener(|this, _, _, cx| {
                     this.stop_sliding(cx);
                     this.let_go(cx);
-                    if this.crop_hold.take().is_some() {
+                    if this.crop_hold.take().is_some() | this.pan_hold.take().is_some() {
                         cx.notify();
                     }
                 }),
