@@ -1633,7 +1633,11 @@ fn codec_the_card_makes(said: Codec, h265: bool) -> Codec {
 
 /// Shown in the top bar beside the hotkey.
 pub fn hotkey_cap(hotkey: Hotkey) -> impl IntoElement {
+    // A quarter larger than the settings' own, as the whole bar is.
     key_cap(hotkey.to_string())
+        .h(px(27.5))
+        .px(px(10.))
+        .text_size(px(15.))
 }
 
 #[cfg(test)]

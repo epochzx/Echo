@@ -21,7 +21,7 @@ use windows::core::HSTRING;
 
 /// The side an icon is asked for at, in pixels. The top bar draws it at half that, so it
 /// is sharp on a display scaled up to twice over.
-const SIDE: u32 = 32;
+const SIDE: u32 = 40;
 
 /// The logo from the first of `files` that gives one: a JPEG as it is, any other file's
 /// icon. `None` if none of them does.
@@ -32,7 +32,7 @@ pub fn from(files: &[String]) -> Option<RenderImage> {
 
 /// The size the art behind a game's name is made at, in pixels: twice the place the top
 /// bar gives it, so it is sharp on a display scaled up to twice over.
-pub const ART: (u32, u32) = (640, 88);
+pub const ART: (u32, u32) = (800, 110);
 /// How much of the art shows through at its left edge, under the words, and at its most.
 const DIMMEST: f32 = 0.12;
 const BRIGHTEST: f32 = 0.42;

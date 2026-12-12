@@ -339,15 +339,15 @@ impl Viewer {
         div()
             .relative()
             .flex_none()
-            .ml_1()
+            .ml(px(5.))
             .child(
                 div()
                     .id("switch-game")
                     // Or a press on it would drag the window.
                     .occlude()
                     .relative()
-                    .w(px(20.))
-                    .h(px(22.))
+                    .w(px(25.))
+                    .h(px(CONTROL))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -363,7 +363,7 @@ impl Viewer {
                             .absolute()
                             .size_full(),
                     )
-                    .child(icon(CHEVRON_DOWN).text_size(px(10.))),
+                    .child(icon(CHEVRON_DOWN).text_size(px(12.5))),
             )
             .when(open, |control| {
                 control.child(
@@ -372,11 +372,11 @@ impl Viewer {
                             .id("open-games")
                             .occlude()
                             .absolute()
-                            .top(px(26.))
+                            .top(px(CONTROL + 5.))
                             .left_0()
-                            .min_w(px(200.))
-                            .max_w(px(360.))
-                            .p_1()
+                            .min_w(px(250.))
+                            .max_w(px(450.))
+                            .p(px(5.))
                             .flex()
                             .flex_col()
                             .rounded_md()
@@ -395,13 +395,13 @@ impl Viewer {
                             .children(games.into_iter().map(|(process, title, played)| {
                                 div()
                                     .id(("open-game", process as usize))
-                                    .h(px(30.))
-                                    .px_2()
+                                    .h(px(37.5))
+                                    .px(px(10.))
                                     .flex()
                                     .flex_none()
                                     .items_center()
                                     .rounded_sm()
-                                    .text_sm()
+                                    .text_size(px(theme::TOP_BAR_TEXT))
                                     .text_color(if played {
                                         theme::text()
                                     } else {
@@ -697,12 +697,12 @@ impl Viewer {
                 div()
                     .relative()
                     .h_full()
-                    .pl_4()
-                    .pr_3()
+                    .pl(px(20.))
+                    .pr(px(15.))
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_2()
+                    .gap(px(10.))
                     // Art of the game, behind everything else here. It is made dimmed and
                     // ending in the bar's colour, so it needs nothing drawn over it; the
                     // box is at least as wide as it, so it is never cut short.
@@ -723,7 +723,7 @@ impl Viewer {
                         div()
                             .relative()
                             .top(px(DOT_DROP))
-                            .size(px(8.))
+                            .size(px(10.))
                             .rounded_full()
                             .bg(if running {
                                 theme::recording()
@@ -735,8 +735,8 @@ impl Viewer {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .text_sm()
+                            .gap(px(5.))
+                            .text_size(px(theme::TOP_BAR_TEXT))
                             .child(
                                 div()
                                     .flex_none()
@@ -749,20 +749,20 @@ impl Viewer {
                                         img(logo)
                                             .flex_none()
                                             .size(px(LOGO))
-                                            .rounded(px(3.))
+                                            .rounded(px(4.))
                                             // Set well off the word before it and a
                                             // little off the name, which it goes with,
                                             // and down with the letters as the icons
                                             // beside words are.
-                                            .ml(px(6.))
-                                            .mr(px(2.))
+                                            .ml(px(7.5))
+                                            .mr(px(2.5))
                                             .relative()
-                                            .top(px(1.)),
+                                            .top(px(1.25)),
                                     )
                                 })
                                 .child(
                                     div()
-                                        .max_w(px(240.))
+                                        .max_w(px(300.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(game),
@@ -775,14 +775,14 @@ impl Viewer {
             )
             .child(
                 div()
-                    .ml_2()
+                    .ml(px(10.))
                     .h_full()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
                     .overflow_hidden()
-                    .text_sm()
+                    .text_size(px(theme::TOP_BAR_TEXT))
                     .child(
                         glance()
                             .child(hotkey_cap(config.hotkeys.clip))
@@ -806,7 +806,7 @@ impl Viewer {
             )
             .child(self.tab("Clips", CLIPS, Page::Clips, cx))
             .child(self.tab("Settings", GEAR, Page::Settings, cx))
-            .child(div().w_3())
+            .child(div().w(px(15.)))
             .child(caption_button(
                 "minimize",
                 "\u{e921}",
@@ -843,31 +843,36 @@ impl Viewer {
             .id(name)
             .occlude()
             .h_full()
-            .px_3()
+            .px(px(15.))
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
-            .border_b_2()
+            .gap(px(10.))
+            .border_b(px(2.5))
             .border_color(if shown {
                 theme::accent()
             } else {
                 gpui::transparent_black().into()
             })
-            .text_sm()
+            .text_size(px(theme::TOP_BAR_TEXT))
             .text_color(if shown { theme::text() } else { theme::muted() })
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
-            .child(icon_by_words(glyph).text_size(px(15.)))
+            .child(icon_by_words(glyph).text_size(px(GLANCE_ICON)))
             .child(name)
     }
 }
 
 /// How far under the middle of the top bar the state's dot is drawn.
-const DOT_DROP: f32 = 2.;
+const DOT_DROP: f32 = 2.5;
 /// The side of the game's logo before its name.
-const LOGO: f32 = 16.;
+const LOGO: f32 = 20.;
+/// The height of the controls in the top bar: the hotkey, a group of settings, the
+/// switcher.
+const CONTROL: f32 = 27.5;
+/// The size of the icons in the top bar beside words.
+const GLANCE_ICON: f32 = 18.75;
 /// How wide the art behind the game's name is: half the pixels it is made at.
 const ART_WIDTH: f32 = (logo::ART.0 / 2) as f32;
 
@@ -882,19 +887,19 @@ const CHEVRON_DOWN: &str = "\u{e70d}";
 /// One group of settings in the top bar, set off from the one before it by a line.
 fn glance() -> gpui::Div {
     div()
-        .h(px(22.))
-        .px_4()
+        .h(px(CONTROL))
+        .px(px(20.))
         .flex()
         .flex_none()
         .items_center()
-        .gap_2()
+        .gap(px(10.))
         .border_l_1()
         .border_color(theme::border())
 }
 
 fn glance_icon(glyph: &'static str) -> gpui::Div {
     icon_by_words(glyph)
-        .text_size(px(15.))
+        .text_size(px(GLANCE_ICON))
         .text_color(theme::muted())
 }
 
@@ -910,13 +915,13 @@ fn caption_button(
         .id(id)
         .occlude()
         .window_control_area(area)
-        .w(px(46.))
+        .w(px(57.5))
         .h_full()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .text_size(px(10.))
+        .text_size(px(12.5))
         .hover(move |style| {
             style.bg(if closes {
                 theme::close_hover()

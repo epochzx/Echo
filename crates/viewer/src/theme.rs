@@ -79,4 +79,6 @@ pub fn close_hover() -> Rgba {
 /// The font Windows 11 keeps its own icons in.
 pub const ICONS: &str = "Segoe Fluent Icons";
 
-pub const TOP_BAR_HEIGHT: f32 = 44.;
+pub const TOP_BAR_HEIGHT: f32 = 55.;
+/// The size of the top bar's words.
+pub const TOP_BAR_TEXT: f32 = 17.5;
