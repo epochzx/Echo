@@ -322,6 +322,125 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
     }
 }
 
+/// Writes sound track `sound` of `clip` (counted in the file's order, as
+/// `echo_core::tracks` counts them) alone to an audio file at `into`, from `start` to
+/// `end`, or to the clip's end. Its frames are copied as they are, so it takes a moment and
+/// loses nothing. Written under another name and renamed when whole, over any file there.
+pub fn save_sound(
+    clip: &Path,
+    into: &Path,
+    sound: usize,
+    start: Duration,
+    end: Option<Duration>,
+) -> Result<Duration, Problem> {
+    let partial = PathBuf::from(format!("{}.partial", into.display()));
+    let length = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        let length = copy_sound(clip, &partial, sound, ticks(start), end.map(ticks));
+        let _ = MFShutdown();
+        length
+    };
+    let length = length.inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })?;
+    fs::rename(&partial, into).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })?;
+    Ok(time(length))
+}
+
+unsafe fn copy_sound(
+    clip: &Path,
+    into: &Path,
+    sound: usize,
+    start: i64,
+    end: Option<i64>,
+) -> Result<i64, Problem> {
+    unsafe {
+        let reader: IMFSourceReader =
+            MFCreateSourceReaderFromURL(&HSTRING::from(clip.as_os_str()), None)?;
+        let mut tracks: Vec<IMFMediaType> = Vec::new();
+        loop {
+            match reader.GetNativeMediaType(tracks.len() as u32, 0) {
+                Ok(kind) => tracks.push(kind),
+                Err(e) if e.code() == MF_E_INVALIDSTREAMNUMBER => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let track = sound_stream(&tracks, sound).ok_or("the clip has no such sound track")?;
+        // Only the one track is read: the rest of a long recording, its picture above all,
+        // is never touched.
+        for index in 0..tracks.len() {
+            reader.SetStreamSelection(index as u32, index == track)?;
+        }
+        reader.SetCurrentMediaType(track as u32, None, &tracks[track])?;
+        // Sound has no keyframes: a seek lands on the time asked for.
+        if start > 0 {
+            seek(&reader, start)?;
+        }
+
+        let writer = mp4_writer(into)?;
+        let output = add_copied(&writer, &tracks[track])?;
+        writer.BeginWriting()?;
+        let mut length = 0;
+        loop {
+            let (mut flags, mut at) = (0, 0);
+            let mut sample: Option<IMFSample> = None;
+            reader.ReadSample(
+                track as u32,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut at),
+                Some(&mut sample),
+            )?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err("the clip could not be read".into());
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0
+                || end.is_some_and(|end| at >= end)
+            {
+                break;
+            }
+            // A frame of sound that began before the start is left out.
+            let Some(sample) = sample.filter(|_| at >= start) else {
+                continue;
+            };
+            sample.SetSampleTime(at - start)?;
+            if let Ok(decoded) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
+                let decoded = (decoded as i64 - start).max(0);
+                sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, decoded as u64)?;
+            }
+            writer.WriteSample(output, &sample)?;
+            length = length.max(at - start + sample.GetSampleDuration().unwrap_or(0));
+        }
+        if length == 0 {
+            return Err("there is no sound there".into());
+        }
+        writer.Finalize()?;
+        Ok(length)
+    }
+}
+
+/// Which of the reader's streams is the clip's sound track `sound`, counted in the file's
+/// order. ⚠️ The reader lists a file's tracks last first (see `copy`), so its sound
+/// streams are the file's the other way round.
+fn sound_stream(tracks: &[IMFMediaType], sound: usize) -> Option<usize> {
+    let sounds: Vec<usize> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| unsafe { kind.GetGUID(&MF_MT_MAJOR_TYPE) } != Ok(MFMediaType_Video))
+        .map(|(index, _)| index)
+        .collect();
+    in_file_order(&sounds, sound)
+}
+
+/// The `sound`th of `sounds`, the reader's sound streams, counted in the file's order.
+fn in_file_order(sounds: &[usize], sound: usize) -> Option<usize> {
+    sounds.iter().rev().nth(sound).copied()
+}
+
 /// Moves the reader to `at`, in ticks from the start of the clip.
 pub(crate) unsafe fn seek(reader: &IMFSourceReader, at: i64) -> windows::core::Result<()> {
     // A 64-bit whole number, in the wrapping the call takes.
@@ -390,6 +509,136 @@ unsafe fn keyframe_before(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sound_tracks_are_counted_in_the_files_order() {
+        // The reader's streams 1 to 3 are the file's sound tracks last first.
+        assert_eq!(in_file_order(&[1, 2, 3], 0), Some(3));
+        assert_eq!(in_file_order(&[1, 2, 3], 2), Some(1));
+        assert_eq!(in_file_order(&[1, 2, 3], 3), None);
+    }
+
+    /// Each sound track of a pattern whose tracks are tones of their own, saved alone, is
+    /// that track and no other: the frames match the clip's own track by track. Run on the
+    /// pattern, on a cut of it (written by the writer the recorder uses), and on a pattern
+    /// of three tracks: `cargo test -p echo-viewer saves_each_sound_track -- --ignored
+    /// --nocapture`. Silent: nothing is played.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn saves_each_sound_track_alone() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let program = crate::compress::program().expect("ffmpeg");
+        let folder = std::env::temp_dir().join("echo-save-sound");
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let pattern = |into: &Path, sounds: usize| {
+            let mut made = Command::new(&program);
+            made.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc2=s=640x360:r=60:d=8");
+            for sound in 1..=sounds {
+                made.args(["-f", "lavfi", "-i"]).arg(format!(
+                    "sine=frequency={}:sample_rate=48000:duration=8",
+                    200 * sound
+                ));
+            }
+            made.args(["-map", "0:v"]);
+            for sound in 1..=sounds {
+                made.args(["-map", &format!("{sound}:a")]);
+            }
+            let made = made
+                .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "60"])
+                .args([
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-f", "mp4",
+                ])
+                .arg(into)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        };
+        // The frames of one sound track, by their checksums.
+        let frames = |file: &Path, sound: usize| -> Vec<String> {
+            let listed = Command::new(&program)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(file)
+                .args([
+                    "-map",
+                    &format!("0:a:{sound}"),
+                    "-c",
+                    "copy",
+                    "-f",
+                    "framecrc",
+                    "-",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&listed.stdout)
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                // The sixth field: a frame can carry more after it (the encoder's skipped
+                // samples, on a track's first).
+                .filter_map(|line| line.split(',').nth(5).map(|crc| crc.trim().to_owned()))
+                .collect()
+        };
+        let each = |clip: &Path, sounds: usize| {
+            for sound in 0..sounds {
+                let into = folder.join(format!("sound-{sound}.m4a"));
+                let length = save_sound(clip, &into, sound, Duration::ZERO, None).unwrap();
+                let saved = frames(&into, 0);
+                let own = frames(clip, sound);
+                let next = frames(clip, (sound + 1) % sounds);
+                let matching = saved.iter().filter(|crc| own.contains(crc)).count();
+                let elsewhere = saved.iter().filter(|crc| next.contains(crc)).count();
+                let strays: Vec<usize> = (0..saved.len())
+                    .filter(|at| !own.contains(&saved[*at]))
+                    .collect();
+                println!(
+                    "{}: track {sound}, {length:?}, {} frames of its {}, {matching} in its \
+                     track, {elsewhere} in the next, not in it at {strays:?}",
+                    clip.file_name().unwrap().to_string_lossy(),
+                    saved.len(),
+                    own.len()
+                );
+                assert!(saved.len() > 250 && matching == saved.len() && elsewhere == 0);
+                assert_eq!(echo_core::mp4::streams(&into).map(|s| s.sounds), Some(1));
+            }
+        };
+        let seven = folder.join("seven.mp4");
+        pattern(&seven, 7);
+        each(&seven, 7);
+        let cut = folder.join("cut.mp4");
+        trim(&seven, &cut, Duration::from_secs(1), Duration::from_secs(7)).unwrap();
+        each(&cut, 7);
+        let three = folder.join("three.mp4");
+        pattern(&three, 3);
+        each(&three, 3);
+        // A part of a track: from its start to its end, and nothing of the picture.
+        let part = folder.join("part.m4a");
+        let length = save_sound(
+            &seven,
+            &part,
+            6,
+            Duration::from_secs(2),
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        println!("2 s to 5 s of track 6: {length:?}");
+        assert!((length.as_secs_f64() - 3.).abs() < 0.05);
+        let streams = echo_core::mp4::streams(&part).unwrap();
+        assert!(streams.picture.is_none() && streams.sounds == 1);
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn times_convert_both_ways() {

@@ -59,9 +59,9 @@ const BACK: &str = "\u{e72b}";
 /// A list that drops up.
 const CHEVRON_UP: &str = "\u{e70e}";
 /// A speaker and a microphone, and each crossed out.
-const SPEAKER: &str = "\u{e767}";
+pub const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
-const MICROPHONE: &str = "\u{e720}";
+pub const MICROPHONE: &str = "\u{e720}";
 pub const MICROPHONE_OFF: &str = "\u{ec54}";
 /// Discord's mark, one colour, for what Discord played (Simple Icons' drawing of it). It
 /// names Discord's sound, beside the font's own icons for the others.
@@ -170,6 +170,9 @@ pub enum Event {
     /// Compress was picked from the clip's menu. What comes of it is to be muted as the
     /// clip is here.
     Compress(ClipFile, Muted),
+    /// Save audio was picked from the clip's menu: the box opens with the sounds heard
+    /// here ticked, and saves the part kept between the handles if they were moved.
+    SaveAudio(ClipFile, Muted, Option<(Duration, Duration)>),
 }
 
 /// What on the trim bar the mouse has hold of.
@@ -774,6 +777,20 @@ impl Player {
                 cx.emit(Event::Compress(self.clip.clone(), self.muted()));
             }
             ClipAction::Compress => {}
+            ClipAction::SaveAudio => {
+                // The box lies where the picture is, so the clip stands still under it.
+                if let Some(video) = &self.video {
+                    video.pause();
+                }
+                self.playing = false;
+                let kept = self.trimmed().then(|| {
+                    (
+                        Duration::from_secs_f64(self.start),
+                        Duration::from_secs_f64(self.end),
+                    )
+                });
+                cx.emit(Event::SaveAudio(self.clip.clone(), self.muted(), kept));
+            }
             ClipAction::ShowInFolder => self.show_in_folder(cx),
             ClipAction::Delete => self.delete(window, cx),
         }

@@ -16,6 +16,7 @@ mod gallery;
 mod link;
 mod logo;
 mod player;
+mod saving_audio;
 mod settings;
 mod system;
 mod theme;

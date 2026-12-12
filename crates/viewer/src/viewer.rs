@@ -18,8 +18,9 @@ use gpui::{
 
 use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
-use crate::gallery::{Compress, Gallery, Open, Recording};
+use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
 use crate::player::Player;
+use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words, list_box, list_line};
 use crate::{art, format, link, logo, player, theme};
@@ -80,8 +81,13 @@ pub struct Viewer {
     _saved: Subscription,
     _opened: Subscription,
     _compress: Subscription,
+    _save_audio: Subscription,
     _player: Option<Subscription>,
     _compressing: Option<Subscription>,
+    /// The box that saves some of a clip's sounds, while it is open. Apart from the one
+    /// that compresses, whose work goes on with its box closed.
+    saving_audio: Option<Entity<SavingAudio>>,
+    _saving_audio: Option<Subscription>,
 }
 
 impl Viewer {
@@ -106,6 +112,13 @@ impl Viewer {
             window,
             |this: &mut Self, _, asked: &Compress, window, cx| {
                 this.compress(asked.0.clone(), None, window, cx);
+            },
+        );
+        let save_audio = cx.subscribe_in(
+            &gallery,
+            window,
+            |this: &mut Self, _, asked: &SaveAudio, window, cx| {
+                this.save_audio(asked.0.clone(), None, None, window, cx);
             },
         );
         let saved = cx.subscribe(&settings, |this: &mut Self, _, saved: &Saved, cx| {
@@ -151,8 +164,11 @@ impl Viewer {
             _saved: saved,
             _opened: opened,
             _compress: compress,
+            _save_audio: save_audio,
             _player: None,
             _compressing: None,
+            saving_audio: None,
+            _saving_audio: None,
         };
         viewer.find_logo(cx);
         viewer.find_art(cx);
@@ -430,6 +446,9 @@ impl Viewer {
                 player::Event::Compress(clip, muted) => {
                     this.compress(clip.clone(), Some(*muted), window, cx);
                 }
+                player::Event::SaveAudio(clip, muted, part) => {
+                    this.save_audio(clip.clone(), Some(*muted), *part, window, cx);
+                }
             },
         ));
         self.player = Some(player);
@@ -551,6 +570,43 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Opens the box that saves some of `clip`'s sounds, over whatever is showing. `muted`
+    /// and `part` are given for a clip open in the player: what is muted there, which opens
+    /// unticked, and the part kept between its handles if they were moved.
+    fn save_audio(
+        &mut self,
+        clip: ClipFile,
+        muted: Option<Muted>,
+        part: Option<(Duration, Duration)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(saving) = &self.saving_audio {
+            saving.update(cx, |saving, cx| saving.take_keys(window, cx));
+            return;
+        }
+        let saving = cx.new(|cx| SavingAudio::new(clip, muted, part, window, cx));
+        self._saving_audio = Some(cx.subscribe_in(
+            &saving,
+            window,
+            |this: &mut Self, _, event: &saving_audio::Event, window, cx| match event {
+                saving_audio::Event::Closed => {
+                    this.saving_audio = None;
+                    this._saving_audio = None;
+                    this.cover(cx);
+                    // The keys are the player's again: the box had them.
+                    if let Some(player) = &this.player {
+                        player.update(cx, |player, cx| player.take_keys(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        self.saving_audio = Some(saving);
+        self.cover(cx);
+        cx.notify();
+    }
+
     /// The player the clip being compressed was open in when that was asked for, if it is
     /// still the one showing: it left the clip alone meanwhile and plays what comes of it.
     fn compressed_from(&self) -> Option<Entity<Player>> {
@@ -581,7 +637,7 @@ impl Viewer {
     /// window's own shows where it is, and puts it back after: the picture is a window of
     /// its own, which would lie over the list of open games or the box that compresses.
     fn cover(&self, cx: &mut Context<Self>) {
-        let covered = self.switching || self.boxed;
+        let covered = self.switching || self.boxed || self.saving_audio.is_some();
         if let Some(player) = &self.player {
             player.update(cx, |player, _| player.cover(covered));
         }
@@ -951,7 +1007,10 @@ impl Render for Viewer {
                                     .child(compressing),
                             )
                         },
-                    ),
+                    )
+                    .when_some(self.saving_audio.clone(), |under, saving| {
+                        under.child(div().absolute().top_0().left_0().size_full().child(saving))
+                    }),
             )
     }
 }

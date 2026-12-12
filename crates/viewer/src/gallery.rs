@@ -201,6 +201,11 @@ pub struct Compress(pub ClipFile);
 
 impl EventEmitter<Compress> for Gallery {}
 
+/// Save audio was picked from a clip's menu.
+pub struct SaveAudio(pub ClipFile);
+
+impl EventEmitter<SaveAudio> for Gallery {}
+
 impl Gallery {
     pub fn new(library: Library, cx: &mut Context<Self>) -> Self {
         let (made, mut pictures_made) = mpsc::unbounded::<Done>();
@@ -1149,6 +1154,14 @@ impl Gallery {
                             let asked = this.all.iter().find(|file| file.path == clip).cloned();
                             if let Some(asked) = asked {
                                 cx.emit(Compress(asked));
+                            }
+                            cx.notify();
+                        }
+                        ClipAction::SaveAudio => {
+                            this.menu = None;
+                            let asked = this.all.iter().find(|file| file.path == clip).cloned();
+                            if let Some(asked) = asked {
+                                cx.emit(SaveAudio(asked));
                             }
                             cx.notify();
                         }

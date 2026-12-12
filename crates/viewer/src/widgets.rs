@@ -176,8 +176,9 @@ pub fn icon_by_words(glyph: &'static str) -> Div {
     icon(glyph).relative().top(px(1.))
 }
 
-/// Windows' icons for an arrow going into a box, a folder and a bin.
+/// Windows' icons for an arrow going into a box, a sound, a folder and a bin.
 const COMPRESS: &str = "\u{e944}";
+const AUDIO: &str = "\u{e8d6}";
 const FOLDER: &str = "\u{e838}";
 const DELETE: &str = "\u{e74d}";
 
@@ -185,6 +186,8 @@ const DELETE: &str = "\u{e74d}";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipAction {
     Compress,
+    /// Some of the clip's sounds, saved as an audio file of their own.
+    SaveAudio,
     ShowInFolder,
     Delete,
 }
@@ -283,6 +286,13 @@ pub fn clip_menu(
             Compression::Offered => {
                 menu_item("compress", COMPRESS, "Compress").on_click(ask(ClipAction::Compress))
             }
+        })
+        // Not while the clip is being compressed: compressed in its place, it goes to the
+        // Recycle Bin while being read.
+        .child(if compression == Compression::UnderWay {
+            done_menu_item("save-audio", AUDIO, "Save audio")
+        } else {
+            menu_item("save-audio", AUDIO, "Save audio").on_click(ask(ClipAction::SaveAudio))
         })
         .child(
             menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
