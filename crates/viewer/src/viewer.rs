@@ -433,8 +433,11 @@ impl Viewer {
                                             .flex_none()
                                             .size(px(LOGO))
                                             .rounded(px(3.))
-                                            // Set a little off the name, and down with
-                                            // the letters as the icons beside words are.
+                                            // Set well off the word before it and a
+                                            // little off the name, which it goes with,
+                                            // and down with the letters as the icons
+                                            // beside words are.
+                                            .ml(px(6.))
                                             .mr(px(2.))
                                             .relative()
                                             .top(px(1.)),
