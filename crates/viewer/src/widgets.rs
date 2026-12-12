@@ -2,10 +2,12 @@
 //! the caller to hang a click on.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, MouseButton, MouseDownEvent, Pixels, Rgba, SharedString,
-    Stateful, Window, div, prelude::*, px, relative,
+    App, ClickEvent, CursorStyle, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px, relative,
 };
 
 use crate::theme;
@@ -375,6 +377,119 @@ impl Scrollbar {
     }
 }
 
+/// The middle button held over a page, as a browser has it: the page moves toward the
+/// mouse, faster the further the mouse is from where the button went down, until the
+/// button is let go. The clips and the settings have the same one.
+#[derive(Clone, Copy, Debug)]
+pub struct Autoscroll {
+    /// Where the button went down, in the window.
+    pub anchor: Point<Pixels>,
+    /// When the page last moved.
+    last: Instant,
+}
+
+/// How far the mouse can be from where the middle button went down with the page still.
+const AUTOSCROLL_STILL: f32 = 12.;
+/// How fast the page moves for each pixel the mouse is past that, in pixels a second…
+const AUTOSCROLL_PACE: f32 = 5.;
+/// …and faster again the further it is: the pixels past it, squared, over this.
+const AUTOSCROLL_RUSH: f32 = 40.;
+/// The most time one frame moves the page for, so a late frame does not jump it.
+const AUTOSCROLL_LONGEST_STEP: Duration = Duration::from_millis(50);
+/// A page not drawn for this long was out of sight, and the button may have been let go
+/// unseen: the scroll is over.
+const AUTOSCROLL_FORGOTTEN: Duration = Duration::from_millis(250);
+/// How wide the mark left where the button went down is.
+const AUTOSCROLL_MARK: f32 = 26.;
+/// Windows' icons for small arrows up and down.
+const CHEVRON_UP: &str = "\u{e70e}";
+const CHEVRON_DOWN: &str = "\u{e70d}";
+
+impl Autoscroll {
+    pub fn new(anchor: Point<Pixels>, now: Instant) -> Self {
+        Self { anchor, last: now }
+    }
+
+    /// How far down the page goes this frame, from `offset` of the `most` it can be, with
+    /// the mouse at `y`. `None` when the page has gone undrawn a while: the scroll is over.
+    pub fn step(
+        &mut self,
+        y: Pixels,
+        offset: Pixels,
+        most: Pixels,
+        now: Instant,
+    ) -> Option<Pixels> {
+        let since = now.saturating_duration_since(self.last);
+        self.last = now;
+        if since > AUTOSCROLL_FORGOTTEN {
+            return None;
+        }
+        let moved =
+            autoscroll_speed(y - self.anchor.y) * since.min(AUTOSCROLL_LONGEST_STEP).as_secs_f32();
+        Some((offset + px(moved)).max(px(0.)).min(most.max(px(0.))))
+    }
+}
+
+/// How fast the page moves, in pixels a second, down for a mouse `distance` below where
+/// the button went down and up for one above it.
+fn autoscroll_speed(distance: Pixels) -> f32 {
+    let distance = f32::from(distance);
+    let past = (distance.abs() - AUTOSCROLL_STILL).max(0.);
+    (past * AUTOSCROLL_PACE + past * past / AUTOSCROLL_RUSH).copysign(distance)
+}
+
+/// The mark left where the middle button went down while the page moves, drawn over
+/// everything, with the window's cursor the up-and-down arrow. `ended` is called when the
+/// button is let go, anywhere: a page's own mouse listeners hear only what is over it.
+pub fn autoscroll_mark(
+    anchor: Point<Pixels>,
+    ended: impl Fn(&(), &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let ended = Rc::new(ended);
+    let half = px(AUTOSCROLL_MARK / 2.);
+    let listen = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
+            let up = ended.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Middle {
+                    up(&(), window, cx);
+                }
+            });
+            // Let go somewhere the window did not see.
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble
+                    && event.pressed_button != Some(MouseButton::Middle)
+                {
+                    ended(&(), window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0();
+    deferred(
+        anchored().position(anchor - point(half, half)).child(
+            div()
+                .size(px(AUTOSCROLL_MARK))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::raised())
+                .text_color(theme::muted())
+                .text_size(px(8.))
+                .child(icon(CHEVRON_UP))
+                .child(icon(CHEVRON_DOWN))
+                .child(listen),
+        ),
+    )
+}
+
 /// A small label in a box, like a key cap.
 pub fn key_cap(label: impl Into<SharedString>) -> Div {
     div()
@@ -422,6 +537,66 @@ mod tests {
         assert_eq!(bar.dragged(grabbed, px(250.)), Some(px(800.)));
         assert_eq!(bar.dragged(grabbed, px(-1000.)), Some(px(0.)));
         assert_eq!(bar.dragged(grabbed, px(5000.)), Some(px(1200.)));
+    }
+
+    #[test]
+    fn the_middle_button_held_moves_the_page_toward_the_mouse_faster_the_further_it_is() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let held = Autoscroll::new(point(px(300.), px(400.)), start);
+        let step = |y: f32, offset: f32, ms| {
+            let mut fresh = held;
+            fresh.step(px(y), px(offset), px(2000.), after(ms)).unwrap()
+        };
+        // Near where it went down, the page stays.
+        assert_eq!(step(410., 500., 16), px(500.));
+        assert_eq!(step(388., 500., 16), px(500.));
+        // Below it goes down, above it goes up, as far one way as the other.
+        let down = step(500., 500., 16) - px(500.);
+        let up = px(500.) - step(300., 500., 16);
+        assert!(down > px(0.));
+        assert_eq!(down, up);
+        // Twice as far is more than twice as fast.
+        assert!(step(600., 500., 16) - px(500.) > down * 2.);
+        // No further than the page's ends.
+        assert_eq!(step(4000., 1990., 50), px(2000.));
+        assert_eq!(step(-4000., 10., 50), px(0.));
+    }
+
+    #[test]
+    fn the_page_goes_as_far_whatever_the_frame_rate() {
+        let start = Instant::now();
+        let travel = |frames: u64| {
+            let mut held = Autoscroll::new(point(px(0.), px(400.)), start);
+            let mut offset = px(0.);
+            for frame in 1..=frames {
+                let now = start + Duration::from_millis(1000 * frame / frames);
+                offset = held.step(px(600.), offset, px(100_000.), now).unwrap();
+            }
+            f32::from(offset)
+        };
+        assert!((travel(60) - travel(144)).abs() < 1.);
+        // A frame late by a second moves it no more than a short one would.
+        let mut held = Autoscroll::new(point(px(0.), px(400.)), start);
+        let late = held
+            .step(
+                px(600.),
+                px(0.),
+                px(100_000.),
+                start + Duration::from_millis(200),
+            )
+            .unwrap();
+        assert!((f32::from(late) - travel(20) / 20.).abs() < 0.01);
+        // A page left undrawn a while has its scroll ended.
+        assert_eq!(
+            held.step(
+                px(600.),
+                px(0.),
+                px(100_000.),
+                start + Duration::from_secs(2)
+            ),
+            None
+        );
     }
 
     #[test]

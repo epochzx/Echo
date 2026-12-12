@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
@@ -17,7 +18,10 @@ use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
 use replay_core::{encoders, games};
 
-use crate::widgets::{ScrollDrag, Scrollbar, button, choice, choice_off, icon, key_cap, toggle};
+use crate::widgets::{
+    Autoscroll, ScrollDrag, Scrollbar, autoscroll_mark, button, choice, choice_off, icon, key_cap,
+    toggle,
+};
 use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
@@ -186,6 +190,8 @@ pub struct Settings {
     scroll: ScrollHandle,
     /// The scrollbar's handle being dragged.
     drag: Option<ScrollDrag>,
+    /// The middle button held over the page, moving it.
+    autoscroll: Option<Autoscroll>,
     /// The section last clicked in the sidebar, until the page is scrolled by hand: the
     /// one the sidebar marks, even where the page ends before it reaches the top.
     picked: Option<Section>,
@@ -252,6 +258,7 @@ impl Settings {
             list_buttons: Default::default(),
             scroll: ScrollHandle::new(),
             drag: None,
+            autoscroll: None,
             picked: None,
             startup: system::starts_with_windows(),
             problem: None,
@@ -398,6 +405,44 @@ impl Settings {
         self.listing = None;
         self.picked = None;
         cx.notify();
+    }
+
+    /// The middle button going down over the page, which moves it while it is held. Not
+    /// while a hotkey box waits, which takes the button, or while something is dragged.
+    fn start_autoscroll(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.capturing.is_some()
+            || self.drag.is_some()
+            || self.sliding.is_some()
+            || self.scrollbar().is_none()
+        {
+            return;
+        }
+        self.autoscroll = Some(Autoscroll::new(event.position, Instant::now()));
+        self.listing = None;
+        cx.notify();
+    }
+
+    /// Moves the page while the middle button is held, by the time since the last frame.
+    /// That is scrolling by hand, which `on_scroll` does not hear: what it does is done here.
+    fn autoscroll(&mut self, window: &mut Window) {
+        let Some(held) = self.autoscroll.as_mut() else {
+            return;
+        };
+        let offset = -self.scroll.offset().y;
+        let most = self.scroll.max_offset().y;
+        let to = held
+            .step(window.mouse_position().y, offset, most, Instant::now())
+            .filter(|_| window.is_window_active());
+        let Some(to) = to else {
+            self.autoscroll = None;
+            return;
+        };
+        if to != offset {
+            self.scroll.set_offset(point(px(0.), -to));
+            self.listing = None;
+            self.picked = None;
+        }
+        window.request_animation_frame();
     }
 
     /// The section the sidebar marks: the one clicked, and once the page has been
@@ -1257,7 +1302,18 @@ impl Render for Settings {
         }
         // The bar is worked out from where the page was last laid out. Laying it out can
         // move it after that (the first frame, a jump from the sidebar, which GPUI makes
-        // then, a resize): `moved` sees it and has the page drawn again.
+        // then, a resize): `moved` sees it and has the page drawn again. The middle button
+        // held moves it first.
+        self.autoscroll(window);
+        let held = self.autoscroll.map(|held| {
+            autoscroll_mark(
+                held.anchor,
+                cx.listener(|this, _, _, cx| {
+                    this.autoscroll = None;
+                    cx.notify();
+                }),
+            )
+        });
         let bar = self.scrollbar();
         let drawn = page_place(&self.scroll);
         let handle = self.scroll.clone();
@@ -1296,6 +1352,7 @@ impl Render for Settings {
                     }
                 }),
             )
+            .children(held)
             .child(self.sidebar(cx))
             .child(
                 div()
@@ -1305,6 +1362,12 @@ impl Render for Settings {
                     .h_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.start_autoscroll(event, cx);
+                        }),
+                    )
                     // A list that is down hangs from where its button was: it is closed
                     // when the page moves under it. The sidebar goes back to marking the
                     // section the page is at.

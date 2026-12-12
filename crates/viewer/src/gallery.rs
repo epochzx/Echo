@@ -8,7 +8,7 @@ use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -28,8 +28,8 @@ use replay_core::mp4::About;
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
-    ClipAction, Compression, ScrollDrag, Scrollbar, button, clip_menu, danger_button, dots, icon,
-    icon_by_words,
+    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_mark, button, clip_menu,
+    danger_button, dots, icon, icon_by_words,
 };
 use crate::{files, format, theme};
 
@@ -85,6 +85,8 @@ pub struct Gallery {
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
     drag: Option<ScrollDrag>,
+    /// The middle button held over the clips, moving them.
+    autoscroll: Option<Autoscroll>,
     /// The clip whose menu is open, and where on the window the menu's corner is.
     menu: Option<(PathBuf, Point<Pixels>)>,
     /// The clip being compressed, or waiting to be: its card says so where its size is,
@@ -240,6 +242,7 @@ impl Gallery {
             thumbnails: Thumbnails::start(made),
             cache: cx.new(|cx| PictureCache::new(PICTURES_KEPT, cx)),
             drag: None,
+            autoscroll: None,
             menu: None,
             compressing: None,
             problem: None,
@@ -1331,6 +1334,39 @@ impl Gallery {
         }
     }
 
+    /// The middle button going down over the clips, which moves them while it is held.
+    fn start_autoscroll(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.drag.is_some() || self.scrollbar().is_none() {
+            return;
+        }
+        self.autoscroll = Some(Autoscroll::new(event.position, Instant::now()));
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// Moves the clips while the middle button is held, by the time since the last frame.
+    /// That is scrolling by hand, which the list's scroll handler does not hear: the menu
+    /// is closed here.
+    fn autoscroll(&mut self, window: &mut Window) {
+        let Some(held) = self.autoscroll.as_mut() else {
+            return;
+        };
+        let offset = -self.list.scroll_px_offset_for_scrollbar().y;
+        let most = self.list.max_offset_for_scrollbar().y;
+        let to = held
+            .step(window.mouse_position().y, offset, most, Instant::now())
+            .filter(|_| window.is_window_active());
+        let Some(to) = to else {
+            self.autoscroll = None;
+            return;
+        };
+        if to != offset {
+            self.list.set_offset_from_scrollbar(point(px(0.), -to));
+            self.menu = None;
+        }
+        window.request_animation_frame();
+    }
+
     fn message(&self, title: &'static str, detail: String) -> AnyElement {
         div()
             .size_full()
@@ -1500,11 +1536,22 @@ impl Render for Gallery {
             );
         }
 
+        // Moved first, so the bar is drawn where the list is.
+        self.autoscroll(window);
         let bar = self.scrollbar();
         let menu = self
             .menu
             .clone()
             .map(|(clip, at)| self.clip_menu(&clip, at, cx));
+        let held = self.autoscroll.map(|held| {
+            autoscroll_mark(
+                held.anchor,
+                cx.listener(|this, _, _, cx| {
+                    this.autoscroll = None;
+                    cx.notify();
+                }),
+            )
+        });
         div()
             .image_cache(self.cache.clone())
             .id("gallery")
@@ -1514,6 +1561,7 @@ impl Render for Gallery {
             .flex()
             .flex_col()
             .children(menu)
+            .children(held)
             .child(self.toolbar(cx))
             .when_some(self.problem.clone(), |gallery, problem| {
                 gallery.child(
@@ -1543,6 +1591,12 @@ impl Render for Gallery {
                     .w_full()
                     .flex()
                     .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.start_autoscroll(event, cx);
+                        }),
+                    )
                     .child(
                         list(
                             self.list.clone(),
