@@ -68,11 +68,18 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     if let Err(e) = echo_core::mp4::mark_trimmed(into) {
         eprintln!("the clip is not marked as trimmed: {e}");
     }
-    // A cut of a compressed clip is as compressed as the clip, and is not offered again.
-    if echo_core::mp4::about(clip).compressed
+    // A cut of a compressed clip is as compressed as the clip, and is not offered again;
+    // a cut of a cropped one is as cropped.
+    let about = echo_core::mp4::about(clip);
+    if about.compressed
         && let Err(e) = echo_core::mp4::mark_compressed(into)
     {
         eprintln!("the cut is not marked as compressed: {e}");
+    }
+    if about.cropped
+        && let Err(e) = echo_core::mp4::mark_cropped(into)
+    {
+        eprintln!("the cut is not marked as cropped: {e}");
     }
     // A cut of a recording keeps the bookmarks that fall inside it.
     let bookmarks = carried(&echo_core::mp4::bookmarks(clip), cut);

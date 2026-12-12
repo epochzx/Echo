@@ -8,6 +8,7 @@
 mod art;
 mod compress;
 mod compressing;
+mod crop;
 mod cursor;
 mod files;
 mod filmstrip;

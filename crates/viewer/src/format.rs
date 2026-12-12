@@ -45,6 +45,11 @@ pub fn moment(seconds: f64) -> String {
     }
 }
 
+/// A picture's size, as a crop would leave it: `1280 × 720`.
+pub fn picture_size(width: u32, height: u32) -> String {
+    format!("{width} \u{d7} {height}")
+}
+
 /// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
 pub fn age(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -275,6 +280,11 @@ mod tests {
         assert_eq!(moment(-1.), "0:00.0");
         assert_eq!(moment(3599.96), "1:00:00.0");
         assert_eq!(moment(3723.4), "1:02:03.4");
+    }
+
+    #[test]
+    fn a_picture_size_is_its_width_by_its_height() {
+        assert_eq!(picture_size(1280, 720), "1280 \u{d7} 720");
     }
 
     #[test]

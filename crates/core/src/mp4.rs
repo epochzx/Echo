@@ -1,5 +1,5 @@
 //! What a clip's file says about the clip, read from the MP4's own boxes without decoding
-//! anything: how long it runs, whether it was cut down from a longer one, which of its
+//! anything: how long it runs, whether it was cut down from a longer one or cropped, which of its
 //! sounds the viewer plays it without, and, for a session recorded whole, its bookmarks.
 
 use std::fs::{File, OpenOptions};
@@ -51,6 +51,12 @@ const COMPRESSED: [u8; 16] = [
     0x3c, 0x97, 0x1a, 0xe5, 0x48, 0xd2, 0x4e, 0x06, 0x8b, 0x74, 0xf0, 0x29, 0xa6, 0x5d, 0xc1, 0x83,
 ];
 
+/// The name of our sixth box, which says the viewer has cropped the clip's picture: it
+/// is a part of the picture the clip was recorded with.
+const CROPPED: [u8; 16] = [
+    0x71, 0x0f, 0xb8, 0x2d, 0x93, 0x5e, 0x4a, 0xc4, 0xa6, 0x17, 0x5b, 0xe2, 0x0c, 0x88, 0xd9, 0x36,
+];
+
 /// A moment in a session recorded whole at which the clip key was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bookmark {
@@ -100,6 +106,8 @@ pub struct About {
     pub muted: Muted,
     /// The viewer has compressed its picture again: the file carries that mark as well.
     pub compressed: bool,
+    /// The viewer has cropped its picture: and that one.
+    pub cropped: bool,
 }
 
 /// What a clip's file holds: how its picture is compressed and how many sounds it has.
@@ -110,6 +118,8 @@ pub struct Streams {
     pub picture: Option<[u8; 4]>,
     /// What the file says its picture asks of a player, where it says.
     pub level: Option<Level>,
+    /// The picture's width and height as the file describes it, where it says.
+    pub size: Option<(u32, u32)>,
     /// How many sound tracks it has.
     pub sounds: usize,
     /// How many bytes of the file its sound tracks' frames are, all told.
@@ -160,6 +170,12 @@ pub fn mark_trimmed(path: &Path) -> io::Result<()> {
 /// cut: a box of our own added to the end of the file. Marking twice adds one.
 pub fn mark_compressed(path: &Path) -> io::Result<()> {
     mark(path, &COMPRESSED)
+}
+
+/// Marks the clip at `path` as cropped by the viewer, as `mark_trimmed` marks a cut: a
+/// box of our own added to the end of the file. Marking twice adds one.
+pub fn mark_cropped(path: &Path) -> io::Result<()> {
+    mark(path, &CROPPED)
 }
 
 fn mark(path: &Path, name: &[u8; 16]) -> io::Result<()> {
@@ -327,9 +343,10 @@ fn streams_of(moov: &[u8]) -> Streams {
                     streams.sound_bytes += frames_bytes(media).unwrap_or(0);
                 }
                 Some(b"vide") if streams.picture.is_none() => {
-                    if let Some((named, level)) = compression(media) {
+                    if let Some((named, level, size)) = compression(media) {
                         streams.picture = Some(named);
                         streams.level = level;
+                        streams.size = size;
                     }
                 }
                 _ => {}
@@ -339,18 +356,24 @@ fn streams_of(moov: &[u8]) -> Streams {
     streams
 }
 
-/// The name a track's frames are described under and the level they are said to be,
-/// from the contents of its `mdia` box.
-fn compression(media: &[u8]) -> Option<([u8; 4], Option<Level>)> {
+/// The name a track's frames are described under, the level they are said to be and
+/// the picture's width and height, from the contents of its `mdia` box.
+#[allow(clippy::type_complexity)]
+fn compression(media: &[u8]) -> Option<([u8; 4], Option<Level>, Option<(u32, u32)>)> {
     let information = &media[boxes(media, b"minf").next()?];
     let table = &information[boxes(information, b"stbl").next()?];
     let described = &table[boxes(table, b"stsd").next()?];
     // Version and flags, how many descriptions, then the first one's size and its name.
     let named = described.get(12..16)?.try_into().ok()?;
-    // A picture's description goes on for 78 bytes (its size on screen and the like),
+    // A picture's description goes on for 78 bytes, its width and height 24 bytes in,
     // and the decoder's own settings follow in a box of their own.
+    let side = |at: usize| {
+        let bytes: [u8; 2] = described.get(at..at + 2)?.try_into().ok()?;
+        Some(u32::from(u16::from_be_bytes(bytes))).filter(|side| *side > 0)
+    };
+    let size = side(16 + 24).zip(side(16 + 26));
     let level = described.get(16 + 78..).and_then(level_in);
-    Some((named, level))
+    Some((named, level, size))
 }
 
 /// How many bytes a track's frames are, all told, from the contents of its `mdia` box:
@@ -463,6 +486,7 @@ fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
         match our_box(kind, contents, file)? {
             Some(TRIMMED) => about.trimmed = true,
             Some(COMPRESSED) => about.compressed = true,
+            Some(CROPPED) => about.cropped = true,
             Some(MUTED) if contents > MUTED.len() as u64 => {
                 let mut byte = [0];
                 file.read_exact(&mut byte)?;
@@ -619,6 +643,26 @@ mod tests {
         assert!(both.compressed && both.trimmed);
     }
 
+    #[test]
+    fn a_cropped_clip_says_so_beside_its_other_marks() {
+        let crop = |file: Vec<u8>| {
+            let length = file.len() as u64;
+            let mut file = Cursor::new(file);
+            mark_in(&mut file, length, &CROPPED).unwrap();
+            file.into_inner()
+        };
+        assert!(!about_of(clip()).cropped);
+        let cropped = crop(clip());
+        assert_eq!(cropped.len(), clip().len() + 24);
+        let said = about_of(cropped.clone());
+        assert!(said.cropped && !said.trimmed && !said.compressed);
+        assert_eq!(said.duration, Some(Duration::from_secs(1)));
+        // Marked again, it is the same file; marked as cut, it is both.
+        assert_eq!(crop(cropped.clone()), cropped);
+        let both = about_of(marked(cropped).unwrap());
+        assert!(both.cropped && both.trimmed);
+    }
+
     /// A track holding `holds` (`vide`, `soun`) whose frames are described as `named`,
     /// with `settings` after a picture's description: the decoder's own box.
     fn track_with(holds: &[u8; 4], named: &[u8; 4], settings: &[u8]) -> Vec<u8> {
@@ -697,6 +741,23 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_says_how_big_its_picture_is() {
+        let size_of = |track: Vec<u8>| {
+            let mut file = boxed(b"ftyp", b"isom");
+            file.extend(boxed(b"moov", &[old_header(600), track].concat()));
+            let length = file.len() as u64;
+            streams_in(&mut Cursor::new(file), length).unwrap().size
+        };
+        // A description that gives no size says none.
+        assert_eq!(size_of(track(b"vide", b"hvc1")), None);
+        // The width and height are 24 bytes into the description after its name.
+        let mut sized = track(b"vide", b"hvc1");
+        let named = sized.windows(4).position(|four| four == b"hvc1").unwrap();
+        sized[named + 4 + 24..named + 4 + 28].copy_from_slice(&[0x07, 0x80, 0x04, 0x38]);
+        assert_eq!(size_of(sized), Some((1920, 1080)));
+    }
+
+    #[test]
     fn a_clip_says_how_its_picture_is_compressed_and_how_many_sounds_it_has() {
         let moov = [
             old_header(600),
@@ -716,6 +777,7 @@ mod tests {
             Some(Streams {
                 picture: Some(*b"hvc1"),
                 level: None,
+                size: None,
                 sounds: 3,
                 sound_bytes: 1800,
             })

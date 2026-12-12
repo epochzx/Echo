@@ -259,7 +259,8 @@ pub fn compress(
         clip,
         &partial,
         kind,
-        asked.quality,
+        &|with| level(kind, with, asked.quality),
+        None,
         ceiling(kind, holds.level, rate(was, length)),
         length,
         stop,
@@ -270,7 +271,7 @@ pub fn compress(
         let _ = fs::remove_file(&partial);
         return Err(e);
     }
-    carry_marks(clip, &partial, asked.muted);
+    carry_marks(clip, &partial, asked.muted, true);
     let is = fs::metadata(&partial)?.len();
     let placed = if asked.replace {
         trim::take_the_place_of(&partial, clip, saved).map_err(|e| Failed::Problem(e.to_string()))
@@ -289,6 +290,53 @@ pub fn compress(
         was,
         is,
     })
+}
+
+/// Has ffmpeg write the clip at `clip` to `into` with only `area` of its picture: left,
+/// top, width and height in the picture's own pixels, each even. The picture is encoded
+/// again at a level that keeps it as it is (`kept_level`), the way the recorder writes
+/// it, and every sound track is copied. What comes out is checked, and given the marks
+/// the clip carries (`muted` in place of the clip's own) but not the one that says it was
+/// cropped, which is the caller's. `progress` hears how far along it is, from 0 to 1.
+pub fn crop(
+    clip: &Path,
+    into: &Path,
+    area: (u32, u32, u32, u32),
+    muted: Muted,
+    stop: &Stop,
+    mut progress: impl FnMut(f32),
+) -> Result<(), Failed> {
+    let program = program().ok_or(Failed::NoProgram)?;
+    let holds = mp4::streams(clip).unwrap_or_default();
+    let kind = holds
+        .picture
+        .and_then(picture)
+        .ok_or_else(|| Failed::Problem("its picture is not H.264 or H.265".to_owned()))?;
+    let length = mp4::duration(clip)
+        .filter(|length| !length.is_zero())
+        .ok_or_else(|| Failed::Problem("its file does not say how long it runs".to_owned()))?;
+    let was = fs::metadata(clip)?.len();
+    let (left, top, width, height) = area;
+    let filter = format!("crop={width}:{height}:{left}:{top}");
+    let made = encode(
+        &program,
+        clip,
+        into,
+        kind,
+        &|with| kept_level(kind, with),
+        Some(&filter),
+        ceiling(kind, holds.level, rate(was, length)),
+        length,
+        stop,
+        &mut progress,
+    )
+    .and_then(|()| whole(into, holds, length).map(|_| ()));
+    if let Err(e) = made {
+        let _ = fs::remove_file(into);
+        return Err(e);
+    }
+    carry_marks(clip, into, Some(muted), false);
+    Ok(())
 }
 
 /// About how big the clip at `clip` would come out at `quality`: a few seconds spread
@@ -355,14 +403,16 @@ fn sample(
     Ok((size as f64 * length.as_secs_f64() / runs.as_secs_f64()) as u64)
 }
 
-/// Has ffmpeg write `clip` compressed to `into`, with the first encoder that manages it.
+/// Has ffmpeg write `clip` compressed to `into`, with the first encoder that manages it,
+/// at the level `level` gives for it, the picture put through `filter` if one is given.
 #[allow(clippy::too_many_arguments)]
 fn encode(
     program: &Path,
     clip: &Path,
     into: &Path,
     kind: Picture,
-    quality: Quality,
+    level: &dyn Fn(Encoder) -> &'static str,
+    filter: Option<&str>,
     ceiling: u64,
     length: Duration,
     stop: &Stop,
@@ -370,8 +420,7 @@ fn encode(
 ) -> Result<(), Failed> {
     let mut failed = Failed::Problem("no encoder was tried".to_owned());
     for with in ENCODERS {
-        let level = level(kind, with, quality);
-        let arguments = arguments(clip, &[], into, kind, with, level, ceiling);
+        let arguments = arguments_with(clip, &[], into, kind, with, level(with), ceiling, filter);
         match run(program, &arguments, length, stop, progress) {
             // A PC with no such graphics card, or a driver that will not have it: the
             // next encoder is tried from the start.
@@ -437,6 +486,22 @@ fn arguments(
     level: &str,
     ceiling: u64,
 ) -> Vec<OsString> {
+    arguments_with(clip, windows, into, kind, with, level, ceiling, None)
+}
+
+/// As `arguments`, with the picture put through `filter` (ffmpeg's words for it) first,
+/// if one is given: a crop.
+#[allow(clippy::too_many_arguments)]
+fn arguments_with(
+    clip: &Path,
+    windows: &[u64],
+    into: &Path,
+    kind: Picture,
+    with: Encoder,
+    level: &str,
+    ceiling: u64,
+    filter: Option<&str>,
+) -> Vec<OsString> {
     let mut all = Vec::new();
     let say = |all: &mut Vec<OsString>, words: &[&str]| {
         all.extend(words.iter().map(OsString::from));
@@ -473,6 +538,9 @@ fn arguments(
                 "demux",
             ],
         );
+        if let Some(filter) = filter {
+            say(&mut all, &["-vf", filter]);
+        }
     } else {
         // The clip is opened once for each window, at that second of it, and the
         // windows' pictures are joined end to end.
@@ -636,6 +704,18 @@ fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     }
 }
 
+/// The level a crop is encoded at: well above Best quality, as a crop is asked for to
+/// show less, not to be smaller. ⚠️ Not measured for a crop: NVENC's 24 took three
+/// clips to 0.44 to 0.81 of their size with the worst 1% of frames scoring 94.5 to 96.5
+/// (`docs/viewer.md`, Compressing), and the others are its usual equals.
+fn kept_level(kind: Picture, with: Encoder) -> &'static str {
+    match (with, kind) {
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _) => "24",
+        (Encoder::Processor, Picture::H265) => "21",
+        (Encoder::Processor, Picture::H264) => "19",
+    }
+}
+
 /// Runs ffmpeg to its end, telling `progress` how far along it says it is.
 fn run(
     program: &Path,
@@ -746,6 +826,16 @@ fn tie(child: &Child) {
 /// Checks what ffmpeg wrote against the clip it was made from: the same sounds, the same
 /// length, and smaller by enough. Returns its size.
 fn checked(made: &Path, holds: Streams, length: Duration, was: u64) -> Result<u64, Failed> {
+    let is = whole(made, holds, length)?;
+    if !worth_it(was, is) {
+        return Err(Failed::NoSmaller);
+    }
+    Ok(is)
+}
+
+/// Checks what ffmpeg wrote is the whole clip it was made from: a picture, the same
+/// sounds, the same length. Returns its size.
+fn whole(made: &Path, holds: Streams, length: Duration) -> Result<u64, Failed> {
     let wrong = |what: &str| Failed::Problem(format!("what was written {what}"));
     let written = mp4::streams(made).ok_or_else(|| wrong("is not a clip"))?;
     if written.picture.is_none() {
@@ -758,11 +848,7 @@ fn checked(made: &Path, holds: Streams, length: Duration, was: u64) -> Result<u6
     if runs.abs_diff(length) > SLACK {
         return Err(wrong("is not as long as the clip"));
     }
-    let is = fs::metadata(made)?.len();
-    if !worth_it(was, is) {
-        return Err(Failed::NoSmaller);
-    }
-    Ok(is)
+    Ok(fs::metadata(made)?.len())
 }
 
 /// Whether a clip of `is` bytes is enough smaller than one of `was` to take its place.
@@ -771,9 +857,9 @@ pub fn worth_it(was: u64, is: u64) -> bool {
 }
 
 /// Gives what was written the marks the clip carries, and the one that says it was
-/// compressed. It is whole and plays without any of them, so a failure here is not a
-/// failed compression.
-fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>) {
+/// compressed if `compressed`. It is whole and plays without any of them, so a failure
+/// here is not a failed compression.
+fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>, compressed: bool) {
     // Read now, not when the work began: the player may have written a mute meanwhile.
     let about = mp4::about(clip);
     tracks::settle(made);
@@ -797,8 +883,15 @@ fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>) {
     {
         eprintln!("the compressed clip does not say what is muted in it: {e}");
     }
-    if let Err(e) = mp4::mark_compressed(made) {
+    if (compressed || about.compressed)
+        && let Err(e) = mp4::mark_compressed(made)
+    {
         eprintln!("the compressed clip is not marked as compressed: {e}");
+    }
+    if about.cropped
+        && let Err(e) = mp4::mark_cropped(made)
+    {
+        eprintln!("the compressed clip is not marked as cropped: {e}");
     }
 }
 
@@ -1103,6 +1196,118 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success(), "ffmpeg did not make the pattern");
+    }
+
+    /// Crops a pattern as a new clip, then over itself cut down too, and checks the size
+    /// of the picture and what is kept each time:
+    /// `cargo test -p echo-viewer crops_a_pattern -- --ignored --nocapture`. With
+    /// `ECHO_TEST_FOLDER=<empty folder>` everything written is left there. ⚠️ Leaves the
+    /// pattern in the Recycle Bin.
+    #[test]
+    #[ignore = "needs ffmpeg, and leaves a test pattern in the Recycle Bin"]
+    fn crops_a_pattern_and_keeps_what_the_clip_carried() {
+        use crate::crop::{self, Area};
+        use echo_core::library::ClipTime;
+
+        let program = program().expect("ffmpeg on the PATH");
+        let kept = std::env::var_os("ECHO_TEST_FOLDER").map(PathBuf::from);
+        let folder = kept.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("echo-crop-test-{}", std::process::id()))
+        });
+        let library = Library::new(&folder);
+        let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let at = ClipTime {
+            year: 2026,
+            month: 1,
+            day: 2,
+            hour: 3,
+            minute: 4,
+            second: 5,
+        };
+        let clip = library.clip_path("Pattern", &at);
+        fs::create_dir_all(clip.parent().unwrap()).unwrap();
+        pattern(&program, Picture::H265, &clip);
+        tracks::play_first_sound_track_only(&clip).unwrap();
+        mp4::mark_sounds(&clip, &tracks::layout(tracks::GAME | tracks::MIC)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&clip)
+            .and_then(|file| file.set_modified(then))
+            .unwrap();
+        assert_eq!(mp4::streams(&clip).unwrap().size, Some((1280, 720)));
+        let no_mic = Muted {
+            mic: true,
+            ..Muted::default()
+        };
+        let area = Area {
+            left: 200,
+            top: 100,
+            width: 640,
+            height: 360,
+        };
+
+        // As a new clip, the whole length.
+        let mut heard = Vec::new();
+        let began = std::time::Instant::now();
+        let copy = crop::save(
+            &clip,
+            &library,
+            "Pattern",
+            crop::Asked {
+                area,
+                part: None,
+                muted: no_mic,
+                over: false,
+            },
+            &Stop::default(),
+            |done| heard.push(done),
+        )
+        .unwrap();
+        println!("cropped as a new clip in {:?}", began.elapsed());
+        assert_ne!(copy, clip);
+        assert!(heard.last().is_some_and(|done| *done > 0.9));
+        let holds = mp4::streams(&copy).unwrap();
+        assert_eq!(holds.size, Some((640, 360)));
+        assert_eq!(holds.sounds, 3);
+        let about = mp4::about(&copy);
+        assert!(about.cropped && !about.trimmed && !about.compressed);
+        assert_eq!(about.muted, no_mic);
+        assert!(about.duration.unwrap().abs_diff(Duration::from_secs(8)) < SLACK);
+        assert_eq!(mp4::sounds(&copy), mp4::sounds(&clip));
+
+        // Over itself, cut down to 2 s to 6 s too.
+        let over = crop::save(
+            &clip,
+            &library,
+            "Pattern",
+            crop::Asked {
+                area,
+                part: Some((Duration::from_secs(2), Duration::from_secs(6))),
+                muted: Muted::default(),
+                over: true,
+            },
+            &Stop::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(over, clip);
+        assert_eq!(mp4::streams(&clip).unwrap().size, Some((640, 360)));
+        let about = mp4::about(&clip);
+        assert!(about.cropped && about.trimmed && !about.muted.any());
+        // The cut starts on the keyframe at or before 2 s: this pattern's come every 60
+        // frames, a frame in seven missing, so 1.17 s apart.
+        let runs = about.duration.unwrap();
+        assert!(runs >= Duration::from_secs(4) && runs < Duration::from_millis(5300));
+        assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), then);
+        // Nothing left beside it but the two clips.
+        let left: Vec<_> = fs::read_dir(clip.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        if kept.is_none() {
+            fs::remove_dir_all(&folder).unwrap();
+        }
     }
 
     /// Compresses a pattern with each encoder, then as a new clip, then over itself, and

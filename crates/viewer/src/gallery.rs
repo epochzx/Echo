@@ -25,7 +25,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
-use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, discord_off};
+use crate::player::{CROP, MICROPHONE_OFF, SPEAKER_OFF, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
@@ -324,6 +324,17 @@ impl Gallery {
         let first_look = !self.listed;
         self.listed = true;
         self.today = today;
+        // A clip written again under its own name since the last look, with nothing here
+        // told (a crop saved over it after the player was left): what was read of it is
+        // read again, its picture too.
+        for changed in written_again(&self.all, &all) {
+            let picture = self.library.thumbnail_path(&changed);
+            let _ = std::fs::remove_file(&picture);
+            self.pictures.remove(&changed);
+            self.about.remove(&changed);
+            self.cache
+                .update(cx, |cache, cx| cache.forget(&picture, cx));
+        }
         self.all = all;
         if first_look {
             self.show_as_asked();
@@ -1038,8 +1049,12 @@ impl Gallery {
                                         .bg(theme::badge())
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        // A clip that was cut down says so: scissors
-                                        // before its length, in the same white.
+                                        // A clip that was cropped says so, and one that
+                                        // was cut down: before its length, in the same
+                                        // white.
+                                        .when(about.cropped, |badge| {
+                                            badge.child(icon_by_words(CROP).text_size(px(11.)))
+                                        })
                                         .when(about.trimmed, |badge| {
                                             badge.child(icon_by_words(SCISSORS).text_size(px(11.)))
                                         })
@@ -1445,6 +1460,25 @@ fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
     }
 }
 
+/// The clips listed `before` and `now` whose files have changed size by more than the
+/// marks the viewer writes into a clip would make: written again under the same name.
+fn written_again(before: &[ClipFile], now: &[ClipFile]) -> Vec<PathBuf> {
+    /// More than all of our marks but the bookmarks, which only the recorder writes.
+    const MARKS: u64 = 4096;
+    let sizes: HashMap<&Path, u64> = before
+        .iter()
+        .map(|clip| (clip.path.as_path(), clip.size))
+        .collect();
+    now.iter()
+        .filter(|clip| {
+            sizes
+                .get(clip.path.as_path())
+                .is_some_and(|was| was.abs_diff(clip.size) > MARKS)
+        })
+        .map(|clip| clip.path.clone())
+        .collect()
+}
+
 /// Where the run of clips from one to another sits among `clips`, both ends included,
 /// whichever of the two comes first. `None` if either is not among them.
 fn between(clips: &[ClipFile], one: &Path, other: &Path) -> Option<RangeInclusive<usize>> {
@@ -1824,6 +1858,27 @@ mod tests {
         assert_eq!(picked(&day, &selected(&["b.mp4"])), Picked::Some);
         assert_eq!(picked(&day, &selected(&["a.mp4", "b.mp4"])), Picked::All);
         assert_eq!(picked(&[], &selected(&["a.mp4"])), Picked::None);
+    }
+
+    #[test]
+    fn a_clip_written_again_is_told_from_one_given_a_mark() {
+        let clip = |name: &str, size: u64| ClipFile {
+            path: PathBuf::from(name),
+            game: "Game".to_owned(),
+            size,
+            saved: SystemTime::UNIX_EPOCH,
+        };
+        let before = [clip("a.mp4", 50_000_000), clip("b.mp4", 9_000_000)];
+        let now = [
+            // Cropped over: far smaller.
+            clip("a.mp4", 21_000_000),
+            // Muted: a mark of 25 bytes.
+            clip("b.mp4", 9_000_025),
+            // New: nothing to read again.
+            clip("c.mp4", 4_000_000),
+        ];
+        assert_eq!(written_again(&before, &now), [PathBuf::from("a.mp4")]);
+        assert!(written_again(&[], &now).is_empty());
     }
 
     #[test]
