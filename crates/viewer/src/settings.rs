@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Task, Window, anchored, canvas,
-    deferred, div, point, prelude::*, px,
+    MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString, Task, Window, anchored,
+    canvas, deferred, div, point, prelude::*, px,
 };
 use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
 use replay_core::displays::{self, Display};
@@ -37,6 +37,9 @@ const SOUND_VOLUME_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
+const SIDEBAR_WIDTH: f32 = 150.;
+/// How many boxes the page holds before its first section: the one for what is wrong.
+const BOXES_BEFORE: usize = 1;
 /// A list that drops down: how wide it and its button are, and how tall it gets before
 /// it scrolls.
 const LIST_WIDTH: f32 = 320.;
@@ -97,6 +100,46 @@ enum List {
 /// it does to the settings.
 type Line = (SharedString, bool, Rc<dyn Fn(&mut Config)>);
 
+/// The titled blocks the page is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Capture,
+    Clips,
+    Recording,
+    Video,
+    Audio,
+    Sounds,
+    Excluded,
+    System,
+}
+
+/// The sections in the order they are down the page, which is the sidebar's.
+const SECTIONS: [Section; 8] = [
+    Section::Capture,
+    Section::Clips,
+    Section::Recording,
+    Section::Video,
+    Section::Audio,
+    Section::Sounds,
+    Section::Excluded,
+    Section::System,
+];
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Capture => "Capture",
+            Self::Clips => "Clips",
+            Self::Recording => "Recording",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Sounds => "Sounds",
+            Self::Excluded => "Excluded",
+            Self::System => "System",
+        }
+    }
+}
+
 pub struct Settings {
     path: PathBuf,
     /// The settings as the file has them.
@@ -128,6 +171,11 @@ pub struct Settings {
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
     list_buttons: [Rc<Cell<Bounds<Pixels>>>; 4],
+    /// How far down the page is, and where each of its boxes lies in it.
+    scroll: ScrollHandle,
+    /// The section last clicked in the sidebar, until the page is scrolled by hand: the
+    /// one the sidebar marks, even where the page ends before it reaches the top.
+    picked: Option<Section>,
     /// Whether Windows starts the viewer as the user signs in, as Windows' own list of
     /// what it starts had it when the settings were last shown. Not in the settings file.
     startup: bool,
@@ -171,6 +219,8 @@ impl Settings {
             .into_iter()
             .find_map(|(name, list)| crate::shown(name).then_some(list)),
             list_buttons: Default::default(),
+            scroll: ScrollHandle::new(),
+            picked: None,
             startup: system::starts_with_windows(),
             problem: None,
             _devices: Task::ready(()),
@@ -245,6 +295,72 @@ impl Settings {
             None => {}
         }
         cx.notify();
+    }
+
+    /// Brings a section to the top of the page, at once, or as near the top as the page's
+    /// end lets it come. The first goes to the very top, which shows what is wrong too.
+    fn go_to(&mut self, section: Section, cx: &mut Context<Self>) {
+        // A list that is down hangs from where its button was.
+        self.listing = None;
+        self.picked = Some(section);
+        self.scroll.scroll_to_top_of_item(match section {
+            Section::Capture => 0,
+            section => BOXES_BEFORE + section as usize,
+        });
+        cx.notify();
+    }
+
+    /// The section the sidebar marks: the one clicked, and once the page has been
+    /// scrolled by hand the one it is at.
+    fn at(&self) -> Section {
+        if let Some(picked) = self.picked {
+            return picked;
+        }
+        let page = self.scroll.bounds();
+        let tops: Vec<f32> = (0..SECTIONS.len())
+            .filter_map(|section| self.scroll.bounds_for_item(BOXES_BEFORE + section))
+            .map(|placed| f32::from(placed.top() - page.top()))
+            .collect();
+        SECTIONS[section_at(
+            &tops,
+            f32::from(-self.scroll.offset().y),
+            f32::from(self.scroll.max_offset().y),
+            f32::from(page.size.height),
+        )]
+    }
+
+    /// The sections by name, down the window's left: a click brings the page to one.
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let at = self.at();
+        div()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .px_3()
+            .pt_6()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_r_1()
+            .border_color(theme::border())
+            .children(SECTIONS.into_iter().map(|section| {
+                let here = section == at;
+                div()
+                    .id(("section", section as usize))
+                    .flex_none()
+                    .h(px(32.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_sm()
+                    .text_color(if here { theme::text() } else { theme::muted() })
+                    .when(here, |line| line.bg(theme::raised()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_to(section, cx)))
+                    .child(section.title())
+            }))
     }
 
     /// The settings as the file has them.
@@ -951,7 +1067,6 @@ impl Render for Settings {
         div()
             .size_full()
             .flex()
-            .flex_col()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if let Some(slider) = this.sliding {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -971,177 +1086,162 @@ impl Render for Settings {
                     }
                 }),
             )
+            .child(self.sidebar(cx))
             .child(
                 div()
                     .id("settings")
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     // A list that is down hangs from where its button was: it is closed
-                    // when the page moves under it.
+                    // when the page moves under it. The sidebar goes back to marking the
+                    // section the page is at.
                     .on_scroll(cx.listener(|this, _, _, cx| {
-                        if this.listing.take().is_some() {
-                            cx.notify();
-                        }
+                        this.listing = None;
+                        this.picked = None;
+                        cx.notify();
                     }))
+                    // ⚠️ The sidebar goes to a section by its place among these boxes:
+                    // what is wrong first (`BOXES_BEFORE`), there even when nothing is,
+                    // then a box a section in `SECTIONS`' order.
                     .child(
                         div()
                             .mx_auto()
                             .w_full()
                             .max_w(px(PAGE_WIDTH))
-                            .p_6()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .when_some(self.unreadable.clone(), |page, problem| {
-                                page.child(
-                                div()
-                                    .p_3()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(theme::problem())
-                                    .text_sm()
-                                    .child(format!(
-                                        "The settings file could not be read, so nothing here can \
+                            .px_6()
+                            .pt_2()
+                            .when_some(self.unreadable.clone(), |top, problem| {
+                                top.child(warning(format!(
+                                    "The settings file could not be read, so nothing here can \
                                      be saved until it is fixed or removed. {problem}"
-                                    )),
-                            )
+                                )))
                             })
-                            .when_some(self.problem.clone(), |page, problem| {
-                                page.child(
-                                    div()
-                                        .p_3()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme::problem())
-                                        .text_sm()
-                                        .child(problem),
-                                )
-                            })
-                            .child(
-                                // What holds for clips and recordings alike.
-                                section("Capture")
-                                    .child(self.target_row(cx))
-                                    .child(self.monitor_row(cx))
-                                    .child(row(
-                                        "Automatically switch game",
-                                        "Switch to the new game if you open one. When off, this \
+                            .when_some(self.problem.clone(), |top, problem| {
+                                top.child(warning(problem))
+                            }),
+                    )
+                    .child(placed(
+                        // What holds for clips and recordings alike.
+                        section(Section::Capture)
+                            .child(self.target_row(cx))
+                            .child(self.monitor_row(cx))
+                            .child(row(
+                                "Automatically switch game",
+                                "Switch to the new game if you open one. When off, this \
                                          will keep capturing the original game",
-                                        toggle("switch-game", switch).on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.change(cx, |draft| {
-                                                    draft.recording.switch =
-                                                        !draft.recording.switch;
-                                                });
-                                            },
-                                        )),
-                                    ))
-                                    .child(self.folder_row(cx)),
-                            )
-                            .child(
-                                section("Clips")
-                                    .child(self.hotkey_row(Key::Clip, cx))
-                                    .child(self.length_row(cx)),
-                            )
-                            .child(
-                                section("Recording")
-                                    .child(self.hotkey_row(Key::Record, cx))
-                                    .child(row(
-                                        "Automatic recording",
-                                        "Automatically start recording every game session",
-                                        toggle("auto-record", auto).on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.change(cx, |draft| {
-                                                    draft.recording.auto = !draft.recording.auto;
-                                                });
-                                            },
-                                        )),
-                                    )),
-                            )
-                            .child(
-                                section("Video")
-                                    .child(self.resolution_row(cx))
-                                    .child(self.frame_rate_row(cx))
-                                    .child(self.quality_row(cx))
-                                    .child(self.codec_row(cx)),
-                            )
-                            .child(
-                                section("Audio")
-                                    .child(self.pc_audio_row(cx))
-                                    .child(self.device_row(Kind::Output, cx))
-                                    .child(row(
-                                        "Microphone",
-                                        "",
-                                        toggle("mic", mic).on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.change(cx, |draft| {
-                                                    draft.audio.mic = !draft.audio.mic
-                                                });
-                                            },
-                                        )),
-                                    ))
-                                    .child(self.device_row(Kind::Input, cx))
-                                    .child(self.mic_level_row(cx)),
-                            )
-                            .child(
-                                section("Sounds")
-                                    .child(self.sound_row(
-                                        "Clip saved",
-                                        sounds.clip_saved,
-                                        |sounds| sounds.clip_saved = !sounds.clip_saved,
-                                        cx,
-                                    ))
-                                    .child(self.sound_row(
-                                        "Recording started",
-                                        sounds.recording_started,
-                                        |sounds| {
-                                            sounds.recording_started = !sounds.recording_started;
-                                        },
-                                        cx,
-                                    ))
-                                    .child(self.sound_row(
-                                        "Automatic recording started",
-                                        sounds.auto_recording_started,
-                                        |sounds| {
-                                            sounds.auto_recording_started =
-                                                !sounds.auto_recording_started;
-                                        },
-                                        cx,
-                                    ))
-                                    .child(self.sound_row(
-                                        "Recording ended",
-                                        sounds.recording_ended,
-                                        |sounds| sounds.recording_ended = !sounds.recording_ended,
-                                        cx,
-                                    ))
-                                    .child(self.sound_volume_row(cx)),
-                            )
-                            .child(
-                                section("Excluded")
-                                    .child(self.exclude_row(cx))
-                                    .children(excluded),
-                            )
-                            .child(
-                                section("System")
-                                    .child(self.startup_row(cx))
-                                    .child(self.system_row(
-                                        "Start Minimized",
-                                        "Start in the background without opening the window \
+                                toggle("switch-game", switch).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.change(cx, |draft| {
+                                            draft.recording.switch = !draft.recording.switch;
+                                        });
+                                    },
+                                )),
+                            ))
+                            .child(self.folder_row(cx)),
+                    ))
+                    .child(placed(
+                        section(Section::Clips)
+                            .child(self.hotkey_row(Key::Clip, cx))
+                            .child(self.length_row(cx)),
+                    ))
+                    .child(placed(
+                        section(Section::Recording)
+                            .child(self.hotkey_row(Key::Record, cx))
+                            .child(row(
+                                "Automatic recording",
+                                "Automatically start recording every game session",
+                                toggle("auto-record", auto).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.change(cx, |draft| {
+                                            draft.recording.auto = !draft.recording.auto;
+                                        });
+                                    },
+                                )),
+                            )),
+                    ))
+                    .child(placed(
+                        section(Section::Video)
+                            .child(self.resolution_row(cx))
+                            .child(self.frame_rate_row(cx))
+                            .child(self.quality_row(cx))
+                            .child(self.codec_row(cx)),
+                    ))
+                    .child(placed(
+                        section(Section::Audio)
+                            .child(self.pc_audio_row(cx))
+                            .child(self.device_row(Kind::Output, cx))
+                            .child(row(
+                                "Microphone",
+                                "",
+                                toggle("mic", mic).on_click(cx.listener(|this, _, _, cx| {
+                                    this.change(cx, |draft| draft.audio.mic = !draft.audio.mic);
+                                })),
+                            ))
+                            .child(self.device_row(Kind::Input, cx))
+                            .child(self.mic_level_row(cx)),
+                    ))
+                    .child(placed(
+                        section(Section::Sounds)
+                            .child(self.sound_row(
+                                "Clip saved",
+                                sounds.clip_saved,
+                                |sounds| sounds.clip_saved = !sounds.clip_saved,
+                                cx,
+                            ))
+                            .child(self.sound_row(
+                                "Recording started",
+                                sounds.recording_started,
+                                |sounds| {
+                                    sounds.recording_started = !sounds.recording_started;
+                                },
+                                cx,
+                            ))
+                            .child(self.sound_row(
+                                "Automatic recording started",
+                                sounds.auto_recording_started,
+                                |sounds| {
+                                    sounds.auto_recording_started = !sounds.auto_recording_started;
+                                },
+                                cx,
+                            ))
+                            .child(self.sound_row(
+                                "Recording ended",
+                                sounds.recording_ended,
+                                |sounds| sounds.recording_ended = !sounds.recording_ended,
+                                cx,
+                            ))
+                            .child(self.sound_volume_row(cx)),
+                    ))
+                    .child(placed(
+                        section(Section::Excluded)
+                            .child(self.exclude_row(cx))
+                            .children(excluded),
+                    ))
+                    .child(placed(
+                        section(Section::System)
+                            .child(self.startup_row(cx))
+                            .child(self.system_row(
+                                "Start Minimized",
+                                "Start in the background without opening the window \
                                          when your computer starts",
-                                        system.start_minimized,
-                                        |system| system.start_minimized = !system.start_minimized,
-                                        cx,
-                                    ))
-                                    .child(self.system_row(
-                                        "Quit on Close",
-                                        "Quit Replay when you close the window instead of \
+                                system.start_minimized,
+                                |system| system.start_minimized = !system.start_minimized,
+                                cx,
+                            ))
+                            .child(self.system_row(
+                                "Quit on Close",
+                                "Quit Replay when you close the window instead of \
                                          keeping it running in the system tray",
-                                        system.quit_on_close,
-                                        |system| system.quit_on_close = !system.quit_on_close,
-                                        cx,
-                                    )),
-                            ),
-                    ),
+                                system.quit_on_close,
+                                |system| system.quit_on_close = !system.quit_on_close,
+                                cx,
+                            )),
+                    ))
+                    // The page's foot: the air under the last section.
+                    .child(div().h_6()),
             )
     }
 }
@@ -1230,8 +1330,48 @@ fn excluded_row(place: usize, game: &str, cx: &mut Context<Settings>) -> gpui::D
         )
 }
 
+/// Which section the page is at: scrolled `down` of the `most` it can go, in a window
+/// `tall`, with the sections' boxes starting at `tops` down the page. It is the last
+/// section begun above a line that goes down the window as the page goes down, from the
+/// window's top at the page's top to its foot at the page's end, so that every section
+/// has its turn, the ones the page ends too soon to bring to the top among them. The
+/// first where nothing is known yet, or the whole page shows.
+fn section_at(tops: &[f32], down: f32, most: f32, tall: f32) -> usize {
+    if most <= 0. {
+        return 0;
+    }
+    let line = down + tall * (down / most).clamp(0., 1.);
+    tops.iter().rposition(|top| *top <= line).unwrap_or(0)
+}
+
+/// Something wrong, said at the top of the page.
+fn warning(what: impl Into<SharedString>) -> gpui::Div {
+    div().pt_4().child(
+        div()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::problem())
+            .text_sm()
+            .child(what.into()),
+    )
+}
+
+/// A section in its place down the page: in the middle, no wider than the page, with the
+/// air over it inside its own box, so that brought to the window's top it keeps that air.
+fn placed(section: gpui::Div) -> gpui::Div {
+    div()
+        .mx_auto()
+        .w_full()
+        .max_w(px(PAGE_WIDTH))
+        .px_6()
+        .pt_4()
+        .child(section)
+}
+
 /// A titled block of settings.
-fn section(title: &'static str) -> gpui::Div {
+fn section(which: Section) -> gpui::Div {
+    let title = which.title();
     div()
         .p_4()
         .flex()
@@ -1311,6 +1451,47 @@ mod tests {
         assert!(hotkey_from(false, false, false, false, "backspace").is_none());
         assert!(hotkey_from(true, false, false, false, "control").is_none());
         assert!(hotkey_from(false, false, false, false, "").is_none());
+    }
+
+    #[test]
+    fn the_sidebar_lists_the_sections_in_the_page_s_order() {
+        // A section is gone to by its number, so the list must count as the sections do.
+        for (place, section) in SECTIONS.into_iter().enumerate() {
+            assert_eq!(section as usize, place, "{section:?}");
+        }
+        assert_eq!(SECTIONS[0], Section::Capture);
+        assert_eq!(Section::System.title(), "System");
+    }
+
+    #[test]
+    fn every_section_has_its_turn_as_the_page_goes_down() {
+        // A page 2000 tall in a window 700 tall: the last three sections start further
+        // down than the page can go, and are never at the window's top.
+        let tops = [8., 250., 450., 700., 1000., 1300., 1600., 1750.];
+        let (most, tall) = (1300., 700.);
+        assert_eq!(section_at(&tops, 0., most, tall), 0);
+        assert_eq!(section_at(&tops, 249., most, tall), 1);
+        assert_eq!(section_at(&tops, most, most, tall), 7);
+        let mut seen = vec![0];
+        for down in 0..=1300 {
+            let at = section_at(&tops, down as f32, most, tall);
+            let last = *seen.last().unwrap();
+            assert!(at == last || at == last + 1, "{last} then {at} at {down}");
+            if at != last {
+                seen.push(at);
+            }
+        }
+        assert_eq!(seen, (0..tops.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_page_not_measured_or_all_in_view_is_at_its_first_section() {
+        assert_eq!(section_at(&[], 0., 0., 0.), 0);
+        assert_eq!(section_at(&[], 300., 1300., 700.), 0);
+        // The whole page shows: there is nowhere to go.
+        assert_eq!(section_at(&[8., 250., 450.], 0., 0., 900.), 0);
+        // Scrolled past the end for a moment, as a window made taller leaves it.
+        assert_eq!(section_at(&[8., 250., 450.], 400., 300., 500.), 2);
     }
 
     #[test]
