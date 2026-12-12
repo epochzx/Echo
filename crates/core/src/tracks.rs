@@ -8,6 +8,16 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
+/// The sound tracks of a clip recorded with the PC's sound and the microphone both on,
+/// counted from 0 in the order the recorder writes them: both together, which is the one
+/// that plays, then each alone. The viewer picks among them by these.
+pub const MIX: usize = 0;
+pub const PC: usize = 1;
+pub const MIC: usize = 2;
+/// How many sound tracks such a clip has. One recorded with either off has one track, of
+/// whichever was on.
+pub const APART: usize = 3;
+
 /// As `play_first_sound_track_only`, of a file just written: it is whole and plays
 /// either way, so a failure is said and is not a failure of whatever wrote the file.
 pub fn settle(path: &Path) {

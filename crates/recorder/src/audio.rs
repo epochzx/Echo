@@ -109,6 +109,8 @@ impl Audio {
                     "pc audio and microphone, mixed and on their own tracks"
                 },
                 vec![pc(), mic()],
+                // In the order `echo_core::tracks` names (`MIX`, `PC`, `MIC`), which is
+                // what the viewer picks among them by.
                 vec![
                     (Recipe::Mix, FULL_BITRATE),
                     (Recipe::Only(0), FULL_BITRATE),

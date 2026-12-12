@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use echo_core::library::{ClipFile, Library};
 use echo_core::mp4::Muted;
+use echo_core::tracks;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -90,9 +91,9 @@ enum Heard {
 /// the microphone alone. Nothing is mixed here.
 fn heard(game: bool, mic: bool) -> Heard {
     match (game, mic) {
-        (true, true) => Heard::Track(0),
-        (true, false) => Heard::Track(1),
-        (false, true) => Heard::Track(2),
+        (true, true) => Heard::Track(tracks::MIX),
+        (true, false) => Heard::Track(tracks::PC),
+        (false, true) => Heard::Track(tracks::MIC),
         (false, false) => Heard::Nothing,
     }
 }
@@ -101,7 +102,7 @@ fn heard(game: bool, mic: bool) -> Heard {
 /// holds the game's sound and the microphone apart: three sound tracks. A clip recorded
 /// with either one off has one track, of whichever was on.
 fn holds_both_apart(tracks: &[(bool, bool)]) -> bool {
-    tracks.iter().filter(|(sound, _)| *sound).count() == 3
+    tracks.iter().filter(|(sound, _)| *sound).count() == echo_core::tracks::APART
 }
 
 /// What the player tells the window.
