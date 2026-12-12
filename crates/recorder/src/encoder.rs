@@ -495,6 +495,7 @@ mod tests {
 
     use super::*;
     use crate::clock::SECOND;
+    use crate::com::start_media_foundation;
 
     const FPS: u32 = 60;
     const SLOT: i64 = SECOND / FPS as i64;
@@ -565,8 +566,7 @@ mod tests {
     #[test]
     #[ignore = "starts the GPU's encoder"]
     fn only_the_cards_own_encoder_is_found() {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let gpu = Gpu::new().unwrap();
         let none = LUID {
             LowPart: 0,
@@ -581,8 +581,7 @@ mod tests {
     /// Gives the GPU's encoder a blank frame for each of `slots` and says which came out
     /// as keyframes, and how many frames came out.
     fn encoded(slots: &[i64], codec: Codec) -> (Vec<i64>, usize) {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let settings = EncoderSettings {
             width: 1280,
             height: 720,

@@ -449,12 +449,11 @@ fn length_in_words(ticks: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Media::MediaFoundation::{
-        MF_VERSION, MFCreateMemoryBuffer, MFCreateSample, MFSTARTUP_FULL, MFStartup,
-    };
+    use windows::Win32::Media::MediaFoundation::{MFCreateMemoryBuffer, MFCreateSample};
 
     use super::*;
     use crate::aac::Aac;
+    use crate::com::start_media_foundation;
 
     #[test]
     fn lengths_are_told_in_hours_minutes_and_seconds() {
@@ -494,8 +493,7 @@ mod tests {
     #[ignore = "writes a large file to ECHO_TEST_FOLDER, or the temporary folder"]
     fn a_long_session_is_a_file_the_viewer_reads() {
         const FRAMES: i64 = 4000;
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let gigabytes: f64 = std::env::var("ECHO_TEST_GB")
             .ok()
             .and_then(|size| size.parse().ok())
@@ -597,8 +595,7 @@ mod tests {
     /// How long a file of 200 frames of picture and sound comes out, in frames, started
     /// with `from`: every picture a keyframe, so only `from` decides where it starts.
     fn frames_kept(name: &str, from: Option<i64>) -> f64 {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let path = scratch(name);
         let _ = std::fs::remove_file(&path);
         let kind = || Aac::new(192_000).unwrap().stream().unwrap();
@@ -650,8 +647,7 @@ mod tests {
     fn a_sound_track_that_stops_does_not_hold_the_file_up() {
         const FRAMES: i64 = 2000;
         const BYTES: u32 = 100_000;
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let path = scratch("echo-starved-test.mp4");
         let partial = path.with_extension("mp4.partial");
         let _ = std::fs::remove_file(&path);

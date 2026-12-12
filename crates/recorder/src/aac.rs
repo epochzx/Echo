@@ -182,7 +182,7 @@ mod tests {
     use super::*;
     use crate::buffer::Frame;
     use crate::clip::{Stream, write_mp4};
-    use crate::com::{Agile, enter_apartment};
+    use crate::com::{Agile, start_media_foundation};
 
     /// Writes two seconds of silence with one click in it, for measuring where a decoder
     /// puts the click: `ffmpeg -i <file> -f s16le -` and find the loudest sample. It should
@@ -191,8 +191,7 @@ mod tests {
     #[ignore = "writes a file for ffmpeg to measure the encoder's delay"]
     fn a_click_comes_back_where_it_went_in() {
         const CLICK: usize = 48_000;
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let mut encoder = Aac::new(192_000).unwrap();
         let mut frames = Vec::new();
         for block in 0..100 {

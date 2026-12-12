@@ -422,6 +422,39 @@ mod tests {
 
     use super::*;
 
+    /// The clip named by `ECHO_TEST_CLIP`, open at `volume` with no window on screen, and
+    /// what the engine reports of it from then on.
+    fn opened(volume: f64) -> (PathBuf, Video, mpsc::UnboundedReceiver<Happened>) {
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (events, happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, volume, events).unwrap();
+        (clip, video, happened)
+    }
+
+    /// Everything the engine reports until `wanted`, or in the time given.
+    fn reported(
+        happened: &mut mpsc::UnboundedReceiver<Happened>,
+        wanted: Option<Happened>,
+        at_most: Duration,
+    ) -> Vec<Happened> {
+        let (since, mut seen) = (Instant::now(), Vec::new());
+        while since.elapsed() < at_most {
+            match happened.try_recv() {
+                Ok(event) => {
+                    seen.push(event);
+                    if Some(event) == wanted {
+                        break;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        seen
+    }
+
     #[test]
     fn a_hole_is_cut_where_it_lies_over_the_picture() {
         // The picture at 100, 50 in the window, 800 wide and 450 high.
@@ -451,28 +484,8 @@ mod tests {
     #[test]
     #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn changing_the_sound_track_leaves_play_where_it_was() {
-        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let (events, mut happened) = mpsc::unbounded();
-        let video = Video::open(HWND_MESSAGE, &clip, true, 1., events).unwrap();
-        // Everything the engine reports in the next while, and whether `wanted` was in it.
-        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
-            let (since, mut seen) = (Instant::now(), Vec::new());
-            while since.elapsed() < at_most {
-                match happened.try_recv() {
-                    Ok(event) => {
-                        seen.push(event);
-                        if Some(event) == wanted {
-                            break;
-                        }
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            seen
-        };
+        let (clip, video, mut happened) = opened(1.);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
         let sound_on = |video: &Video| -> Vec<bool> {
             let sound = video.tracks().into_iter().filter(|(sound, _)| *sound);
             sound.map(|(_, on)| on).collect()
@@ -624,27 +637,8 @@ mod tests {
     #[test]
     #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn changing_the_volume_moves_nothing_and_outlasts_a_change_of_track() {
-        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let (events, mut happened) = mpsc::unbounded();
-        let video = Video::open(HWND_MESSAGE, &clip, true, 0.25, events).unwrap();
-        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
-            let (since, mut seen) = (Instant::now(), Vec::new());
-            while since.elapsed() < at_most {
-                match happened.try_recv() {
-                    Ok(event) => {
-                        seen.push(event);
-                        if Some(event) == wanted {
-                            break;
-                        }
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            seen
-        };
+        let (_, video, mut happened) = opened(0.25);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
         let level = |video: &Video| unsafe { video.engine.GetVolume() };
         let muted = |video: &Video| unsafe { video.engine.GetMuted().as_bool() };
         let settle = Duration::from_millis(500);
@@ -741,28 +735,8 @@ mod tests {
     #[test]
     #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn moving_play_while_it_plays_leaves_it_playing() {
-        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let (events, mut happened) = mpsc::unbounded();
-        let video = Video::open(HWND_MESSAGE, &clip, true, 1., events).unwrap();
-        // Everything the engine reports until `wanted`, or in the time given.
-        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
-            let (since, mut seen) = (Instant::now(), Vec::new());
-            while since.elapsed() < at_most {
-                match happened.try_recv() {
-                    Ok(event) => {
-                        seen.push(event);
-                        if Some(event) == wanted {
-                            break;
-                        }
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-            seen
-        };
+        let (_, video, mut happened) = opened(1.);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
         // Whether the engine's last word on it is that the clip plays: the player shows
         // and follows play by that.
         let left_playing = |reported: &[Happened]| {

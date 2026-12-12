@@ -17,3 +17,12 @@ pub fn enter_apartment() {
     // ourselves cannot happen.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
+
+/// Readies a test's thread for Media Foundation, as the recorder readies its own when
+/// it starts.
+#[cfg(test)]
+pub fn start_media_foundation() {
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
+    enter_apartment();
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+}

@@ -487,7 +487,6 @@ mod tests {
         CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
         IDXGIAdapter3, IDXGIFactory1,
     };
-    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
@@ -498,6 +497,7 @@ mod tests {
     use windows::core::{BOOL, Interface};
 
     use super::*;
+    use crate::com::start_media_foundation;
 
     /// Windows' `PROCESS_MEMORY_COUNTERS_EX`, which the bindings keep behind a feature
     /// nothing else here needs.
@@ -550,8 +550,7 @@ mod tests {
     #[test]
     #[ignore = "starts the GPU's encoder and gives it nothing"]
     fn an_encoder_given_nothing_stops() {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let settings = EncoderSettings {
             width: 1280,
             height: 720,
@@ -600,8 +599,7 @@ mod tests {
     #[test]
     #[ignore = "starts recording the PC's sound, not the microphone, and stops at once"]
     fn a_recording_that_fails_to_start_leaves_nothing_running() {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let audio = Audio {
             pc: PcAudio::All,
             mic: false,
@@ -625,8 +623,7 @@ mod tests {
     #[ignore = "records the main display and the PC's sound, not the microphone, to a file \
                 in ECHO_TEST_FOLDER, or the temporary folder, for a quarter of a minute"]
     fn a_session_is_written_to_a_file_while_clips_are_still_kept() {
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let capture = Capture {
             target: ClipTarget::Desktop,
             // Short, so that a clip can start after the file does.
@@ -716,8 +713,7 @@ mod tests {
     fn a_file_held_off_starts_when_its_time_is_up() {
         const HOLD: Duration = Duration::from_millis(700);
         const ASKED: Duration = Duration::from_secs(3);
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let capture = Capture {
             target: ClipTarget::Desktop,
             ..Capture::default()
@@ -758,8 +754,7 @@ mod tests {
     fn a_stopped_recording_gives_its_memory_back() {
         const WARM_UP: usize = 2;
         const RECORDINGS: usize = 8;
-        enter_apartment();
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        start_media_foundation();
         let adapter: IDXGIAdapter3 = unsafe {
             CreateDXGIFactory1::<IDXGIFactory1>()
                 .unwrap()
