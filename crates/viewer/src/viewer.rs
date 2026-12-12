@@ -17,7 +17,7 @@ use replay_core::mp4::Muted;
 
 use crate::gallery::{Gallery, Open};
 use crate::player::Player;
-use crate::settings::{ArtKeyChanged, Saved, Settings, hotkey_cap};
+use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
 use crate::{art, format, link, logo, player, theme};
 
@@ -66,7 +66,6 @@ pub struct Viewer {
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
-    _keyed: Subscription,
     _opened: Subscription,
     _player: Option<Subscription>,
 }
@@ -93,10 +92,6 @@ impl Viewer {
             this.gallery
                 .update(cx, |gallery, cx| gallery.set_library(library, cx));
             cx.notify();
-        });
-        // A key just given may find art for the game being played now.
-        let keyed = cx.subscribe(&settings, |this: &mut Self, _, _: &ArtKeyChanged, cx| {
-            this.find_art_again(cx);
         });
         let looking = cx.spawn(async move |this, cx| {
             let mut looks = 0u32;
@@ -128,7 +123,6 @@ impl Viewer {
             _looking: looking,
             _switched: Task::ready(()),
             _saved: saved,
-            _keyed: keyed,
             _opened: opened,
             _player: None,
         };
@@ -241,19 +235,10 @@ impl Viewer {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.art = art.map(Arc::new);
-                    // The settings page says whether the key was turned away.
-                    this.settings.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 });
             }),
         };
-    }
-
-    /// Looks for the art again, for a key that has been given or taken away.
-    fn find_art_again(&mut self, cx: &mut Context<Self>) {
-        self.art_of = None;
-        self.find_art(cx);
-        cx.notify();
     }
 
     /// Drops the list of open games down from the top bar, or closes it.

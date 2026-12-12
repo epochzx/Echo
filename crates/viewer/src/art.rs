@@ -1,15 +1,14 @@
-//! Where the art behind a game's name comes from. In order: a picture kept for the game
-//! in the art folder (the user's own, or one fetched before), Steam's wide picture of the
-//! game on this PC, and, for a game with neither, a picture looked up on SteamGridDB and
-//! kept in the art folder from then on.
+//! Where the art behind a game's name comes from: Steam's wide picture of the game on
+//! this PC, or, for a game Steam has none of, a picture looked up on SteamGridDB and kept
+//! on disk from then on.
 //!
 //! ⚠️ The lookup is the one thing in this app that goes online. It happens only with a
-//! key the user has given, once for each game, and sends SteamGridDB the game's title.
+//! key the user has put in a file, once for each game, and sends SteamGridDB the game's
+//! title.
 
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -24,7 +23,7 @@ use crate::web::{self, Answer};
 
 /// SteamGridDB's API. The key is sent here and nowhere else.
 const API: &str = "https://www.steamgriddb.com/api/v2";
-/// The kinds of picture file the art folder is looked in for.
+/// The kinds of picture file that can be read, by the end of their names.
 const KINDS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 /// The most a list of games or pictures, and a picture, may weigh.
 const MOST_LIST: usize = 4 * 1024 * 1024;
@@ -34,16 +33,8 @@ const WIDEST: u32 = 1920;
 /// How many of a game's pictures are tried before giving up on it for now.
 const TRIES: usize = 3;
 
-/// SteamGridDB turned the key away the last time it was asked with it.
-static REFUSED: AtomicBool = AtomicBool::new(false);
 /// One game is looked up at a time, so that no two write the same picture at once.
 static LOOKING: Mutex<()> = Mutex::new(());
-
-/// Whether SteamGridDB turned the key away the last time it was asked. The settings page
-/// says so, since a game with no art looks the same as a game not looked up.
-pub fn key_refused() -> bool {
-    REFUSED.load(Ordering::Relaxed)
-}
 
 /// The folder of this app's own files, beside the settings file.
 fn home() -> PathBuf {
@@ -51,62 +42,51 @@ fn home() -> PathBuf {
     settings.parent().map(Path::to_owned).unwrap_or(settings)
 }
 
-/// The art folder: a picture here named after a game is that game's art.
+/// The folder fetched pictures are kept in, each named after its game.
 pub fn folder() -> PathBuf {
     home().join("Art")
 }
 
-/// The file holding the user's SteamGridDB key. It is kept apart from the settings file,
-/// which the recorder copies into a note any program can read.
+/// The file the user puts their SteamGridDB key in, the key and nothing else. It is kept
+/// apart from the settings file, which the recorder copies into a note any program can
+/// read. ⚠️ The app only ever reads it: there is nowhere in the window to give the key.
 fn key_file() -> PathBuf {
     home().join("steamgriddb.key")
 }
 
-/// The key the user has given, if there is one.
+/// The key the user has put in the key file, if there is one.
 pub fn key() -> Option<String> {
-    let kept = fs::read_to_string(key_file()).ok()?;
-    let key = kept.trim();
-    looks_like_a_key(key).then(|| key.to_owned())
+    key_in(&fs::read(key_file()).ok()?)
 }
 
-/// Keeps `text` as the key. Refused if it does not look like one.
-pub fn keep_key(text: &str) -> io::Result<()> {
-    let key = text.trim();
-    if !looks_like_a_key(key) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "that is not a SteamGridDB key",
-        ));
-    }
-    let file = key_file();
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    fs::write(file, key)?;
-    REFUSED.store(false, Ordering::Relaxed);
-    Ok(())
-}
-
-/// Forgets the key. No key to forget is not an error.
-pub fn forget_key() -> io::Result<()> {
-    REFUSED.store(false, Ordering::Relaxed);
-    match fs::remove_file(key_file()) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-/// Whether `text` could be a key: one run of letters and digits of a sensible length, so
-/// that whatever else was on the clipboard is never kept or sent.
-fn looks_like_a_key(text: &str) -> bool {
-    (16..=128).contains(&text.len()) && text.chars().all(|c| c.is_ascii_alphanumeric())
+/// The key in a file made by hand, however it was saved: as UTF-8 or as the UTF-16 an
+/// older PowerShell writes, with or without a mark at its start, and with whatever blank
+/// space or line ends around it. `None` unless what is left is one run of 16 to 128
+/// letters and digits, so that nothing else put in the file by mistake is ever sent.
+fn key_in(file: &[u8]) -> Option<String> {
+    let text = match file {
+        [0xFF, 0xFE, rest @ ..] => {
+            let units: Vec<u16> = rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            String::from_utf16(&units).ok()?
+        }
+        _ => String::from_utf8(file.to_vec()).ok()?,
+    };
+    let key = text.trim_start_matches('\u{feff}').trim();
+    let plain = (16..=128).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric());
+    plain.then(|| key.to_owned())
 }
 
 /// The file to make the art for `game` from, or `None` if there is no art of it. `steam`
-/// is Steam's picture of the game, empty if it has none; `folder` is the art folder.
+/// is Steam's picture of the game, empty if it has none; `folder` is where fetched
+/// pictures are kept.
 ///
-/// With a `key`, a game with no picture is looked up on SteamGridDB, which can take a
-/// while: call this off the window's thread.
+/// With a `key`, a game Steam has no picture of is looked up on SteamGridDB, which can
+/// take a while: call this off the window's thread.
 pub fn find(game: &str, steam: &str, folder: &Path, key: Option<&str>) -> Option<PathBuf> {
     find_with(game, steam, folder, key, web::get)
 }
@@ -119,25 +99,21 @@ fn find_with(
     key: Option<&str>,
     fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
 ) -> Option<PathBuf> {
-    let name = folder_name(game);
-    // A picture kept for the game, the user's own or one fetched before, comes first.
-    let kept = || {
-        KINDS
-            .iter()
-            .map(|kind| folder.join(format!("{name}.{kind}")))
-            .find(|file| file.is_file())
-    };
-    if let Some(kept) = kept() {
-        return Some(kept);
-    }
+    // Steam's own comes first, so that a game Steam gains a picture of shows that one.
     if !steam.is_empty() {
         return Some(PathBuf::from(steam));
+    }
+    let name = folder_name(game);
+    // Fetched before.
+    let file = folder.join(format!("{name}.jpg"));
+    if file.is_file() {
+        return Some(file);
     }
     let key = key?;
     // Whoever was looking a game up first may have just kept this one's picture.
     let _looking = LOOKING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(kept) = kept() {
-        return Some(kept);
+    if file.is_file() {
+        return Some(file);
     }
     // Looked up before, and SteamGridDB had nothing.
     let nothing = folder.join(format!("{name}.none"));
@@ -145,16 +121,13 @@ fn find_with(
         return None;
     }
     match look_up(game, key, fetch) {
-        Ok(Some(picture)) => {
-            let file = folder.join(format!("{name}.jpg"));
-            match keep(&picture, &file) {
-                Ok(()) => Some(file),
-                Err(e) => {
-                    eprintln!("art of {game} could not be kept: {e}");
-                    None
-                }
+        Ok(Some(picture)) => match keep(&picture, &file) {
+            Ok(()) => Some(file),
+            Err(e) => {
+                eprintln!("art of {game} could not be kept: {e}");
+                None
             }
-        }
+        },
         Ok(None) => {
             // Remembered, so the same game is not asked after again.
             let _ = fs::create_dir_all(folder).and_then(|()| fs::write(&nothing, ""));
@@ -175,11 +148,7 @@ fn look_up(
     key: &str,
     fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
 ) -> Result<Option<RgbImage>, String> {
-    let ask = |address: &str| {
-        let answer = fetch(address, Some(key), MOST_LIST)?;
-        REFUSED.store(matches!(answer.status, 401 | 403), Ordering::Relaxed);
-        listed(&answer)
-    };
+    let ask = |address: &str| listed(&fetch(address, Some(key), MOST_LIST)?);
     let games = ask(&format!(
         "{API}/search/autocomplete/{}",
         in_an_address(game)
@@ -385,18 +354,35 @@ mod tests {
     }
 
     #[test]
-    fn only_something_like_a_key_is_kept_as_one() {
-        assert!(looks_like_a_key(KEY));
+    fn the_key_is_read_from_a_file_however_it_was_saved() {
+        let key = Some(KEY.to_owned());
+        assert_eq!(key_in(KEY.as_bytes()), key);
+        // A line end, blank space, and the mark Notepad can put at the start.
+        assert_eq!(key_in(format!("  {KEY}\r\n").as_bytes()), key);
+        assert_eq!(key_in(format!("\u{feff}{KEY}\n").as_bytes()), key);
+        // The UTF-16 an older PowerShell writes with `>`.
+        let wide: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(
+                format!("{KEY}\r\n")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        assert_eq!(key_in(&wide), key);
         for other in [
             "",
             "short",
             "0123456789abcdef 0123456789abcdef",
             "0123456789abcdef\n0123456789abcdef",
+            "key = 0123456789abcdef0123456789abcdef",
             "https://www.steamgriddb.com/profile/preferences",
             &"a".repeat(200),
         ] {
-            assert!(!looks_like_a_key(other), "{other}");
+            assert_eq!(key_in(other.as_bytes()), None, "{other}");
         }
+        assert_eq!(key_in(&[0xFF, 0xFE, 0x00]), None);
+        assert_eq!(key_in(&[0xC3, 0x28]), None);
     }
 
     #[test]
@@ -482,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_kept_for_the_game_comes_before_steams_and_nothing_is_asked() {
+    fn steams_picture_comes_first_and_nothing_is_asked_without_need() {
         let folder = scratch("art-kept");
         let never = |_: &str, _: Option<&str>, _: usize| -> Result<Answer, String> {
             panic!("nothing should be fetched")
@@ -497,14 +483,22 @@ mod tests {
             find_with("PUBG: BATTLEGROUNDS", "", &folder, None, never),
             None
         );
-        // The user's own, named as the game's folder of clips is.
+        // One fetched before, named as the game's folder of clips is, is used without a
+        // key, and Steam's is used before it once Steam has one.
         fs::create_dir_all(&folder).unwrap();
-        let own = folder.join("PUBG BATTLEGROUNDS.png");
-        fs::write(&own, "").unwrap();
+        let fetched = folder.join("PUBG BATTLEGROUNDS.jpg");
+        fs::write(&fetched, "").unwrap();
+        assert_eq!(
+            find_with("PUBG: BATTLEGROUNDS", "", &folder, None, never),
+            Some(fetched)
+        );
         assert_eq!(
             find_with("PUBG: BATTLEGROUNDS", steam, &folder, Some(KEY), never),
-            Some(own)
+            Some(PathBuf::from(steam))
         );
+        // Only a picture this app kept is looked for.
+        fs::write(folder.join("Mini Metro.png"), "").unwrap();
+        assert_eq!(find_with("Mini Metro", "", &folder, None, never), None);
         // A game marked as having none is not asked after again.
         fs::write(folder.join("Roblox.none"), "").unwrap();
         assert_eq!(find_with("Roblox", "", &folder, Some(KEY), never), None);
@@ -588,7 +582,7 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// Looks a game up on SteamGridDB for real, with the key the user has given, and
+    /// Looks a game up on SteamGridDB for real, with the key in the user's key file, and
     /// prints how it went. Nothing is kept, and the key is never printed:
     /// `REPLAY_TEST_GAME=<title> cargo test -p replay-viewer looks_a_game_up -- --ignored
     /// --nocapture`.
@@ -596,7 +590,7 @@ mod tests {
     #[ignore = "goes online with the user's key: needs REPLAY_TEST_GAME"]
     fn looks_a_game_up() {
         let game = std::env::var("REPLAY_TEST_GAME").expect("REPLAY_TEST_GAME");
-        let key = key().expect("a key given in the settings");
+        let key = key().expect("a key in the key file");
         let fetch = |address: &str, key: Option<&str>, most: usize| {
             let answer = web::get(address, key, most);
             match &answer {

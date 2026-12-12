@@ -16,7 +16,7 @@ use replay_core::hotkey::Hotkey;
 use replay_core::sound::{self, Devices, Kind};
 
 use crate::widgets::{button, choice, icon, key_cap, toggle};
-use crate::{art, format, link, theme};
+use crate::{format, link, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
 /// Lines in the picture.
@@ -123,12 +123,6 @@ pub struct Settings {
     list_buttons: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// Why the last change was not saved.
     problem: Option<SharedString>,
-    /// A SteamGridDB key has been given, for looking up art of games. The key itself is
-    /// never held here or shown.
-    art_key: bool,
-    /// Why the key or the art folder could not be dealt with. Apart from `problem`, so
-    /// that a key taken does not hide a change that was not saved.
-    art_problem: Option<SharedString>,
     _devices: Task<()>,
 }
 
@@ -136,11 +130,6 @@ pub struct Settings {
 pub struct Saved(pub Config);
 
 impl EventEmitter<Saved> for Settings {}
-
-/// A key for looking up art of games was given or taken away.
-pub struct ArtKeyChanged;
-
-impl EventEmitter<ArtKeyChanged> for Settings {}
 
 impl Settings {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -171,8 +160,6 @@ impl Settings {
             .find_map(|(name, list)| crate::shown(name).then_some(list)),
             list_buttons: Default::default(),
             problem: None,
-            art_key: art::key().is_some(),
-            art_problem: None,
             _devices: Task::ready(()),
         };
         settings.read_devices(cx);
@@ -302,101 +289,6 @@ impl Settings {
             }
         })
         .detach();
-    }
-
-    /// Takes what is on the clipboard as the SteamGridDB key. The page has nowhere to
-    /// type, and a key is copied from the site that gives it.
-    fn paste_art_key(&mut self, cx: &mut Context<Self>) {
-        let copied = cx
-            .read_from_clipboard()
-            .and_then(|copied| copied.text())
-            .unwrap_or_default();
-        match art::keep_key(&copied) {
-            Ok(()) => self.art_problem = None,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                self.art_problem = Some(
-                    "The clipboard does not hold a SteamGridDB key. Copy the key from \
-                     steamgriddb.com, under Preferences, then press Paste."
-                        .into(),
-                );
-            }
-            Err(e) => {
-                self.art_problem = Some(format!("The key could not be kept: {e}").into());
-            }
-        }
-        self.art_key_changed(cx);
-    }
-
-    fn forget_art_key(&mut self, cx: &mut Context<Self>) {
-        self.art_problem = art::forget_key()
-            .err()
-            .map(|e| format!("The key could not be removed: {e}").into());
-        self.art_key_changed(cx);
-    }
-
-    fn art_key_changed(&mut self, cx: &mut Context<Self>) {
-        self.art_key = art::key().is_some();
-        cx.emit(ArtKeyChanged);
-        cx.notify();
-    }
-
-    /// Opens the folder of the user's own art in Explorer, making it first.
-    fn open_art_folder(&mut self, cx: &mut Context<Self>) {
-        let folder = art::folder();
-        let opened = std::fs::create_dir_all(&folder).and_then(|()| {
-            std::process::Command::new("explorer.exe")
-                .arg(&folder)
-                .spawn()
-                .map(drop)
-        });
-        self.art_problem = opened
-            .err()
-            .map(|e| format!("{} could not be opened: {e}", folder.display()).into());
-        cx.notify();
-    }
-
-    fn art_key_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        row(
-            "SteamGridDB key",
-            "Looks up art for a game Steam has no picture of, once, by the game's name. \
-             Copy a key from steamgriddb.com, under Preferences, then press Paste.",
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(if !self.art_key {
-                            "Not set"
-                        } else if art::key_refused() {
-                            "Refused by SteamGridDB"
-                        } else {
-                            "Set"
-                        }),
-                )
-                .child(
-                    button("paste-art-key", "Paste", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.paste_art_key(cx))),
-                )
-                .when(self.art_key, |control| {
-                    control.child(
-                        button("forget-art-key", "Remove", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.forget_art_key(cx))),
-                    )
-                }),
-        )
-    }
-
-    fn own_art_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        row(
-            "Your own art",
-            "A picture in this folder named after the game, like Roblox.jpg, is used \
-             before any other",
-            button("art-folder", "Open folder", false)
-                .on_click(cx.listener(|this, _, _, cx| this.open_art_folder(cx))),
-        )
     }
 
     /// Sets a slider's setting from where the mouse is along it.
@@ -995,20 +887,17 @@ impl Render for Settings {
                                     )),
                             )
                             })
-                            .when_some(
-                                self.problem.clone().or_else(|| self.art_problem.clone()),
-                                |page, problem| {
-                                    page.child(
-                                        div()
-                                            .p_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(theme::problem())
-                                            .text_sm()
-                                            .child(problem),
-                                    )
-                                },
-                            )
+                            .when_some(self.problem.clone(), |page, problem| {
+                                page.child(
+                                    div()
+                                        .p_3()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::problem())
+                                        .text_sm()
+                                        .child(problem),
+                                )
+                            })
                             .child(
                                 section("Clips")
                                     .child(self.hotkey_row(Key::Clip, cx))
@@ -1080,11 +969,6 @@ impl Render for Settings {
                                         cx,
                                     ))
                                     .child(self.sound_volume_row(cx)),
-                            )
-                            .child(
-                                section("Game art")
-                                    .child(self.art_key_row(cx))
-                                    .child(self.own_art_row(cx)),
                             ),
                     ),
             )
