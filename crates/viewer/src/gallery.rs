@@ -1004,8 +1004,8 @@ impl Gallery {
     }
 }
 
-/// Windows' icons for a zipped folder, a folder and a bin.
-const COMPRESS: &str = "\u{f012}";
+/// Windows' icons for an arrow going into a box, a folder and a bin.
+const COMPRESS: &str = "\u{e944}";
 const FOLDER: &str = "\u{e838}";
 const DELETE: &str = "\u{e74d}";
 /// And for a filter, an order, a list that drops down and a tick.
