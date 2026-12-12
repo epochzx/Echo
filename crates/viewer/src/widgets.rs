@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClickEvent, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, canvas, div, prelude::*, px,
-    relative,
+    MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, canvas, deferred, div,
+    prelude::*, px, relative,
 };
 
 use crate::cursor::{self, Heading};
@@ -44,6 +44,78 @@ pub fn button(
         .cursor_pointer()
         .hover(move |style| style.bg(over).opacity(if strong { 0.9 } else { 1. }))
         .child(label.into())
+}
+
+/// Windows' warning sign, before what went wrong in a toast.
+const WARNING: &str = "\u{e7ba}";
+/// Windows' cross, on the button that dismisses a toast.
+const DISMISS: &str = "\u{e8bb}";
+/// How far over the bottom of what it is laid in a toast floats, and how wide it grows.
+const TOAST_LIFT: f32 = 16.;
+const TOAST_WIDTH: f32 = 640.;
+
+/// What went wrong, in a box floating over the bottom middle of what it is laid in, over
+/// everything else there, until its cross is pressed. The caller lays it in a box that is
+/// `relative`, and forgets the message in `dismissed`; a new one takes its place.
+pub fn toast(
+    message: SharedString,
+    dismissed: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    deferred(
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(TOAST_LIFT))
+            .px_4()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("toast")
+                    .occlude()
+                    .max_w(px(TOAST_WIDTH))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pl_3()
+                    .pr_1()
+                    .py_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(Rgba {
+                        a: 0.5,
+                        ..theme::problem()
+                    })
+                    .bg(theme::raised())
+                    .shadow_lg()
+                    .text_sm()
+                    .child(
+                        icon_by_words(WARNING)
+                            .flex_none()
+                            .text_size(px(14.))
+                            .text_color(theme::problem()),
+                    )
+                    .child(div().flex_1().min_w_0().py_1().child(message))
+                    .child(
+                        div()
+                            .id("toast-dismiss")
+                            .flex_none()
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .text_color(theme::muted())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                            .on_click(dismissed)
+                            .child(icon(DISMISS).text_size(px(10.))),
+                    ),
+            ),
+    )
+    .with_priority(2)
 }
 
 /// A button for something that destroys: red. ⚠️ A box takes one `hover` only (a second

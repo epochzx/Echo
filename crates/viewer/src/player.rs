@@ -27,6 +27,7 @@ use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
 use crate::widgets::{
     ClipAction, Compression, button, checkbox, clip_menu, dots_in, icon, icon_by_words, list_box,
+    toast,
 };
 use crate::zoom::Zoom;
 use crate::{compress, files, filmstrip, format, original, theme, trim};
@@ -2217,15 +2218,7 @@ impl Player {
             // Last on the left, so that the slider coming and going moves nothing but the
             // room left over.
             .child(self.volume_control(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(theme::problem())
-                    .children(self.problem.clone()),
-            )
+            .child(div().flex_1())
             // A crop being saved: how far along, and a button that stops it.
             .when_some(self.crop_saving.as_ref(), |row, (done, _)| {
                 row.child(
@@ -2701,6 +2694,7 @@ impl Render for Player {
             window.request_animation_frame();
         }
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2773,6 +2767,16 @@ impl Render for Player {
             .child(self.picture(cx))
             .child(self.controls(cx))
             .child(self.trim_bar(cx))
+            // Over the trim bar, clear of the picture, which is a window over this one.
+            .when_some(self.problem.clone(), |player, problem| {
+                player.child(toast(
+                    problem,
+                    cx.listener(|this, _, _, cx| {
+                        this.problem = None;
+                        cx.notify();
+                    }),
+                ))
+            })
     }
 }
 

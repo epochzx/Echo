@@ -29,7 +29,7 @@ use crate::player::{CROP, MICROPHONE_OFF, SPEAKER_OFF, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
-    clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line,
+    clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line, toast,
 };
 use crate::{files, format, original, theme};
 
@@ -1636,15 +1636,13 @@ impl Render for Gallery {
             .children(held)
             .child(self.toolbar(cx))
             .when_some(self.problem.clone(), |gallery, problem| {
-                gallery.child(
-                    div()
-                        .flex_none()
-                        .px(px(EDGE))
-                        .pb_2()
-                        .text_sm()
-                        .text_color(theme::problem())
-                        .child(problem),
-                )
+                gallery.child(toast(
+                    problem,
+                    cx.listener(|this, _, _, cx| {
+                        this.problem = None;
+                        cx.notify();
+                    }),
+                ))
             })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.drag_scrollbar(event, cx);

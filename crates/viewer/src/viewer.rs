@@ -24,7 +24,7 @@ use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, hotkey_cap};
-use crate::widgets::{icon, icon_by_words, list_box, list_line};
+use crate::widgets::{icon, icon_by_words, list_box, list_line, toast};
 use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
@@ -1154,6 +1154,7 @@ fn caption_button(
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1161,15 +1162,13 @@ impl Render for Viewer {
             .text_color(theme::text())
             .child(self.top_bar(window, cx))
             .when_some(self.problem.clone(), |root, problem| {
-                root.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .flex_none()
-                        .text_sm()
-                        .text_color(theme::problem())
-                        .child(problem),
-                )
+                root.child(toast(
+                    problem,
+                    cx.listener(|this, _, _, cx| {
+                        this.problem = None;
+                        cx.notify();
+                    }),
+                ))
             })
             .child(
                 div()

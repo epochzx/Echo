@@ -187,7 +187,10 @@ pub fn remember(clip: &Path, kept: Option<Binned>, size: u64, partial: &Path) {
 /// as it is in the bin in its place, so nothing is lost. Nothing must hold the clip open.
 /// If the original cannot be put back, the clip stays as it is and the bin as it was.
 pub fn restore(clip: &Path) -> Result<(), trim::Problem> {
-    let original = of(clip).ok_or("its original is not in the Recycle Bin")?;
+    let original = of(clip).ok_or(
+        "its original is not in the Recycle Bin. It was saved as a copy, or the bin has been \
+         emptied since.",
+    )?;
     put_back(clip, &original)
 }
 
