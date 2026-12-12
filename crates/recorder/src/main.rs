@@ -552,21 +552,23 @@ impl Session {
                         recorder.recording().is_some(),
                     )
                 });
+        // The game as the recording sees it, so the note never names a game beside a
+        // display recorded in place of one that has no window.
+        let played = recorded(watch.game(), config.capture.target);
         Status {
             app,
             recording,
             whole_display,
             session,
-            game: watch.game().map(|game| game.process),
-            logo: watch.game().map_or_else(Vec::new, |game| {
+            game: played.map(|game| game.process),
+            logo: played.map_or_else(Vec::new, |game| {
                 game.logo
                     .iter()
                     .map(|file| file.to_string_lossy().into_owned())
                     .filter(|file| file.chars().count() <= PICTURE_PATH)
                     .collect()
             }),
-            art: watch
-                .game()
+            art: played
                 .and_then(|game| game.art.as_ref())
                 .map(|file| file.to_string_lossy().into_owned())
                 .filter(|file| file.chars().count() <= PICTURE_PATH)
@@ -863,6 +865,14 @@ mod tests {
         // The record key then records the display, as with no game open.
         whole.pressed(false);
         assert!(whole.wanted && whole.game.is_none());
+        whole.pressed(true);
+        // Its next window is a game starting to be played: recorded when every game is,
+        // and not otherwise, though the key had started the file that ended.
+        assert!(whole.played(process(&shown, ClipTarget::Hybrid), false, false));
+        assert!(!whole.wanted);
+        whole.played(process(&gone, ClipTarget::Hybrid), false, true);
+        assert!(whole.played(process(&shown, ClipTarget::Hybrid), true, false));
+        assert!(whole.wanted && !whole.keyed);
         // Game only keeps the game through it: its file starts again with its next window.
         let mut whole = Whole::default();
         whole.played(process(&shown, ClipTarget::Game), false, false);
