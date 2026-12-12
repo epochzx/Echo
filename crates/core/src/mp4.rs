@@ -12,6 +12,9 @@ use crate::tracks::boxes;
 /// The largest `moov` box read into memory. A clip's is a few hundred kilobytes.
 const MOOV_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// How much of a movie header is read: as far as the length in its newer, longer layout.
+const MOVIE_HEADER: usize = 32;
+
 /// The name of our own box, which says the clip was cut down. A `uuid` box is the kind a
 /// program adds for itself, named by sixteen bytes of its choosing; every reader steps over
 /// one it does not know.
@@ -141,17 +144,19 @@ pub fn duration(path: &Path) -> Option<Duration> {
 /// Marks the clip at `path` as cut down from a longer one. The mark is a box of our own
 /// added to the end of the file, so nothing in the file moves. Marking twice adds one.
 pub fn mark_trimmed(path: &Path) -> io::Result<()> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let length = file.metadata()?.len();
-    mark_in(&mut file, length, &TRIMMED)
+    mark(path, &TRIMMED)
 }
 
 /// Marks the clip at `path` as compressed again by the viewer, as `mark_trimmed` marks a
 /// cut: a box of our own added to the end of the file. Marking twice adds one.
 pub fn mark_compressed(path: &Path) -> io::Result<()> {
+    mark(path, &COMPRESSED)
+}
+
+fn mark(path: &Path, name: &[u8; 16]) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
-    mark_in(&mut file, length, &COMPRESSED)
+    mark_in(&mut file, length, name)
 }
 
 /// Writes into the clip at `path` which of its sounds are muted. The first time it is a
@@ -386,16 +391,24 @@ fn add_box(
     file.write_all(&added)
 }
 
-/// The one named `moov` describes the clip; the rest, nearly all of the file, is the frames
-/// themselves and is stepped over unread.
+/// The one named `moov` describes the clip, and of that only its movie header is read: the
+/// tables beside it and the frames themselves, nearly all of the file, are stepped over.
 fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
     let mut about = About::default();
     // A file that stops making sense part of the way through keeps what it said until then.
     let _ = each_box(file, length, |kind, contents, file| {
-        if kind == b"moov" && contents <= MOOV_LIMIT {
-            let mut moov = vec![0; contents as usize];
-            file.read_exact(&mut moov)?;
-            about.duration = movie_duration(&moov);
+        if kind == b"moov" {
+            let start = file.stream_position()?;
+            boxes_between(file, start, start + contents, |kind, contents, file| {
+                if kind == b"mvhd" {
+                    // The length is within the header's first bytes in either layout.
+                    let mut header = [0; MOVIE_HEADER];
+                    let held = contents.min(MOVIE_HEADER as u64) as usize;
+                    file.read_exact(&mut header[..held])?;
+                    about.duration = header_duration(&header[..held]);
+                }
+                Ok(())
+            })?;
             return Ok(());
         }
         match our_box(kind, contents, file)? {
@@ -430,10 +443,20 @@ fn our_box(kind: &[u8; 4], contents: u64, file: &mut impl Read) -> io::Result<Op
 fn each_box<F: Read + Seek>(
     file: &mut F,
     length: u64,
+    found: impl FnMut(&[u8; 4], u64, &mut F) -> io::Result<()>,
+) -> io::Result<bool> {
+    boxes_between(file, 0, length, found)
+}
+
+/// As `each_box`, of the row of boxes from `at` in the file to `end`: the whole file, or
+/// the contents of a box that holds others.
+fn boxes_between<F: Read + Seek>(
+    file: &mut F,
+    mut at: u64,
+    end: u64,
     mut found: impl FnMut(&[u8; 4], u64, &mut F) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let mut at = 0;
-    while at + 8 <= length {
+    while at + 8 <= end {
         let mut header = [0; 16];
         file.seek(SeekFrom::Start(at))?;
         file.read_exact(&mut header[..8])?;
@@ -445,10 +468,10 @@ fn each_box<F: Read + Seek>(
             size = u64::from_be_bytes(header[8..].try_into().unwrap());
             start = 16;
         } else if size == 0 {
-            size = length - at;
+            size = end - at;
             to_the_end = true;
         }
-        if size < start || at + size > length {
+        if size < start || at + size > end {
             return Ok(false);
         }
         let kind: [u8; 4] = header[4..8].try_into().unwrap();
@@ -458,23 +481,7 @@ fn each_box<F: Read + Seek>(
             return Ok(false);
         }
     }
-    Ok(at == length)
-}
-
-/// Finds the movie header inside a `moov` box's contents and reads the length from it.
-fn movie_duration(moov: &[u8]) -> Option<Duration> {
-    let mut rest = moov;
-    while rest.len() >= 8 {
-        let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        if size < 8 || size > rest.len() {
-            return None;
-        }
-        if &rest[4..8] == b"mvhd" {
-            return header_duration(&rest[8..size]);
-        }
-        rest = &rest[size..];
-    }
-    None
+    Ok(at == end)
 }
 
 /// The header says how many ticks the movie lasts and how many ticks make a second. The
