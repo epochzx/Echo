@@ -468,6 +468,13 @@ impl Gallery {
         }
     }
 
+    /// Lets go of the pictures decoded for the cards while something else takes the
+    /// gallery's place: GPUI would otherwise keep them, on the GPU too, for the gallery's
+    /// return. Those on screen are read from their files again when it is back.
+    pub fn let_go_of_pictures(&mut self, cx: &mut Context<Self>) {
+        self.cache.update(cx, |cache, cx| cache.clear(cx));
+    }
+
     /// Drops what is remembered of a clip whose file was written again under the same
     /// name: its length and its picture are read from the new file.
     pub fn forget(&mut self, clip: &Path, cx: &mut Context<Self>) {
@@ -1241,6 +1248,8 @@ impl Gallery {
                     Ok(()) => {
                         // The picture is ours, made from the clip, and goes with it.
                         let _ = std::fs::remove_file(&picture);
+                        this.cache
+                            .update(cx, |cache, cx| cache.forget(&picture, cx));
                         this.pictures.remove(&clip);
                         this.about.remove(&clip);
                         this.problem = None;
@@ -1288,6 +1297,7 @@ impl Gallery {
                 for ((clip, picture), gone) in clips.iter().zip(&pictures).zip(gone) {
                     if gone {
                         let _ = std::fs::remove_file(picture);
+                        this.cache.update(cx, |cache, cx| cache.forget(picture, cx));
                         this.pictures.remove(clip);
                         this.about.remove(clip);
                         this.selected.remove(clip);
@@ -1740,6 +1750,17 @@ impl PictureCache {
             cx.drop_image(image, None);
         }
         ImageSource::Resource(resource).remove_asset(cx);
+    }
+
+    /// Lets go of every picture, here and on the GPU. Each is read from its file again
+    /// the next time it is shown.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.order.clear();
+        for (_, picture) in self.pictures.drain() {
+            if let Some(Ok(image)) = picture.get() {
+                cx.drop_image(image, None);
+            }
+        }
     }
 }
 

@@ -428,6 +428,9 @@ impl Viewer {
             .as_ref()
             .is_some_and(|compressing| compressing.read(cx).under_way());
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
+        // The gallery is not drawn under the player, and its pictures would be held for it.
+        self.gallery
+            .update(cx, |gallery, cx| gallery.let_go_of_pictures(cx));
         let player = cx.new(|cx| {
             let mut player = Player::new(clip, library, window, cx);
             player.compressing_elsewhere(elsewhere, cx);
