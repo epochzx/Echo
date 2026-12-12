@@ -1,4 +1,4 @@
-"""Draws the app icon, the woven triangle on the app background: icon.png and icon.ico.
+"""Draws the app icon, the woven triangle on the raised panel grey: icon.png and icon.ico.
 
 Run from this folder with `py icon.py` (Pillow), then remake icon.res (docs/viewer.md).
 The small sizes are drawn with a larger weave and thicker bands, so they stay a
@@ -11,7 +11,7 @@ import struct
 from PIL import Image, ImageDraw
 
 # Everything below is in a 64-unit square.
-TILE = "#0e0f13"  # the viewer's own background
+TILE = "#16171c"  # the viewer's raised panel grey
 TILE_MARGIN = 2
 TILE_RADIUS = 15
 # The triangle's corners, in its own 64-unit box, and its bands in draw order: each lies
