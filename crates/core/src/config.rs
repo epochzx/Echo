@@ -1,4 +1,4 @@
-//! The settings file, `%APPDATA%\Replay\config.toml`. Every key is optional; a missing
+//! The settings file, `%APPDATA%\Echo\config.toml`. Every key is optional; a missing
 //! file or key means the default.
 
 use std::path::{Path, PathBuf};
@@ -194,7 +194,7 @@ pub struct Games {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            library_dir: home_dir().join("Videos").join("Replay"),
+            library_dir: home_dir().join("Videos").join("Echo"),
             capture: Capture::default(),
             audio: Audio::default(),
             recording: Recording::default(),
@@ -304,7 +304,7 @@ impl Config {
         let app_data = env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
-        app_data.join("Replay").join("config.toml")
+        app_data.join("Echo").join("config.toml")
     }
 
     /// Reads the settings file. A file that does not exist gives the defaults.
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn saved_settings_read_back_the_same() {
-        let folder = env::temp_dir().join(format!("replay-config-test-{}", std::process::id()));
+        let folder = env::temp_dir().join(format!("echo-config-test-{}", std::process::id()));
         let path = folder.join("nested").join("config.toml");
         let mut config = Config {
             library_dir: PathBuf::from("D:\\Clips \u{e9}"),

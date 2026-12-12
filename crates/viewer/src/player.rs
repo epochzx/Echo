@@ -8,6 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use echo_core::library::{ClipFile, Library};
+use echo_core::mp4::Muted;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -16,8 +18,6 @@ use gpui::{
     anchored, canvas, deferred, div, img, point, prelude::*, px, relative,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use replay_core::library::{ClipFile, Library};
-use replay_core::mp4::Muted;
 use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
@@ -212,7 +212,7 @@ impl Player {
         cx: &mut Context<Self>,
     ) -> Self {
         // A clip is opened as it was left: with what was muted in it still muted.
-        let about = replay_core::mp4::about(&clip.path);
+        let about = echo_core::mp4::about(&clip.path);
         let said = about.muted;
         let mut player = Self {
             clip,
@@ -245,12 +245,12 @@ impl Player {
             saving: false,
             deleting: false,
             covered: false,
-            // `REPLAY_SHOW=player,menu` opens with the menu showing, for a look.
+            // `ECHO_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
             // As the last clip left it, or the last opening of the window.
             volume: volume::now(),
-            // `REPLAY_SHOW=player,volume` opens with the slider showing, for a look.
+            // `ECHO_SHOW=player,volume` opens with the slider showing, for a look.
             over_volume: crate::shown("volume"),
             sliding: false,
             slider: Default::default(),
@@ -289,16 +289,16 @@ impl Player {
             cx.drop_image(picture, Some(window));
         }
         // Read each time: the file may be another, compressed since or a cut of this one.
-        self.compressed = replay_core::mp4::about(&self.clip.path).compressed;
+        self.compressed = echo_core::mp4::about(&self.clip.path).compressed;
         // And a cut saved over the file has only the bookmarks still in it.
-        self.bookmarks = replay_core::mp4::bookmarks(&self.clip.path)
+        self.bookmarks = echo_core::mp4::bookmarks(&self.clip.path)
             .iter()
             .map(|bookmark| bookmark.start.as_secs_f64())
             .collect();
         // Started here, not when the engine has loaded the clip: the file says how long
         // it is at once. The bar has not been drawn the first time, so its width is
         // taken from the window's; it only decides which pictures are made first.
-        if let Some(length) = replay_core::mp4::duration(&self.clip.path) {
+        if let Some(length) = echo_core::mp4::duration(&self.clip.path) {
             let drawn = f32::from(self.track.get().size.width);
             let width = if drawn > 0. {
                 drawn
@@ -356,7 +356,7 @@ impl Player {
                     // Only for a clip whose file did not say how long it is.
                     let width = f32::from(self.track.get().size.width);
                     self.picture_the_clip(length, width, cx);
-                    // `REPLAY_SHOW=trimmed` opens with the handles moved in, for a look.
+                    // `ECHO_SHOW=trimmed` opens with the handles moved in, for a look.
                     if crate::shown("trimmed") {
                         self.start = length * 0.25;
                         self.end = length * 0.75;
@@ -1556,7 +1556,7 @@ impl Player {
 /// open: it is tried again for half a second while something does.
 pub fn write_muted(clip: &Path, muted: Muted) {
     for attempt in 1..=WRITE_TRIES {
-        match replay_core::mp4::mark_muted(clip, muted) {
+        match echo_core::mp4::mark_muted(clip, muted) {
             Ok(()) => return,
             Err(e) if attempt == WRITE_TRIES => {
                 eprintln!(
@@ -1594,9 +1594,9 @@ fn free(file: &Path, tries: u32, wait: Duration) -> bool {
     false
 }
 
-/// Whether the window was opened to be looked at (`REPLAY_SHOW`), not to be used.
+/// Whether the window was opened to be looked at (`ECHO_SHOW`), not to be used.
 fn looked_at() -> bool {
-    std::env::var_os("REPLAY_SHOW").is_some()
+    std::env::var_os("ECHO_SHOW").is_some()
 }
 
 /// The viewer's own window, as Windows knows it.
@@ -1821,9 +1821,8 @@ mod tests {
     #[test]
     fn a_file_is_free_once_nothing_holds_it_open() {
         // Named for this run: two runs at once would hold each other's file.
-        let file =
-            std::env::temp_dir().join(format!("replay-free-test-{}.txt", std::process::id()));
-        std::fs::write(&file, "a test file from Replay, safe to delete").unwrap();
+        let file = std::env::temp_dir().join(format!("echo-free-test-{}.txt", std::process::id()));
+        std::fs::write(&file, "a test file from Echo, safe to delete").unwrap();
         let wait = Duration::from_millis(5);
         let held = std::fs::File::open(&file).unwrap();
         assert!(!free(&file, 3, wait));

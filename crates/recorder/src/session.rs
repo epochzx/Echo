@@ -15,8 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use replay_core::mp4::{self, Bookmark};
-use replay_core::tracks;
+use echo_core::mp4::{self, Bookmark};
+use echo_core::tracks;
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample, IMFSinkWriter};
 use windows::core::Result;
 
@@ -484,27 +484,27 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        std::env::var_os("REPLAY_TEST_FOLDER")
+        std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(name)
     }
 
     /// Writes a file the way a session is written, with frames of nothing standing in for
-    /// the picture, and reads back what the viewer reads of it. With `REPLAY_TEST_GB=5` it
+    /// the picture, and reads back what the viewer reads of it. With `ECHO_TEST_GB=5` it
     /// is written past 4 GB, where an MP4 needs its long offsets; a recording is that big
-    /// after twelve minutes. `REPLAY_TEST_FOLDER` says where; the file is deleted.
+    /// after twelve minutes. `ECHO_TEST_FOLDER` says where; the file is deleted.
     #[test]
-    #[ignore = "writes a large file to REPLAY_TEST_FOLDER, or the temporary folder"]
+    #[ignore = "writes a large file to ECHO_TEST_FOLDER, or the temporary folder"]
     fn a_long_session_is_a_file_the_viewer_reads() {
         const FRAMES: i64 = 4000;
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
-        let gigabytes: f64 = std::env::var("REPLAY_TEST_GB")
+        let gigabytes: f64 = std::env::var("ECHO_TEST_GB")
             .ok()
             .and_then(|size| size.parse().ok())
             .unwrap_or(0.2);
         let bytes = (gigabytes * 1e9 / FRAMES as f64) as u32;
-        let path = scratch("replay-session-test.mp4");
+        let path = scratch("echo-session-test.mp4");
         let partial = path.with_extension("mp4.partial");
         let _ = std::fs::remove_file(&path);
 
@@ -562,7 +562,7 @@ mod tests {
         mp4::mark_muted(&path, muted).unwrap();
         assert_eq!(mp4::about(&path).muted, muted);
         assert_eq!(mp4::bookmarks(&path), bookmarks);
-        if std::env::var_os("REPLAY_TEST_KEEP").is_none() {
+        if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             std::fs::remove_file(&path).unwrap();
         }
 
@@ -635,13 +635,13 @@ mod tests {
     #[test]
     fn a_file_held_off_holds_nothing_from_before_its_time() {
         // Not held off, it starts on the first keyframe it is given.
-        let whole = frames_kept("replay-whole-test.mp4", None);
+        let whole = frames_kept("echo-whole-test.mp4", None);
         assert!((whole - 200.).abs() < 2., "{whole} frames");
         // Held off until frame 120, the keyframes and the sound before it are left out.
-        let held = frames_kept("replay-held-test.mp4", Some(120 * FRAME_TIME));
+        let held = frames_kept("echo-held-test.mp4", Some(120 * FRAME_TIME));
         assert!((held - 80.).abs() < 2., "{held} frames");
         // A time between two frames is waited out: it starts on the next one.
-        let between = frames_kept("replay-between-test.mp4", Some(120 * FRAME_TIME + 1));
+        let between = frames_kept("echo-between-test.mp4", Some(120 * FRAME_TIME + 1));
         assert!((between - 79.).abs() < 2., "{between} frames");
     }
 
@@ -649,13 +649,13 @@ mod tests {
     /// has ended. The file must go on being written to disk, not be kept in memory until
     /// it ends. Prints how much was on disk two seconds after the last frame.
     #[test]
-    #[ignore = "writes a file to REPLAY_TEST_FOLDER, or the temporary folder"]
+    #[ignore = "writes a file to ECHO_TEST_FOLDER, or the temporary folder"]
     fn a_sound_track_that_stops_does_not_hold_the_file_up() {
         const FRAMES: i64 = 2000;
         const BYTES: u32 = 100_000;
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
-        let path = scratch("replay-starved-test.mp4");
+        let path = scratch("echo-starved-test.mp4");
         let partial = path.with_extension("mp4.partial");
         let _ = std::fs::remove_file(&path);
         let kind = || Aac::new(192_000).unwrap().stream().unwrap();

@@ -386,7 +386,7 @@ unsafe fn picture_window(parent: HWND) -> Result<HWND> {
 
     unsafe {
         let program = GetModuleHandleW(None)?;
-        let class = w!("ReplayPicture");
+        let class = w!("EchoPicture");
         // Registering a second time fails harmlessly: the class is already there.
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(handle),
@@ -445,13 +445,13 @@ mod tests {
 
     /// Changes which sound track plays while a clip plays, and prints what the engine
     /// does about it: where play is, what it reports and which tracks are on.
-    /// `REPLAY_TEST_CLIP=<silent clip with three sound tracks> cargo test -p replay-viewer
+    /// `ECHO_TEST_CLIP=<silent clip with three sound tracks> cargo test -p echo-viewer
     /// changing_the_sound_track -- --ignored --nocapture`. Nothing shows and nothing is
     /// heard: the picture's window hangs off no window on screen, and the engine is muted.
     #[test]
-    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn changing_the_sound_track_leaves_play_where_it_was() {
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -618,13 +618,13 @@ mod tests {
     /// Changes how loud a clip plays and prints what the engine does about it: whether
     /// the level given with the clip is the one it loads with, whether a change of sound
     /// track leaves it alone, and whether a move made after a change is kept, playing
-    /// and standing still. `REPLAY_TEST_CLIP=<silent clip with three sound tracks> cargo
-    /// test -p replay-viewer changing_the_volume -- --ignored --nocapture`. Nothing shows
+    /// and standing still. `ECHO_TEST_CLIP=<silent clip with three sound tracks> cargo
+    /// test -p echo-viewer changing_the_volume -- --ignored --nocapture`. Nothing shows
     /// and nothing is heard: the engine is muted throughout, and the clip is silent.
     #[test]
-    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn changing_the_volume_moves_nothing_and_outlasts_a_change_of_track() {
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -736,12 +736,12 @@ mod tests {
 
     /// Moves play while a clip plays the way the player does it: a pause, the move, and
     /// play again at once, without waiting for the engine to answer any of them.
-    /// `REPLAY_TEST_CLIP=<silent clip of ten seconds or more> cargo test -p replay-viewer
+    /// `ECHO_TEST_CLIP=<silent clip of ten seconds or more> cargo test -p echo-viewer
     /// moving_play -- --ignored --nocapture`. Nothing shows and nothing is heard.
     #[test]
-    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
     fn moving_play_while_it_plays_leaves_it_playing() {
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

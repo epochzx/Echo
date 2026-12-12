@@ -10,7 +10,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{HSTRING, Result};
 
-use replay_core::tracks;
+use echo_core::tracks;
 
 use crate::buffer::Frame;
 use crate::com::Agile;

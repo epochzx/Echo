@@ -297,7 +297,7 @@ mod tests {
         assert!(displays[1].primary);
     }
 
-    /// Prints what the settings would offer: `cargo test -p replay-core displays -- --nocapture`.
+    /// Prints what the settings would offer: `cargo test -p echo-core displays -- --nocapture`.
     #[test]
     fn this_pcs_displays_have_labels() {
         for display in connected() {

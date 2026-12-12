@@ -10,6 +10,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use echo_core::config::Hotkeys;
+use echo_core::hotkey::Hotkey;
+use echo_core::library::{ClipFile, Library};
+use echo_core::mp4::About;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -20,10 +24,6 @@ use gpui::{
     linear_color_stop, linear_gradient, list, point, prelude::*, px,
 };
 use jiff::civil::Date;
-use replay_core::config::Hotkeys;
-use replay_core::hotkey::Hotkey;
-use replay_core::library::{ClipFile, Library};
-use replay_core::mp4::About;
 
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
@@ -328,7 +328,7 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Opens what `REPLAY_SHOW` asks to have showing, for a look without a click.
+    /// Opens what `ECHO_SHOW` asks to have showing, for a look without a click.
     fn show_as_asked(&mut self) {
         if crate::shown("menu")
             && let Some(first) = self.all.first()
@@ -504,7 +504,7 @@ impl Gallery {
                     .background_spawn(async move {
                         some.into_iter()
                             .map(|clip| {
-                                let about = replay_core::mp4::about(&clip);
+                                let about = echo_core::mp4::about(&clip);
                                 (clip, about)
                             })
                             .collect::<Vec<_>>()

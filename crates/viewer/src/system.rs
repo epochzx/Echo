@@ -8,7 +8,7 @@
 use std::io;
 use std::path::Path;
 
-use replay_core::config::{Config, ConfigError};
+use echo_core::config::{Config, ConfigError};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
@@ -34,7 +34,7 @@ struct List<'a> {
 const WINDOWS: List = List {
     run: "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
     approved: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
-    name: "Replay",
+    name: "Echo",
 };
 
 /// Whether Windows starts this viewer as the user signs in.
@@ -184,35 +184,35 @@ mod tests {
 
     #[test]
     fn windows_is_told_to_start_the_viewer_and_say_so() {
-        let viewer = PathBuf::from("Z:\\My Apps\\Replay\\replay-viewer.exe");
+        let viewer = PathBuf::from("Z:\\My Apps\\Echo\\echo-viewer.exe");
         assert_eq!(
             command(&viewer),
-            "\"Z:\\My Apps\\Replay\\replay-viewer.exe\" startup"
+            "\"Z:\\My Apps\\Echo\\echo-viewer.exe\" startup"
         );
     }
 
     /// Against scratch keys of the test's own, never Windows' list: that is the user's.
     #[test]
     fn an_entry_is_written_read_and_taken_away() {
-        let scratch = format!("Software\\Replay-test-{}", std::process::id());
+        let scratch = format!("Software\\Echo-test-{}", std::process::id());
         let (run, approved) = (format!("{scratch}\\Run"), format!("{scratch}\\Approved"));
         let list = List {
             run: &run,
             approved: &approved,
-            name: "Replay test",
+            name: "Echo test",
         };
-        let ours = command(Path::new("Z:\\Replay\\replay-viewer.exe"));
+        let ours = command(Path::new("Z:\\Echo\\echo-viewer.exe"));
 
         // Nothing there, not even the keys: off, and turning it off is no error.
         assert!(!is_on(&list, &ours));
         turn(&list, None).unwrap();
 
         turn(&list, Some(&ours)).unwrap();
-        assert_eq!(text(&run, "Replay test").as_deref(), Some(ours.as_str()));
+        assert_eq!(text(&run, "Echo test").as_deref(), Some(ours.as_str()));
         assert!(is_on(&list, &ours));
         assert!(is_on(&list, &ours.to_uppercase()));
         // An entry for a viewer somewhere else is not this one's.
-        let theirs = command(Path::new("C:\\Elsewhere\\replay-viewer.exe"));
+        let theirs = command(Path::new("C:\\Elsewhere\\echo-viewer.exe"));
         assert!(!is_on(&list, &theirs));
 
         // Switched off in Windows' settings, the entry stays and does not run. Turning
@@ -223,7 +223,7 @@ mod tests {
                 RegSetKeyValueW(
                     HKEY_CURRENT_USER,
                     &HSTRING::from(approved.as_str()),
-                    &HSTRING::from("Replay test"),
+                    &HSTRING::from("Echo test"),
                     REG_BINARY.0,
                     Some(bytes.as_ptr().cast()),
                     bytes.len() as u32,
@@ -241,7 +241,7 @@ mod tests {
 
         note(3);
         turn(&list, None).unwrap();
-        assert_eq!(text(&run, "Replay test"), None);
+        assert_eq!(text(&run, "Echo test"), None);
         assert!(!switched_off(&list));
         assert!(!is_on(&list, &ours));
 
@@ -249,7 +249,7 @@ mod tests {
             let scratch = HSTRING::from(scratch.as_str());
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &scratch);
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &scratch);
-            assert_eq!(text(&run, "Replay test"), None);
+            assert_eq!(text(&run, "Echo test"), None);
         }
     }
 
@@ -257,7 +257,7 @@ mod tests {
     fn a_viewer_windows_started_opens_no_window_unless_told_to() {
         let settings = |text: &str| -> Result<Config, ConfigError> {
             let folder = std::env::temp_dir().join(format!(
-                "replay-system-test-{}-{}",
+                "echo-system-test-{}-{}",
                 std::process::id(),
                 text.len()
             ));

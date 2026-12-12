@@ -227,9 +227,9 @@ mod tests {
 
     #[test]
     fn a_clip_carried_out_is_offered_as_its_file() {
-        let folder = scratch("replay-drag-test-one");
-        let clip = folder.join("Replay 2026-12-12 20-33-10.mp4");
-        fs::write(&clip, "a test file from Replay, safe to delete").unwrap();
+        let folder = scratch("echo-drag-test-one");
+        let clip = folder.join("Echo 2026-12-12 20-33-10.mp4");
+        fs::write(&clip, "a test file from Echo, safe to delete").unwrap();
 
         let clips = [clip];
         assert_eq!(spelled(&offered(&clips).unwrap()), spelled(&clips));
@@ -238,14 +238,14 @@ mod tests {
 
     #[test]
     fn clips_of_two_games_are_offered_together_in_order() {
-        let folder = scratch("replay-drag-test-two");
+        let folder = scratch("echo-drag-test-two");
         let clips = [
             folder.join("Wardogs").join("second.mp4"),
             folder.join("Desktop").join("first.mp4"),
         ];
         for clip in &clips {
             fs::create_dir_all(clip.parent().unwrap()).unwrap();
-            fs::write(clip, "a test file from Replay, safe to delete").unwrap();
+            fs::write(clip, "a test file from Echo, safe to delete").unwrap();
         }
         // One that is gone is left out.
         let mut asked = clips.to_vec();
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn nothing_is_offered_of_clips_that_are_gone() {
-        let missing = std::env::temp_dir().join("replay-no-such-clip.mp4");
+        let missing = std::env::temp_dir().join("echo-no-such-clip.mp4");
         assert_eq!(
             offered(&[missing]).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -274,46 +274,46 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_there_is_an_error() {
-        let missing = std::env::temp_dir().join("replay-no-such-clip.mp4");
+        let missing = std::env::temp_dir().join("echo-no-such-clip.mp4");
         assert_eq!(
             recycle(&missing).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
     }
 
-    /// Opens an Explorer window on the folder of the file named by `REPLAY_TEST_SHOW`:
-    /// `cargo test -p replay-viewer explorer -- --ignored`.
+    /// Opens an Explorer window on the folder of the file named by `ECHO_TEST_SHOW`:
+    /// `cargo test -p echo-viewer explorer -- --ignored`.
     #[test]
     #[ignore = "opens an Explorer window"]
     fn explorer_opens_with_the_file_selected() {
-        let file = std::env::var_os("REPLAY_TEST_SHOW").expect("REPLAY_TEST_SHOW names a file");
+        let file = std::env::var_os("ECHO_TEST_SHOW").expect("ECHO_TEST_SHOW names a file");
         show_in_folder(Path::new(&file)).unwrap();
     }
 
-    /// Leaves `replay-recycle-test.txt` in the Recycle Bin:
-    /// `cargo test -p replay-viewer recycle -- --ignored`.
+    /// Leaves `echo-recycle-test.txt` in the Recycle Bin:
+    /// `cargo test -p echo-viewer recycle -- --ignored`.
     #[test]
     #[ignore = "puts a file in the Recycle Bin"]
     fn a_file_goes_to_the_recycle_bin() {
-        let file = std::env::temp_dir().join("replay-recycle-test.txt");
-        std::fs::write(&file, "a test file from Replay, safe to delete").unwrap();
+        let file = std::env::temp_dir().join("echo-recycle-test.txt");
+        std::fs::write(&file, "a test file from Echo, safe to delete").unwrap();
         recycle(&file).unwrap();
         assert!(!file.exists());
     }
 
-    /// Leaves `replay-recycle-test-1.txt` and `-2.txt` in the Recycle Bin.
+    /// Leaves `echo-recycle-test-1.txt` and `-2.txt` in the Recycle Bin.
     #[test]
     #[ignore = "puts two files in the Recycle Bin"]
     fn several_files_go_to_the_recycle_bin_together() {
         let files: Vec<PathBuf> = (1..=2)
-            .map(|n| std::env::temp_dir().join(format!("replay-recycle-test-{n}.txt")))
+            .map(|n| std::env::temp_dir().join(format!("echo-recycle-test-{n}.txt")))
             .collect();
         for file in &files {
-            std::fs::write(file, "a test file from Replay, safe to delete").unwrap();
+            std::fs::write(file, "a test file from Echo, safe to delete").unwrap();
         }
         // One that is already gone is passed over.
         let mut asked = files.clone();
-        asked.push(std::env::temp_dir().join("replay-no-such-clip.mp4"));
+        asked.push(std::env::temp_dir().join("echo-no-such-clip.mp4"));
         recycle_all(&asked).unwrap();
         assert!(files.iter().all(|file| !file.exists()));
     }

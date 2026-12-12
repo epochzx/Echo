@@ -10,8 +10,8 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Replay"
-      VALUE "ProductName", "Replay"
+      VALUE "FileDescription", "Echo"
+      VALUE "ProductName", "Echo"
     END
   END
   BLOCK "VarFileInfo"

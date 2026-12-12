@@ -11,12 +11,12 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use echo_core::config::Config;
+use echo_core::games::tidy;
+use echo_core::library::folder_name;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageReader, RgbImage};
-use replay_core::config::Config;
-use replay_core::games::tidy;
-use replay_core::library::folder_name;
 use serde_json::Value;
 
 use crate::web::{self, Answer};
@@ -360,7 +360,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("replay-{name}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("echo-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         folder
     }
@@ -418,7 +418,7 @@ mod tests {
     }
 
     /// Says whether this build has a key baked in, without printing it:
-    /// `cargo test -p replay-viewer says_whether_a_key_is_baked_in -- --ignored --nocapture`.
+    /// `cargo test -p echo-viewer says_whether_a_key_is_baked_in -- --ignored --nocapture`.
     #[test]
     #[ignore = "says what this PC's build holds"]
     fn says_whether_a_key_is_baked_in() {
@@ -628,12 +628,12 @@ mod tests {
 
     /// Looks a game up on SteamGridDB for real, with the key in the user's key file, and
     /// prints how it went. Nothing is kept, and the key is never printed:
-    /// `REPLAY_TEST_GAME=<title> cargo test -p replay-viewer looks_a_game_up -- --ignored
+    /// `ECHO_TEST_GAME=<title> cargo test -p echo-viewer looks_a_game_up -- --ignored
     /// --nocapture`.
     #[test]
-    #[ignore = "goes online with the user's key: needs REPLAY_TEST_GAME"]
+    #[ignore = "goes online with the user's key: needs ECHO_TEST_GAME"]
     fn looks_a_game_up() {
-        let game = std::env::var("REPLAY_TEST_GAME").expect("REPLAY_TEST_GAME");
+        let game = std::env::var("ECHO_TEST_GAME").expect("ECHO_TEST_GAME");
         let key = key().expect("a key in the key file");
         let fetch = |address: &str, key: Option<&str>, most: usize| {
             let answer = web::get(address, key, most);

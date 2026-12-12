@@ -2,7 +2,7 @@
 //! recorder runs without it. The tray icon that brings it back is the recorder's.
 
 // No console window comes up with the viewer. What it prints is seen only when its output
-// is sent somewhere: `replay-viewer 2> viewer.log`.
+// is sent somewhere: `echo-viewer 2> viewer.log`.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod art;
@@ -27,26 +27,26 @@ mod volume;
 mod web;
 mod widgets;
 
+use echo_core::config::Config;
 use futures::StreamExt;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
-use replay_core::config::Config;
 
 use crate::link::Asked;
 use crate::viewer::{Page, Viewer};
 
-const USAGE: &str = "usage: replay-viewer [settings|startup]
+const USAGE: &str = "usage: echo-viewer [settings|startup]
        settings   open on the settings
        startup    as Windows starts it at sign-in: start the recorder, and open the
                   window only if Start Minimized is off";
 
-/// Whether the window was asked to open with `what` already showing: `REPLAY_SHOW=monitors`
-/// drops the monitor list down, `REPLAY_SHOW=menu` opens the first clip's menu, and
-/// `REPLAY_SHOW=trimmed,playing` asks for two things. For looking at what otherwise takes
-/// a click to see. With `REPLAY_SHOW` set to anything the window opens without taking the
+/// Whether the window was asked to open with `what` already showing: `ECHO_SHOW=monitors`
+/// drops the monitor list down, `ECHO_SHOW=menu` opens the first clip's menu, and
+/// `ECHO_SHOW=trimmed,playing` asks for two things. For looking at what otherwise takes
+/// a click to see. With `ECHO_SHOW` set to anything the window opens without taking the
 /// keyboard, and a clip played in it makes no sound.
 fn shown(what: &str) -> bool {
-    std::env::var("REPLAY_SHOW").is_ok_and(|show| show.split(',').any(|shown| shown == what))
+    std::env::var("ECHO_SHOW").is_ok_and(|show| show.split(',').any(|shown| shown == what))
 }
 
 fn main() {
@@ -75,7 +75,7 @@ fn main() {
 
     // A window opened to be looked at by a test does not take the keyboard from whatever
     // the user is doing.
-    let looked_at = std::env::var_os("REPLAY_SHOW").is_some();
+    let looked_at = std::env::var_os("ECHO_SHOW").is_some();
     // One viewer at a time: opened again, the open one comes to the front. A window opened
     // to be looked at stands apart from the user's own, and hears nothing asked of that.
     let asked = if looked_at {
@@ -93,13 +93,13 @@ fn main() {
                 focus: !looked_at,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Replay".into()),
+                    title: Some("Echo".into()),
                     // The top bar is the title bar.
                     appears_transparent: true,
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(760.), px(480.))),
-                app_id: Some("Replay".to_owned()),
+                app_id: Some("Echo".to_owned()),
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| Viewer::new(page, window, cx)),

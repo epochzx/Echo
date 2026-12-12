@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use replay_core::config::Config;
+use echo_core::config::Config;
 
 /// Width of the slider, and of the knob on it.
 pub const SLIDER: f32 = 84.;
@@ -247,8 +247,7 @@ mod tests {
     fn a_volume_kept_in_a_file_is_read_from_it() {
         // A folder of this run's own: two runs of the tests at once would otherwise
         // write and delete each other's file.
-        let folder =
-            std::env::temp_dir().join(format!("replay-volume-test-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("echo-volume-test-{}", std::process::id()));
         let file = folder.join("volume.txt");
         let _ = fs::remove_dir_all(&folder);
         // No file yet: full volume.

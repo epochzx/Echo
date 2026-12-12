@@ -17,14 +17,14 @@
 use std::cell::OnceCell;
 use std::path::PathBuf;
 
-use replay_core::control::is_ours;
-use replay_core::games;
+use echo_core::control::is_ours;
+use echo_core::games;
 
 use crate::foreground::{self, Titles};
 
 /// Set to a program's file name without `.exe` to have it count as a game. For testing the
 /// recorder against an ordinary window.
-const ALSO_A_GAME: &str = "REPLAY_GAME";
+const ALSO_A_GAME: &str = "ECHO_GAME";
 
 pub struct Watch {
     titles: Titles,

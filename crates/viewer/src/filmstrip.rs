@@ -260,17 +260,17 @@ mod tests {
 
     /// Makes the pictures for a clip with no window open and prints the time each is
     /// for, never the picture, then how long they take to arrive on one thread and on
-    /// several: `REPLAY_TEST_CLIP` names the clip, `REPLAY_TEST_SHOWN` how many fit
+    /// several: `ECHO_TEST_CLIP` names the clip, `ECHO_TEST_SHOWN` how many fit
     /// across the bar (13 if not given).
     #[test]
-    #[ignore = "needs a clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_gives_pictures_along_its_length() {
         use futures::StreamExt;
         use std::time::Instant;
 
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("a clip"));
-        let shown = std::env::var("REPLAY_TEST_SHOWN").map_or(13, |shown| shown.parse().unwrap());
-        let length = replay_core::mp4::duration(&clip)
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("a clip"));
+        let shown = std::env::var("ECHO_TEST_SHOWN").map_or(13, |shown| shown.parse().unwrap());
+        let length = echo_core::mp4::duration(&clip)
             .expect("a length")
             .as_secs_f64();
         let times = times(length);

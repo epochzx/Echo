@@ -6,17 +6,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
+use echo_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
+use echo_core::displays::{self, Display};
+use echo_core::hotkey::{self, Hotkey};
+use echo_core::library::Library;
+use echo_core::sound::{self, Devices, Kind};
+use echo_core::{encoders, games};
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
     Subscription, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
-use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
-use replay_core::displays::{self, Display};
-use replay_core::hotkey::{self, Hotkey};
-use replay_core::library::Library;
-use replay_core::sound::{self, Devices, Kind};
-use replay_core::{encoders, games};
 
 use crate::widgets::{
     Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, choice, choice_off, icon,
@@ -247,7 +247,7 @@ impl Settings {
             outputs: Devices::default(),
             inputs: Devices::default(),
             games: Default::default(),
-            // `REPLAY_SHOW=monitors` opens with that list already down, for a look.
+            // `ECHO_SHOW=monitors` opens with that list already down, for a look.
             listing: [
                 ("monitors", List::Monitor),
                 ("outputs", List::Output),
@@ -1233,7 +1233,7 @@ impl Settings {
         let on = self.startup;
         row(
             "Automatic Startup",
-            "Start Replay when your computer starts",
+            "Start Echo when your computer starts",
             toggle("startup", on).on_click(cx.listener(move |this, _, _, cx| {
                 this.start_with_windows(!on, cx);
             })),
@@ -1500,7 +1500,7 @@ impl Render for Settings {
                             ))
                             .child(self.system_row(
                                 "Quit on Close",
-                                "Quit Replay when you close the window instead of \
+                                "Quit Echo when you close the window instead of \
                                          keeping it running in the system tray",
                                 system.quit_on_close,
                                 |system| system.quit_on_close = !system.quit_on_close,
@@ -2012,7 +2012,7 @@ mod tests {
     #[test]
     fn every_quality_offered_sets_a_bitrate_the_slider_has() {
         for height in RESOLUTIONS {
-            let bitrate = replay_core::config::Capture::bitrate_for(height)
+            let bitrate = echo_core::config::Capture::bitrate_for(height)
                 .expect("a bitrate for each quality");
             assert!((BITRATE_LEAST..=BITRATE_MOST).contains(&bitrate));
             assert_eq!((bitrate - BITRATE_LEAST) % BITRATE_STEP, 0);

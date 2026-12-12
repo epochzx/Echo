@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use replay_core::library::Library;
-use replay_core::mp4::{self, Muted, Streams};
-use replay_core::tracks;
+use echo_core::library::Library;
+use echo_core::mp4::{self, Muted, Streams};
+use echo_core::tracks;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -159,7 +159,7 @@ impl fmt::Display for Failed {
         match self {
             Self::Stopped => f.write_str("it was stopped"),
             Self::NoSmaller => f.write_str("it is already about as small as this would make it"),
-            Self::NoProgram => f.write_str("ffmpeg.exe is not beside Replay or on this PC"),
+            Self::NoProgram => f.write_str("ffmpeg.exe is not beside Echo or on this PC"),
             Self::Problem(problem) => f.write_str(problem),
         }
     }
@@ -342,7 +342,7 @@ fn sample(
         ));
     }
     let into = std::env::temp_dir().join(format!(
-        "replay-estimate-{}-{}.mp4",
+        "echo-estimate-{}-{}.mp4",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -1022,8 +1022,7 @@ mod tests {
 
     #[test]
     fn ffmpeg_beside_the_viewer_comes_before_one_on_the_path() {
-        let scratch =
-            std::env::temp_dir().join(format!("replay-ffmpeg-test-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("echo-ffmpeg-test-{}", std::process::id()));
         let (beside, first, second) = (
             scratch.join("app"),
             scratch.join("one"),
@@ -1104,20 +1103,20 @@ mod tests {
 
     /// Compresses a pattern with each encoder, then as a new clip, then over itself, and
     /// checks what is kept each time:
-    /// `cargo test -p replay-viewer compresses_a_pattern -- --ignored --nocapture`.
-    /// With `REPLAY_TEST_FOLDER=<empty folder>` everything written is left there, to be
+    /// `cargo test -p echo-viewer compresses_a_pattern -- --ignored --nocapture`.
+    /// With `ECHO_TEST_FOLDER=<empty folder>` everything written is left there, to be
     /// measured with ffprobe. ⚠️ Leaves the patterns in the Recycle Bin, and loads the
     /// processor and the graphics card for a few seconds.
     #[test]
     #[ignore = "needs ffmpeg, and leaves test patterns in the Recycle Bin"]
     fn compresses_a_pattern_and_keeps_what_the_clip_carried() {
-        use replay_core::library::ClipTime;
-        use replay_core::mp4::Bookmark;
+        use echo_core::library::ClipTime;
+        use echo_core::mp4::Bookmark;
 
         let program = program().expect("ffmpeg on the PATH");
-        let kept = std::env::var_os("REPLAY_TEST_FOLDER").map(PathBuf::from);
+        let kept = std::env::var_os("ECHO_TEST_FOLDER").map(PathBuf::from);
         let folder = kept.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("replay-compress-test-{}", std::process::id()))
+            std::env::temp_dir().join(format!("echo-compress-test-{}", std::process::id()))
         });
         let library = Library::new(&folder);
         let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -1307,12 +1306,12 @@ mod tests {
 
     /// Says what the box would reckon a real clip comes to at each quality, as a share of
     /// its size, and how long the reckoning takes. Numbers only; nothing of the clip is
-    /// kept. `REPLAY_TEST_CLIP=<a clip>`, then
-    /// `cargo test -p replay-viewer reckons_what_a_real_clip -- --ignored --nocapture`.
+    /// kept. `ECHO_TEST_CLIP=<a clip>`, then
+    /// `cargo test -p echo-viewer reckons_what_a_real_clip -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs ffmpeg and a real clip"]
     fn reckons_what_a_real_clip_would_come_to() {
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
         let was = fs::metadata(&clip).unwrap().len();
         for quality in QUALITIES {
             let began = std::time::Instant::now();
@@ -1332,17 +1331,16 @@ mod tests {
     /// Measures what each level keeps of a real clip and what it costs, to choose `level`
     /// from. The clip is only ever measured: nothing of it is shown or played, and what
     /// is written of it is deleted as soon as it is scored.
-    /// `REPLAY_TEST_CLIP=<a clip>`, `REPLAY_TEST_FOLDER=<a scratch folder>`, then
-    /// `cargo test -p replay-viewer measures_the_levels -- --ignored --nocapture`.
+    /// `ECHO_TEST_CLIP=<a clip>`, `ECHO_TEST_FOLDER=<a scratch folder>`, then
+    /// `cargo test -p echo-viewer measures_the_levels -- --ignored --nocapture`.
     /// ⚠️ Loads the processor and the graphics card for minutes: not during a game. It
     /// needs an ffmpeg that has `libvmaf`.
     #[test]
     #[ignore = "needs ffmpeg with libvmaf and a real clip, and takes minutes"]
     fn measures_the_levels_on_a_real_clip() {
         let program = program().expect("ffmpeg on the PATH");
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
-        let folder =
-            PathBuf::from(std::env::var_os("REPLAY_TEST_FOLDER").expect("REPLAY_TEST_FOLDER"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        let folder = PathBuf::from(std::env::var_os("ECHO_TEST_FOLDER").expect("ECHO_TEST_FOLDER"));
         fs::create_dir_all(&folder).unwrap();
         let holds = mp4::streams(&clip).expect("a clip");
         let kind = holds.picture.and_then(picture).expect("H.264 or H.265");

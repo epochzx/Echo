@@ -210,7 +210,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let path = std::env::temp_dir().join("replay-click.mp4");
+        let path = std::env::temp_dir().join("echo-click.mp4");
         let stream = encoder.stream().unwrap();
         // Cut the way a clip is: only frames stamped at or after the start are written.
         let start = time_of(FRAME as i64 * 10);

@@ -1,11 +1,11 @@
 [package]
-name = "replay-recorder"
+name = "echo-recorder"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-replay-core = { path = "../core" }
+echo-core = { path = "../core" }
 # Named by the code the `implement` macro writes. The same crate `windows` is built on.
 windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [

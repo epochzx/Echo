@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use replay_core::config::{self, PcAudio};
+use echo_core::config::{self, PcAudio};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{

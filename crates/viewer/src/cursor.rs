@@ -218,12 +218,12 @@ mod tests {
         }
     }
 
-    /// `REPLAY_CURSOR_PNG=<file> cargo test -p replay-viewer cursor_picture -- --ignored`
+    /// `ECHO_CURSOR_PNG=<file> cargo test -p echo-viewer cursor_picture -- --ignored`
     /// writes the three cursors side by side at 200%, eight times over, to look at.
     #[test]
     #[ignore]
     fn cursor_picture() {
-        let path = std::env::var("REPLAY_CURSOR_PNG").expect("REPLAY_CURSOR_PNG");
+        let path = std::env::var("ECHO_CURSOR_PNG").expect("ECHO_CURSOR_PNG");
         let size = size_at(2.);
         let zoom = 8;
         let headings = [Heading::Still, Heading::Up, Heading::Down];

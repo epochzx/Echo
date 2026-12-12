@@ -330,13 +330,13 @@ mod tests {
     }
 
     /// Makes the picture for a real clip with no window open, for checking by numbers:
-    /// `REPLAY_TEST_CLIP` names the clip and `REPLAY_TEST_PICTURE` where the JPEG goes.
+    /// `ECHO_TEST_CLIP` names the clip and `ECHO_TEST_PICTURE` where the JPEG goes.
     /// The picture shows what the clip shows, so it is measured, not looked at.
     #[test]
-    #[ignore = "needs a clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_gives_a_picture() {
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("a clip"));
-        let picture = PathBuf::from(std::env::var_os("REPLAY_TEST_PICTURE").expect("a place"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("a clip"));
+        let picture = PathBuf::from(std::env::var_os("ECHO_TEST_PICTURE").expect("a place"));
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
@@ -346,7 +346,7 @@ mod tests {
         println!(
             "picture made in {} ms; the clip runs {:?}",
             started.elapsed().as_millis(),
-            replay_core::mp4::duration(&clip)
+            echo_core::mp4::duration(&clip)
         );
     }
 }

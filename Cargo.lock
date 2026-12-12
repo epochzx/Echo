@@ -959,6 +959,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "echo-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml 1.2.3+spec-1.1.0",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "echo-recorder"
+version = "0.1.0"
+dependencies = [
+ "echo-core",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "echo-viewer"
+version = "0.1.0"
+dependencies = [
+ "echo-core",
+ "futures",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "jiff",
+ "raw-window-handle",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3789,40 +3823,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "replay-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "toml 1.2.3+spec-1.1.0",
- "windows 0.101.0",
-]
-
-[[package]]
-name = "replay-recorder"
-version = "0.1.0"
-dependencies = [
- "replay-core",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
-
-[[package]]
-name = "replay-viewer"
-version = "0.1.0"
-dependencies = [
- "futures",
- "gpui",
- "gpui_platform",
- "image",
- "jiff",
- "raw-window-handle",
- "replay-core",
- "serde_json",
- "windows 0.101.0",
- "windows-core 0.101.0",
-]
 
 [[package]]
 name = "resvg"

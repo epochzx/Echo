@@ -28,9 +28,9 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use replay_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
-use replay_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
-use replay_core::library::{ClipTime, Library};
+use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
+use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use echo_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -48,11 +48,11 @@ use crate::recorder::{Clip, Recorder};
 use crate::tray::Tray;
 use crate::watch::{Game, Watch};
 
-const USAGE: &str = "usage: replay-recorder          watch for games and record until stopped
-       replay-recorder clip     save a clip from the running recorder
-       replay-recorder record   start recording the whole session to a file, or stop
-       replay-recorder reload   have the running recorder read the settings again
-       replay-recorder stop     stop the running recorder";
+const USAGE: &str = "usage: echo-recorder          watch for games and record until stopped
+       echo-recorder clip     save a clip from the running recorder
+       echo-recorder record   start recording the whole session to a file, or stop
+       echo-recorder reload   have the running recorder read the settings again
+       echo-recorder stop     stop the running recorder";
 
 /// Triggers closer together than this make one clip, as in Medal.
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
@@ -94,14 +94,14 @@ fn signal(event: &str) -> Result<(), Box<dyn Error>> {
     if control::signal(event)? {
         Ok(())
     } else {
-        Err("replay-recorder is not running".into())
+        Err("echo-recorder is not running".into())
     }
 }
 
 fn record() -> Result<(), Box<dyn Error>> {
     let mut config = Config::load(&Config::path())?;
     let Some(control) = Control::claim()? else {
-        return Err("replay-recorder is already running".into());
+        return Err("echo-recorder is already running".into());
     };
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
@@ -927,7 +927,7 @@ mod tests {
     fn a_recording_starts_over_only_when_it_must() {
         let config = Config::default();
         let game_sound = Config {
-            audio: replay_core::config::Audio {
+            audio: echo_core::config::Audio {
                 pc: PcAudio::Game,
                 ..config.audio.clone()
             },

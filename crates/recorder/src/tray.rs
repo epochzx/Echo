@@ -1,5 +1,5 @@
 //! The icon in the system tray, there for as long as the recorder runs: a click opens the
-//! viewer, and a right click offers Open Replay and Exit. It is the recorder's, not the
+//! viewer, and a right click offers Open Echo and Exit. It is the recorder's, not the
 //! viewer's, so that a closed viewer is gone and costs nothing while a game is open.
 //!
 //! It has a thread and a hidden window of its own: a menu that is up holds its thread
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
-use replay_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW};
+use echo_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
@@ -46,10 +46,7 @@ const ICON_ID: u32 = 1;
 
 /// The menu, top to bottom. An item's number is its place here, counted from 1: the menu
 /// answers 0 when it is closed without a choice.
-const MENU: [(Choice, PCWSTR); 2] = [
-    (Choice::Open, w!("Open Replay")),
-    (Choice::Exit, w!("Exit")),
-];
+const MENU: [(Choice, PCWSTR); 2] = [(Choice::Open, w!("Open Echo")), (Choice::Exit, w!("Exit"))];
 
 /// The stop event, which Exit sets.
 static STOP: AtomicIsize = AtomicIsize::new(0);
@@ -145,7 +142,7 @@ fn create() -> Result<HWND> {
         // scaled display.
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
-        let class = w!("ReplayRecorderTray");
+        let class = w!("EchoRecorderTray");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
@@ -170,7 +167,7 @@ fn create() -> Result<HWND> {
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
-            w!("Replay"),
+            w!("Echo"),
             WS_POPUP,
             0,
             0,
@@ -198,7 +195,7 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
 /// Puts the icon up. Explorer refuses while it is not running, and says when it is.
 fn add(window: HWND) {
     let mut tip = [0u16; 128];
-    for (to, from) in tip.iter_mut().zip("Replay".encode_utf16()) {
+    for (to, from) in tip.iter_mut().zip("Echo".encode_utf16()) {
         *to = from;
     }
     let data = NOTIFYICONDATAW {
@@ -336,7 +333,7 @@ fn open_viewer() {
     }
 }
 
-/// Closes the viewer if it is open, and stops the recorder as `replay-recorder stop` does.
+/// Closes the viewer if it is open, and stops the recorder as `echo-recorder stop` does.
 fn exit() {
     let _ = control::signal(VIEWER_CLOSE);
     unsafe {
@@ -521,22 +518,22 @@ mod tests {
 
     #[test]
     fn the_viewer_built_last_is_the_one_opened() {
-        let builds = std::env::temp_dir().join(format!("replay-tray-test-{}", std::process::id()));
+        let builds = std::env::temp_dir().join(format!("echo-tray-test-{}", std::process::id()));
         let release = builds.join("release");
         let debug = builds.join("debug");
         std::fs::create_dir_all(&release).unwrap();
         std::fs::create_dir_all(&debug).unwrap();
-        let recorder = release.join("replay-recorder.exe");
+        let recorder = release.join("echo-recorder.exe");
 
         // No viewer anywhere: the one that would be beside the recorder.
-        assert_eq!(viewer_program(&recorder), release.join("replay-viewer.exe"));
+        assert_eq!(viewer_program(&recorder), release.join("echo-viewer.exe"));
         // The ordinary build is the only viewer there is.
-        std::fs::write(debug.join("replay-viewer.exe"), b"").unwrap();
-        assert_eq!(viewer_program(&recorder), debug.join("replay-viewer.exe"));
+        std::fs::write(debug.join("echo-viewer.exe"), b"").unwrap();
+        assert_eq!(viewer_program(&recorder), debug.join("echo-viewer.exe"));
         // A recorder run from the ordinary build opens the viewer beside it.
         assert_eq!(
-            viewer_program(&debug.join("replay-recorder.exe")),
-            debug.join("replay-viewer.exe")
+            viewer_program(&debug.join("echo-recorder.exe")),
+            debug.join("echo-viewer.exe")
         );
 
         std::fs::remove_dir_all(&builds).unwrap();

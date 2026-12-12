@@ -221,7 +221,7 @@ mod tests {
         );
     }
 
-    /// Lists this PC's devices by name, with no id: `cargo test -p replay-core
+    /// Lists this PC's devices by name, with no id: `cargo test -p echo-core
     /// lists_the_devices -- --ignored --nocapture`.
     #[test]
     #[ignore = "reads this PC's sound devices"]

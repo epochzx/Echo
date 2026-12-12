@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use echo_core::library::{ClipFile, Library};
+use echo_core::mp4::Muted;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::stream::FuturesUnordered;
@@ -11,8 +13,6 @@ use gpui::{
     Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
     SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
 };
-use replay_core::library::{ClipFile, Library};
-use replay_core::mp4::Muted;
 
 use crate::compress::{self, Asked, Done, Failed, QUALITIES, Quality, Stop};
 use crate::widgets::{button, choice};
@@ -113,7 +113,7 @@ impl Compressing {
             Stage::Asking
         } else {
             Stage::Failed {
-                why: "Compressing needs ffmpeg.exe, beside Replay or installed on this PC.".into(),
+                why: "Compressing needs ffmpeg.exe, beside Echo or installed on this PC.".into(),
                 wrong: true,
             }
         };

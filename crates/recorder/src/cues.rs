@@ -10,7 +10,7 @@ use std::f32::consts::TAU;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use replay_core::config::Sounds;
+use echo_core::config::Sounds;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 use windows::core::PCWSTR;
 
@@ -512,8 +512,8 @@ mod tests {
     }
 
     /// The sounds written as WAV files, for the user to listen to and for measuring:
-    /// `cargo test -p replay-recorder the_sounds_as_files -- --ignored`. Nothing is
-    /// played. They go to the folder `REPLAY_CUES` names, or `target\cues`.
+    /// `cargo test -p echo-recorder the_sounds_as_files -- --ignored`. Nothing is
+    /// played. They go to the folder `ECHO_CUES` names, or `target\cues`.
     #[test]
     #[ignore = "writes WAV files for listening to"]
     fn the_sounds_as_files() {
@@ -522,7 +522,7 @@ mod tests {
             ("recording-started", Cue::RecordingStarted.sound()),
             ("recording-ended", Cue::RecordingEnded.sound()),
         ];
-        let folder = std::env::var_os("REPLAY_CUES").map_or_else(
+        let folder = std::env::var_os("ECHO_CUES").map_or_else(
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..\\..\\target\\cues"),
             std::path::PathBuf::from,
         );

@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
-use replay_core::hotkey::{Hotkey, MOUSE_BUTTONS, Tracker};
+use echo_core::hotkey::{Hotkey, MOUSE_BUTTONS, Tracker};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
@@ -78,7 +78,7 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
         .collect();
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("ReplayRecorderInput");
+        let class = w!("EchoRecorderInput");
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
@@ -89,7 +89,7 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("Replay"),
+            w!("Echo"),
             WINDOW_STYLE(0),
             0,
             0,
@@ -293,7 +293,7 @@ fn heard(code: u16, pressed: bool) {
 mod tests {
     use std::time::Duration;
 
-    use replay_core::hotkey::HOLD;
+    use echo_core::hotkey::HOLD;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::Win32::UI::Input::GetRegisteredRawInputDevices;
@@ -388,7 +388,7 @@ mod tests {
     /// clip and record keys can be. It listens to the keyboard for the ten seconds it
     /// takes and keeps nothing. ⚠️ It hears the real keys too: Ctrl, Alt, Shift or Win
     /// going down while it runs ends the hold it is waiting on, and it fails.
-    /// `cargo test -p replay-recorder a_key_held_sets_its_event -- --ignored`
+    /// `cargo test -p echo-recorder a_key_held_sets_its_event -- --ignored`
     #[test]
     #[ignore = "listens to the keyboard for ten seconds, and fails if a modifier is pressed meanwhile"]
     fn a_key_held_sets_its_event_once_and_let_go_early_sets_the_other() {

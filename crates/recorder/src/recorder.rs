@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use replay_core::{config, displays};
+use echo_core::{config, displays};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
@@ -494,7 +494,7 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
-    use replay_core::config::{Audio, Capture, ClipTarget, Codec, PcAudio};
+    use echo_core::config::{Audio, Capture, ClipTarget, Codec, PcAudio};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
@@ -632,11 +632,11 @@ mod tests {
 
     /// Records for a quarter of a minute, the session to a file for the last ten seconds
     /// of it, and reads back what the file says. The file is deleted unless
-    /// `REPLAY_TEST_KEEP` is set, for `ffprobe` to measure it; it shows the screen, so it
+    /// `ECHO_TEST_KEEP` is set, for `ffprobe` to measure it; it shows the screen, so it
     /// is never looked at.
     #[test]
     #[ignore = "records the main display and the PC's sound, not the microphone, to a file \
-                in REPLAY_TEST_FOLDER, or the temporary folder, for a quarter of a minute"]
+                in ECHO_TEST_FOLDER, or the temporary folder, for a quarter of a minute"]
     fn a_session_is_written_to_a_file_while_clips_are_still_kept() {
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
@@ -651,9 +651,9 @@ mod tests {
             mic: false,
             ..Audio::default()
         };
-        let path = std::env::var_os("REPLAY_TEST_FOLDER")
+        let path = std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
-            .join("replay-recorded-test.mp4");
+            .join("echo-recorded-test.mp4");
         let _ = std::fs::remove_file(&path);
 
         let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
@@ -676,8 +676,8 @@ mod tests {
         recorder.stop();
         session::finish();
 
-        let about = replay_core::mp4::about(&path);
-        let bookmarks = replay_core::mp4::bookmarks(&path);
+        let about = echo_core::mp4::about(&path);
+        let bookmarks = echo_core::mp4::bookmarks(&path);
         let size = std::fs::metadata(&path).map_or(0, |file| file.len());
         println!(
             "{}: {size} bytes, runs {:?}, holds {bookmarks:?}; the clip holds {} frames",
@@ -685,7 +685,7 @@ mod tests {
             about.duration,
             clip.frames.len()
         );
-        if std::env::var_os("REPLAY_TEST_KEEP").is_none() {
+        if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             let _ = std::fs::remove_file(&path);
         }
         // From the keyframe before it was asked for, up to a second early, to the end.
@@ -724,7 +724,7 @@ mod tests {
     /// to a second later where it does not. The file shows the screen, is never looked
     /// at, and is deleted.
     #[test]
-    #[ignore = "records the main display, without sound, to a file in REPLAY_TEST_FOLDER, \
+    #[ignore = "records the main display, without sound, to a file in ECHO_TEST_FOLDER, \
                 or the temporary folder, for three seconds"]
     fn a_file_held_off_starts_when_its_time_is_up() {
         const HOLD: Duration = Duration::from_millis(700);
@@ -740,9 +740,9 @@ mod tests {
             mic: false,
             ..Audio::default()
         };
-        let path = std::env::var_os("REPLAY_TEST_FOLDER")
+        let path = std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
-            .join("replay-held-off-test.mp4");
+            .join("echo-held-off-test.mp4");
         let _ = std::fs::remove_file(&path);
 
         let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
@@ -752,7 +752,7 @@ mod tests {
         recorder.stop();
         session::finish();
 
-        let length = replay_core::mp4::about(&path).duration;
+        let length = echo_core::mp4::about(&path).duration;
         let _ = std::fs::remove_file(&path);
         let length = length.expect("a file that says how long it runs");
         let most = ASKED - HOLD;

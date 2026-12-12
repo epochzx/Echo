@@ -1,6 +1,6 @@
 //! The viewer's side of talking to the recorder: is one running, what does it say about
 //! itself, asking it for things, and hearing what its tray icon asks of the viewer. The
-//! names are in `replay_core::control`.
+//! names are in `echo_core::control`.
 
 use std::fs::{self, File};
 use std::io;
@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use futures::channel::mpsc::{self, UnboundedReceiver};
-use replay_core::config::Config;
-use replay_core::control::{
+use echo_core::config::Config;
+use echo_core::control::{
     INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, STOP, SWITCH, Status,
     VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE,
 };
+use futures::channel::mpsc::{self, UnboundedReceiver};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
 };
@@ -36,7 +36,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// What another program asks of the open viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
-    /// To come to the front: Open Replay on the tray icon, or the viewer opened again.
+    /// To come to the front: Open Echo on the tray icon, or the viewer opened again.
     Show,
     /// To close: Exit on the tray icon.
     Close,
@@ -238,7 +238,7 @@ mod tests {
 
     /// Prints what the top bar would say of the recorder that is running, for checking
     /// the two against each other with no window:
-    /// `cargo test -p replay-viewer says_of_the_running_recorder -- --ignored --nocapture`.
+    /// `cargo test -p echo-viewer says_of_the_running_recorder -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a recorder running"]
     fn what_the_top_bar_says_of_the_running_recorder() {

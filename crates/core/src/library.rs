@@ -110,12 +110,12 @@ fn entries(folder: &Path) -> impl Iterator<Item = fs::DirEntry> {
 
 impl Library {
     /// Where a clip of `game` saved at `at` goes. The name follows Medal's pattern with
-    /// our own prefix: `Replay<Game><yyyyMMddHHmmssfff>.mp4`, the game without spaces.
+    /// our own prefix: `Echo<Game><yyyyMMddHHmmssfff>.mp4`, the game without spaces.
     pub fn clip_path(&self, game: &str, at: &ClipTime) -> PathBuf {
         let game_folder = folder_name(game);
         let compact: String = game_folder.split_whitespace().collect();
         self.clips_dir(game).join(format!(
-            "Replay{compact}{:04}{:02}{:02}{:02}{:02}{:02}{:03}.mp4",
+            "Echo{compact}{:04}{:02}{:02}{:02}{:02}{:02}{:03}.mp4",
             at.year, at.month, at.day, at.hour, at.minute, at.second, at.millisecond
         ))
     }
@@ -189,19 +189,19 @@ mod tests {
             millisecond: 74,
         };
         assert_eq!(
-            Library::new(r"D:\Replay").clip_path("Battlefield 6", &at),
-            Path::new(r"D:\Replay\Clips\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
+            Library::new(r"D:\Echo").clip_path("Battlefield 6", &at),
+            Path::new(r"D:\Echo\Clips\Battlefield 6\EchoBattlefield620261211231337074.mp4")
         );
     }
 
     #[test]
     fn lists_clips_newest_first_and_nothing_else() {
-        let root = std::env::temp_dir().join(format!("replay-library-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("echo-library-test-{}", std::process::id()));
         let library = Library::new(&root);
         assert!(library.clips().is_empty(), "no library yet");
 
-        let old = library.clips_dir("Alpha").join("ReplayAlpha1.mp4");
-        let new = library.clips_dir("Beta Game").join("ReplayBetaGame2.MP4");
+        let old = library.clips_dir("Alpha").join("EchoAlpha1.mp4");
+        let new = library.clips_dir("Beta Game").join("EchoBetaGame2.MP4");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         fs::create_dir_all(new.parent().unwrap()).unwrap();
         fs::write(&old, b"12345").unwrap();
@@ -214,7 +214,7 @@ mod tests {
         .unwrap();
         let outside = root.join("Alpha");
         fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("ReplayAlpha3.mp4"), b"not under Clips").unwrap();
+        fs::write(outside.join("EchoAlpha3.mp4"), b"not under Clips").unwrap();
         let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
             .write(true)
@@ -235,29 +235,29 @@ mod tests {
 
     #[test]
     fn a_thumbnail_is_named_for_its_clip() {
-        let library = Library::new(r"D:\Replay");
-        let picture = library.thumbnail_path(Path::new(r"D:\Replay\Clips\Alpha\ReplayAlpha1.mp4"));
-        assert_eq!(picture, library.thumbnails_dir().join("ReplayAlpha1.jpg"));
+        let library = Library::new(r"D:\Echo");
+        let picture = library.thumbnail_path(Path::new(r"D:\Echo\Clips\Alpha\EchoAlpha1.mp4"));
+        assert_eq!(picture, library.thumbnails_dir().join("EchoAlpha1.jpg"));
         // Kept with the settings, never in the clip folder.
-        assert!(!picture.starts_with(r"D:\Replay"));
+        assert!(!picture.starts_with(r"D:\Echo"));
         assert_eq!(library.thumbnails_dir().parent(), Config::path().parent());
     }
 
     #[test]
     fn clips_sit_in_a_folder_for_their_game() {
-        let library = Library::new(r"D:\Replay");
+        let library = Library::new(r"D:\Echo");
         assert_eq!(
             library.clips_dir("Battlefield 6"),
-            Path::new(r"D:\Replay\Clips\Battlefield 6")
+            Path::new(r"D:\Echo\Clips\Battlefield 6")
         );
     }
 
     /// Counts what is in a real clip folder, by game, so the listing can be checked
-    /// without a window: `REPLAY_TEST_LIBRARY=<clip folder>`.
+    /// without a window: `ECHO_TEST_LIBRARY=<clip folder>`.
     #[test]
     #[ignore = "reads a real clip folder"]
     fn counts_the_clips_in_a_folder() {
-        let folder = std::env::var("REPLAY_TEST_LIBRARY").expect("REPLAY_TEST_LIBRARY");
+        let folder = std::env::var("ECHO_TEST_LIBRARY").expect("ECHO_TEST_LIBRARY");
         let mut games = std::collections::BTreeMap::new();
         for clip in Library::new(folder).clips() {
             *games.entry(clip.game).or_insert(0) += 1;

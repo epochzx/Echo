@@ -1,4 +1,4 @@
-//! Puts the app's icon and its name ("Replay", what Task Manager shows) into the viewer's
+//! Puts the app's icon and its name ("Echo", what Task Manager shows) into the viewer's
 //! program file, where Windows and the window both look for them. Both are compiled
 //! already (`assets/icon.res`, see `docs/viewer.md`), so nothing but the linker runs.
 //!
@@ -17,7 +17,7 @@ fn main() {
     bake_key();
 }
 
-/// Copies the builder's key file (`%APPDATA%\Replay\steamgriddb.key`, where `art.rs` looks
+/// Copies the builder's key file (`%APPDATA%\Echo\steamgriddb.key`, where `art.rs` looks
 /// for one when the program runs) into the build's own folder, where `art.rs` takes it in
 /// with `include_bytes!`. No key file bakes in nothing, and the build still passes.
 ///
@@ -26,7 +26,7 @@ fn main() {
 fn bake_key() {
     println!("cargo:rerun-if-env-changed=APPDATA");
     let key = std::env::var_os("APPDATA")
-        .map(|home| PathBuf::from(home).join("Replay").join("steamgriddb.key"))
+        .map(|home| PathBuf::from(home).join("Echo").join("steamgriddb.key"))
         .and_then(|file| {
             println!("cargo:rerun-if-changed={}", file.display());
             std::fs::read(file).ok()

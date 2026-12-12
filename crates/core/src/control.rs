@@ -9,16 +9,16 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, Games};
 
 /// A mutex the one running recorder holds for as long as it lives.
-pub const INSTANCE: &str = "Local\\Replay.Recorder";
+pub const INSTANCE: &str = "Local\\Echo.Recorder";
 /// Events anyone may set to ask the running recorder for something.
-pub const CLIP: &str = "Local\\Replay.Recorder.Clip";
-pub const STOP: &str = "Local\\Replay.Recorder.Stop";
+pub const CLIP: &str = "Local\\Echo.Recorder.Clip";
+pub const STOP: &str = "Local\\Echo.Recorder.Stop";
 /// Read the settings file again and carry on with what it says.
-pub const RELOAD: &str = "Local\\Replay.Recorder.Reload";
+pub const RELOAD: &str = "Local\\Echo.Recorder.Reload";
 /// Start recording the whole session to a file, or stop if it is being recorded.
-pub const RECORD: &str = "Local\\Replay.Recorder.Record";
+pub const RECORD: &str = "Local\\Echo.Recorder.Record";
 /// A block of shared memory holding the recorder's [`Status`].
-pub const STATUS: &str = "Local\\Replay.Recorder.Status";
+pub const STATUS: &str = "Local\\Echo.Recorder.Status";
 
 /// Bytes of shared memory behind [`STATUS`]: a change counter, a length, then the text.
 pub const STATUS_SIZE: usize = 8192;
@@ -27,10 +27,10 @@ pub const STATUS_HEADER: usize = 8;
 
 /// Clip another of the open games. An event carries nothing, so which game goes in
 /// [`WANTED`] first.
-pub const SWITCH: &str = "Local\\Replay.Recorder.Switch";
+pub const SWITCH: &str = "Local\\Echo.Recorder.Switch";
 /// A block of shared memory holding one number: the process id of the game [`SWITCH`]
 /// asks for, as [`Status::games`] lists it.
-pub const WANTED: &str = "Local\\Replay.Recorder.Wanted";
+pub const WANTED: &str = "Local\\Echo.Recorder.Wanted";
 pub const WANTED_SIZE: usize = 4;
 /// The most open games the status lists, so the note always fits its memory.
 pub const GAMES_LISTED: usize = 8;
@@ -39,15 +39,15 @@ pub const GAMES_LISTED: usize = 8;
 pub const PICTURE_PATH: usize = 260;
 
 /// A mutex the one open viewer holds for as long as its window is open.
-pub const VIEWER: &str = "Local\\Replay.Viewer";
+pub const VIEWER: &str = "Local\\Echo.Viewer";
 /// Events anyone may set to ask the open viewer for something: to come to the front, and
 /// to close.
-pub const VIEWER_SHOW: &str = "Local\\Replay.Viewer.Show";
-pub const VIEWER_CLOSE: &str = "Local\\Replay.Viewer.Close";
+pub const VIEWER_SHOW: &str = "Local\\Echo.Viewer.Show";
+pub const VIEWER_CLOSE: &str = "Local\\Echo.Viewer.Close";
 
 /// The file name, without `.exe`, of each program that is part of this app.
-pub const RECORDER_EXE: &str = "replay-recorder";
-pub const VIEWER_EXE: &str = "replay-viewer";
+pub const RECORDER_EXE: &str = "echo-recorder";
+pub const VIEWER_EXE: &str = "echo-viewer";
 
 /// True for a program that is part of this app. A clip is never filed under one.
 pub fn is_ours(app: &str) -> bool {
@@ -234,8 +234,8 @@ mod tests {
 
     #[test]
     fn our_own_programs_are_recognised() {
-        assert!(is_ours("replay-viewer"));
-        assert!(is_ours("Replay-Recorder"));
+        assert!(is_ours("echo-viewer"));
+        assert!(is_ours("Echo-Recorder"));
         assert!(!is_ours("bf6"));
     }
 }

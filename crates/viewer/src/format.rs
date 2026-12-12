@@ -2,11 +2,11 @@
 
 use std::time::{Duration, SystemTime};
 
+use echo_core::config::{Capture, ClipTarget, Hotkeys, PcAudio};
+use echo_core::control::{OpenGame, Status};
+use echo_core::hotkey::Hotkey;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use replay_core::config::{Capture, ClipTarget, Hotkeys, PcAudio};
-use replay_core::control::{OpenGame, Status};
-use replay_core::hotkey::Hotkey;
 
 /// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
 pub fn size(bytes: u64) -> String {
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn the_top_bar_says_what_a_clip_would_be_of() {
-        use replay_core::config::Config;
+        use echo_core::config::Config;
 
         let status = |app: &str, whole_display, target| {
             let mut config = Config::default();
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn the_top_bar_says_when_the_session_is_recorded_whole() {
-        use replay_core::config::Config;
+        use echo_core::config::Config;
 
         let status = |app: &str, whole_display, target| {
             let mut config = Config::default();
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn games_are_offered_to_switch_between_only_when_there_is_a_choice() {
-        use replay_core::config::Config;
+        use echo_core::config::Config;
 
         let status = |titles: &[&str], target| {
             let mut config = Config::default();

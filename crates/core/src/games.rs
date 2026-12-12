@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_program_in_a_steam_game_has_that_games_title() {
-        let root = std::env::temp_dir().join(format!("replay-games-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("echo-games-test-{}", std::process::id()));
         let steam = root.join("Steam");
         let second = root.join("Second Library");
         fs::create_dir_all(steam.join("steamapps")).unwrap();

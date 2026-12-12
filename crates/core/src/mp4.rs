@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn a_muted_file_keeps_its_date() {
-        let path = std::env::temp_dir().join(format!("replay-muted-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("echo-muted-test-{}", std::process::id()));
         std::fs::write(&path, clip()).unwrap();
         let then = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         File::options()
@@ -814,12 +814,12 @@ mod tests {
     }
 
     /// Mutes a real clip and reads it back, to see that a clip as the recorder writes it
-    /// takes the box: `REPLAY_TEST_CLIP=<a copy of a clip> cargo test -p replay-core
+    /// takes the box: `ECHO_TEST_CLIP=<a copy of a clip> cargo test -p echo-core
     /// mutes_a_real_clip -- --ignored`. ⚠️ The file is written to: give it a copy.
     #[test]
-    #[ignore = "writes into the clip named by REPLAY_TEST_CLIP"]
+    #[ignore = "writes into the clip named by ECHO_TEST_CLIP"]
     fn mutes_a_real_clip() {
-        let clip = std::path::PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("a clip"));
+        let clip = std::path::PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("a clip"));
         let before = about(&clip);
         let details = std::fs::metadata(&clip).unwrap();
         assert!(before.duration.is_some());

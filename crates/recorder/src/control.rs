@@ -1,13 +1,13 @@
 //! How the running recorder is told to do things from outside, and how it says what it is
-//! doing: named Windows events and a block of shared memory. `replay-recorder clip`,
+//! doing: named Windows events and a block of shared memory. `echo-recorder clip`,
 //! `record` and `stop` set the events, the viewer sets them too, and the hotkeys set the
 //! clip and record events, so there is one path for every trigger. The names are in
-//! `replay_core`.
+//! `echo_core`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub use replay_core::control::{CLIP, RECORD, STOP};
-use replay_core::control::{
+pub use echo_core::control::{CLIP, RECORD, STOP};
+use echo_core::control::{
     INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status, WANTED, WANTED_SIZE,
 };
 use windows::Win32::Foundation::{

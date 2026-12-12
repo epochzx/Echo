@@ -183,7 +183,7 @@ mod tests {
             &[track(b"vide"), track(b"soun"), track(b"soun")].concat(),
         );
         let file = [make(b"ftyp", b"isom"), make(b"mdat", &[5; 100]), moov].concat();
-        let path = std::env::temp_dir().join(format!("replay-mp4-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("echo-mp4-test-{}", std::process::id()));
         std::fs::write(&path, &file).unwrap();
         play_first_sound_track_only(&path).unwrap();
         let after = std::fs::read(&path).unwrap();

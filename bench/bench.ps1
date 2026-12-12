@@ -48,7 +48,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-namespace Replay {
+namespace Echo {
     public sealed class PdhQuery : IDisposable {
         [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhOpenQueryW(string source, IntPtr user, out IntPtr query);
         [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern int PdhAddEnglishCounterW(IntPtr query, string path, IntPtr user, out IntPtr counter);
@@ -236,7 +236,7 @@ function Get-Stat($values) {
 
 $rows = [System.Collections.Generic.List[object]]::new()
 $failed = 0
-$query = [Replay.PdhQuery]::new()
+$query = [Echo.PdhQuery]::new()
 $unavailable = @(foreach ($k in $counterPaths.Keys) { if (-not $query.Add($k, $counterPaths[$k])) { $k } })
 $null = $query.Collect()    # rate counters measure from this first reading
 Update-Targets

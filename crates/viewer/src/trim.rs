@@ -10,9 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use replay_core::library::{ClipTime, Library};
-use replay_core::mp4::{Bookmark, Muted};
-use replay_core::tracks;
+use echo_core::library::{ClipTime, Library};
+use echo_core::mp4::{Bookmark, Muted};
+use echo_core::tracks;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_E_INVALIDSTREAMNUMBER,
     MF_MT_MAJOR_TYPE, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SOURCE_READER_ANY_STREAM,
@@ -69,18 +69,18 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
         eprintln!("every sound track is marked to play at once: {e}");
     }
     // What the gallery shows a cut clip by.
-    if let Err(e) = replay_core::mp4::mark_trimmed(into) {
+    if let Err(e) = echo_core::mp4::mark_trimmed(into) {
         eprintln!("the clip is not marked as trimmed: {e}");
     }
     // A cut of a compressed clip is as compressed as the clip, and is not offered again.
-    if replay_core::mp4::about(clip).compressed
-        && let Err(e) = replay_core::mp4::mark_compressed(into)
+    if echo_core::mp4::about(clip).compressed
+        && let Err(e) = echo_core::mp4::mark_compressed(into)
     {
         eprintln!("the cut is not marked as compressed: {e}");
     }
     // A cut of a recording keeps the bookmarks that fall inside it.
-    let bookmarks = carried(&replay_core::mp4::bookmarks(clip), cut);
-    if let Err(e) = replay_core::mp4::mark_bookmarks(into, &bookmarks) {
+    let bookmarks = carried(&echo_core::mp4::bookmarks(clip), cut);
+    if let Err(e) = echo_core::mp4::mark_bookmarks(into, &bookmarks) {
         eprintln!("the cut does not have the recording's bookmarks: {e}");
     }
     Ok(cut)
@@ -103,7 +103,7 @@ fn carried(bookmarks: &[Bookmark], cut: Cut) -> Vec<Bookmark> {
 /// player. The cut is whole and plays either way, so a failure here is not a failed cut.
 fn mute(cut: &Path, muted: Muted) {
     if muted.any()
-        && let Err(e) = replay_core::mp4::mark_muted(cut, muted)
+        && let Err(e) = echo_core::mp4::mark_muted(cut, muted)
     {
         eprintln!("the cut does not say what is muted in it: {e}");
     }
@@ -453,20 +453,19 @@ mod tests {
     }
 
     /// Saves a cut both ways, on a copy of a clip in a folder of its own:
-    /// `REPLAY_TEST_CLIP=<clip of 4 s or more> REPLAY_TEST_FOLDER=<empty folder>
-    /// cargo test -p replay-viewer saves_a_cut -- --ignored --nocapture`.
+    /// `ECHO_TEST_CLIP=<clip of 4 s or more> ECHO_TEST_FOLDER=<empty folder>
+    /// cargo test -p echo-viewer saves_a_cut -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a clip, and leaves a copy of it in the Recycle Bin"]
     fn saves_a_cut_as_a_copy_and_over_the_clip() {
         use std::time::SystemTime;
 
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
-        let folder =
-            PathBuf::from(std::env::var_os("REPLAY_TEST_FOLDER").expect("REPLAY_TEST_FOLDER"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        let folder = PathBuf::from(std::env::var_os("ECHO_TEST_FOLDER").expect("ECHO_TEST_FOLDER"));
         let library = Library::new(&folder);
         let mine = library
             .clips_dir("Test Game")
-            .join("ReplayTestGame20260101000000000.mp4");
+            .join("EchoTestGame20260101000000000.mp4");
         fs::create_dir_all(mine.parent().unwrap()).unwrap();
         fs::copy(&clip, &mine).unwrap();
         // As a recording has them: one before the part cut out, one inside it.
@@ -475,7 +474,7 @@ mod tests {
             pressed: Duration::from_millis(pressed),
         };
         let recorded = [bookmark(500, 900), bookmark(2000, 2500)];
-        replay_core::mp4::mark_bookmarks(&mine, &recorded).unwrap();
+        echo_core::mp4::mark_bookmarks(&mine, &recorded).unwrap();
         let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         fs::File::options()
             .write(true)
@@ -483,7 +482,7 @@ mod tests {
             .unwrap()
             .set_modified(then)
             .unwrap();
-        let whole = replay_core::mp4::duration(&mine).expect("the clip's length");
+        let whole = echo_core::mp4::duration(&mine).expect("the clip's length");
         let (from, to) = (Duration::from_millis(1400), Duration::from_millis(3200));
         let near = |length: Duration, wanted: f64| (length.as_secs_f64() - wanted).abs() < 0.1;
 
@@ -491,16 +490,16 @@ mod tests {
         let copy = save_copy(&mine, &library, "Test Game", from, to, Muted::default()).unwrap();
         assert_ne!(copy, mine);
         assert_eq!(copy.parent(), mine.parent());
-        let copied = replay_core::mp4::duration(&copy).expect("the copy's length");
+        let copied = echo_core::mp4::duration(&copy).expect("the copy's length");
         assert!(near(copied, 2.2), "the copy runs {copied:?}");
-        assert_eq!(replay_core::mp4::duration(&mine), Some(whole));
+        assert_eq!(echo_core::mp4::duration(&mine), Some(whole));
         // The copy says it was cut down; the clip it was cut from does not.
-        assert!(replay_core::mp4::about(&copy).trimmed);
-        assert!(!replay_core::mp4::about(&mine).trimmed);
-        assert!(!replay_core::mp4::about(&copy).muted.any());
+        assert!(echo_core::mp4::about(&copy).trimmed);
+        assert!(!echo_core::mp4::about(&mine).trimmed);
+        assert!(!echo_core::mp4::about(&copy).muted.any());
         // The copy starts on the keyframe at 1 s, and has the bookmark that is inside it.
-        assert_eq!(replay_core::mp4::bookmarks(&copy), [bookmark(1000, 1500)]);
-        assert_eq!(replay_core::mp4::bookmarks(&mine), recorded);
+        assert_eq!(echo_core::mp4::bookmarks(&copy), [bookmark(1000, 1500)]);
+        assert_eq!(echo_core::mp4::bookmarks(&mine), recorded);
 
         // Over the clip: the same name and date, the cut inside, nothing left beside it,
         // and muted as it was in the player.
@@ -509,15 +508,15 @@ mod tests {
             mic: true,
         };
         let cut = save_over(&mine, from, to, no_mic).unwrap();
-        assert_eq!(replay_core::mp4::about(&mine).muted, no_mic);
+        assert_eq!(echo_core::mp4::about(&mine).muted, no_mic);
         assert_eq!(cut.start, Duration::from_secs(1));
         assert!(near(cut.length, 2.2), "the cut runs {:?}", cut.length);
         assert!(!mine.with_extension("mp4.partial").exists());
         assert_eq!(fs::metadata(&mine).unwrap().modified().unwrap(), then);
-        let length = replay_core::mp4::duration(&mine).expect("the cut's length");
+        let length = echo_core::mp4::duration(&mine).expect("the cut's length");
         assert!(near(length, 2.2), "the clip now runs {length:?}");
-        assert!(replay_core::mp4::about(&mine).trimmed);
-        assert_eq!(replay_core::mp4::bookmarks(&mine), [bookmark(1000, 1500)]);
+        assert!(echo_core::mp4::about(&mine).trimmed);
+        assert_eq!(echo_core::mp4::bookmarks(&mine), [bookmark(1000, 1500)]);
 
         // A cut of a cut: Windows reads a clip that carries the mark, and the new one
         // carries it once.
@@ -530,7 +529,7 @@ mod tests {
             no_mic,
         )
         .unwrap();
-        let shorter = replay_core::mp4::about(&again);
+        let shorter = echo_core::mp4::about(&again);
         assert!(shorter.trimmed);
         assert_eq!(shorter.muted, no_mic);
         assert!(
@@ -544,21 +543,21 @@ mod tests {
     }
 
     /// Cuts a real clip so the result can be measured (never watched):
-    /// `REPLAY_TEST_CLIP=<clip> REPLAY_TEST_CUT=<new file> REPLAY_TEST_FROM=<seconds>
-    /// REPLAY_TEST_TO=<seconds> cargo test -p replay-viewer cuts_a_clip -- --ignored --nocapture`.
+    /// `ECHO_TEST_CLIP=<clip> ECHO_TEST_CUT=<new file> ECHO_TEST_FROM=<seconds>
+    /// ECHO_TEST_TO=<seconds> cargo test -p echo-viewer cuts_a_clip -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a clip"]
     fn cuts_a_clip() {
         let seconds = |name: &str| {
             Duration::from_secs_f64(std::env::var(name).expect(name).parse().expect(name))
         };
-        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
-        let into = PathBuf::from(std::env::var_os("REPLAY_TEST_CUT").expect("REPLAY_TEST_CUT"));
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        let into = PathBuf::from(std::env::var_os("ECHO_TEST_CUT").expect("ECHO_TEST_CUT"));
         let cut = trim(
             &clip,
             &into,
-            seconds("REPLAY_TEST_FROM"),
-            seconds("REPLAY_TEST_TO"),
+            seconds("ECHO_TEST_FROM"),
+            seconds("ECHO_TEST_TO"),
         )
         .unwrap();
         println!(

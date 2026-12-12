@@ -7,14 +7,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use echo_core::control::Status;
+use echo_core::library::{ClipFile, Library};
+use echo_core::mp4::Muted;
 use gpui::{
     Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
     SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
     linear_color_stop, linear_gradient, prelude::*, px,
 };
-use replay_core::control::Status;
-use replay_core::library::{ClipFile, Library};
-use replay_core::mp4::Muted;
 
 use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
@@ -88,7 +88,7 @@ impl Viewer {
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = cx.new(|cx| Settings::new(window, cx));
         let library = Library::new(&settings.read(cx).saved().library_dir);
-        // `REPLAY_SHOW=player` opens on the newest clip, for a look without a click.
+        // `ECHO_SHOW=player` opens on the newest clip, for a look without a click.
         let played = ["player", "playing", "trimmed"]
             .into_iter()
             .any(crate::shown)

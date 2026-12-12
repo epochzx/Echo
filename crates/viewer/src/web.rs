@@ -35,7 +35,7 @@ pub fn get(address: &str, key: Option<&str>, most: usize) -> Result<Answer, Stri
     let failed = |step: &str| format!("{step} {host}: {}", Error::from_thread().message());
     unsafe {
         let session = Handle::of(WinHttpOpen(
-            w!("Replay"),
+            w!("Echo"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -174,14 +174,14 @@ mod tests {
     }
 
     /// Fetches an address for real and prints what came back:
-    /// `REPLAY_TEST_ADDRESS=<https address> cargo test -p replay-viewer fetches_an_address
-    /// -- --ignored --nocapture`. `REPLAY_TEST_MADE_UP_KEY=<letters and digits>` sends that
+    /// `ECHO_TEST_ADDRESS=<https address> cargo test -p echo-viewer fetches_an_address
+    /// -- --ignored --nocapture`. `ECHO_TEST_MADE_UP_KEY=<letters and digits>` sends that
     /// as the key, for seeing how a wrong one is answered. ⚠️ Never the user's own key.
     #[test]
-    #[ignore = "goes online: needs REPLAY_TEST_ADDRESS"]
+    #[ignore = "goes online: needs ECHO_TEST_ADDRESS"]
     fn fetches_an_address() {
-        let address = std::env::var("REPLAY_TEST_ADDRESS").expect("REPLAY_TEST_ADDRESS");
-        let key = std::env::var("REPLAY_TEST_MADE_UP_KEY").ok();
+        let address = std::env::var("ECHO_TEST_ADDRESS").expect("ECHO_TEST_ADDRESS");
+        let key = std::env::var("ECHO_TEST_MADE_UP_KEY").ok();
         let answer = get(&address, key.as_deref(), 32 * 1024 * 1024).expect("an answer");
         println!("status {}, {} bytes", answer.status, answer.body.len());
         let start = String::from_utf8_lossy(&answer.body[..answer.body.len().min(120)]);

@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_file_with_no_icon_has_no_logo() {
-        let file = std::env::temp_dir().join(format!("replay-logo-{}.txt", std::process::id()));
+        let file = std::env::temp_dir().join(format!("echo-logo-{}.txt", std::process::id()));
         std::fs::write(&file, "no icon in here").unwrap();
         assert!(icon(&file, SIDE).is_none());
         assert!(from(&[file.display().to_string()]).is_none());
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_first_file_that_gives_a_logo_is_the_one_used() {
-        let folder = std::env::temp_dir().join(format!("replay-logo-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("echo-logo-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         // A JPEG of one colour: red 200, green 40, blue 10.
         let jpeg = folder.join("3478031915eb3bbb2e8835a209aeafe066cb0d92.jpg");
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn art_is_a_band_of_the_picture_dimmed_into_the_bar() {
-        let folder = std::env::temp_dir().join(format!("replay-art-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("echo-art-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         // Steam's shape of picture, in one colour: red 240, green 120, blue 20.
         let file = folder.join("library_hero.jpg");
@@ -326,13 +326,13 @@ mod tests {
     }
 
     /// Writes the art in a file as it is drawn behind a game's name, to be looked at:
-    /// `REPLAY_TEST_ART=<jpg> REPLAY_TEST_PICTURE=<jpg> cargo test -p replay-viewer
+    /// `ECHO_TEST_ART=<jpg> ECHO_TEST_PICTURE=<jpg> cargo test -p echo-viewer
     /// writes_the_art -- --ignored`.
     #[test]
-    #[ignore = "needs REPLAY_TEST_ART and REPLAY_TEST_PICTURE"]
+    #[ignore = "needs ECHO_TEST_ART and ECHO_TEST_PICTURE"]
     fn writes_the_art() {
-        let file = std::env::var("REPLAY_TEST_ART").expect("REPLAY_TEST_ART");
-        let to = std::env::var("REPLAY_TEST_PICTURE").expect("REPLAY_TEST_PICTURE");
+        let file = std::env::var("ECHO_TEST_ART").expect("ECHO_TEST_ART");
+        let to = std::env::var("ECHO_TEST_PICTURE").expect("ECHO_TEST_PICTURE");
         let made = backdrop(Path::new(&file), [0x16, 0x17, 0x1c]).expect("art");
         image::RgbImage::from_fn(made.width(), made.height(), |x, y| {
             let pixel = made.get_pixel(x, y);
@@ -343,13 +343,13 @@ mod tests {
     }
 
     /// Writes a file's logo as a JPEG over grey, to be looked at or measured:
-    /// `REPLAY_TEST_LOGO=<program or jpg> REPLAY_TEST_PICTURE=<jpg> cargo test -p
-    /// replay-viewer writes_a_logo -- --ignored --nocapture`.
+    /// `ECHO_TEST_LOGO=<program or jpg> ECHO_TEST_PICTURE=<jpg> cargo test -p
+    /// echo-viewer writes_a_logo -- --ignored --nocapture`.
     #[test]
-    #[ignore = "needs REPLAY_TEST_LOGO and REPLAY_TEST_PICTURE"]
+    #[ignore = "needs ECHO_TEST_LOGO and ECHO_TEST_PICTURE"]
     fn writes_a_logo() {
-        let file = std::env::var("REPLAY_TEST_LOGO").expect("REPLAY_TEST_LOGO");
-        let to = std::env::var("REPLAY_TEST_PICTURE").expect("REPLAY_TEST_PICTURE");
+        let file = std::env::var("ECHO_TEST_LOGO").expect("ECHO_TEST_LOGO");
+        let to = std::env::var("ECHO_TEST_PICTURE").expect("ECHO_TEST_PICTURE");
         let logo = pixels(Path::new(&file)).expect("a logo");
         let flat = image::RgbImage::from_fn(logo.width(), logo.height(), |x, y| {
             let pixel = logo.get_pixel(x, y);

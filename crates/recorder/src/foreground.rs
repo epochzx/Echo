@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use replay_core::games::{self, SteamGames};
+use echo_core::games::{self, SteamGames};
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -398,7 +398,7 @@ mod tests {
 
     /// Prints the programs that have ended and that Windows still gives a path for, because
     /// something holds on to them: why a path is no sign that a program is running.
-    /// `cargo test -p replay-recorder ended_but_still_named -- --ignored --nocapture`.
+    /// `cargo test -p echo-recorder ended_but_still_named -- --ignored --nocapture`.
     #[test]
     #[ignore = "prints the programs that have ended on this PC"]
     fn ended_but_still_named() {
@@ -413,7 +413,7 @@ mod tests {
     }
 
     /// Prints what every running program would be called and whether it counts as a game:
-    /// `cargo test -p replay-recorder every_running_program -- --ignored --nocapture`.
+    /// `cargo test -p echo-recorder every_running_program -- --ignored --nocapture`.
     #[test]
     #[ignore = "prints the programs running on this PC"]
     fn every_running_program() {
