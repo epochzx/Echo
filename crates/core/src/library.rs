@@ -1,6 +1,6 @@
-//! Where clips live. The clip folder holds one folder per game and nothing else:
-//! `<clip folder>\<Game>\<clip>.mp4`. The gallery's pictures of them are the app's own and
-//! are kept with its settings, out of the clip folder.
+//! Where clips live. The clip folder holds a `Clips` folder with one folder per game in
+//! it: `<clip folder>\Clips\<Game>\<clip>.mp4`. The gallery's pictures of them are the
+//! app's own and are kept with its settings, out of the clip folder.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,9 +27,14 @@ impl Library {
         &self.root
     }
 
+    /// The folder holding every game's folder.
+    fn games_dir(&self) -> PathBuf {
+        self.root.join("Clips")
+    }
+
     /// The folder holding one game's clips.
     pub fn clips_dir(&self, game: &str) -> PathBuf {
-        self.root.join(folder_name(game))
+        self.games_dir().join(folder_name(game))
     }
 
     /// Where the gallery's pictures are kept: beside the settings file.
@@ -48,7 +53,7 @@ impl Library {
     /// opening a clip, so a large library lists at once. No library yet gives no clips.
     pub fn clips(&self) -> Vec<ClipFile> {
         let mut clips = Vec::new();
-        for game in entries(&self.root) {
+        for game in entries(&self.games_dir()) {
             if !game.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
@@ -173,7 +178,7 @@ mod tests {
         };
         assert_eq!(
             Library::new(r"D:\Replay").clip_path("Battlefield 6", &at),
-            Path::new(r"D:\Replay\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
+            Path::new(r"D:\Replay\Clips\Battlefield 6\ReplayBattlefield620261211231337074.mp4")
         );
     }
 
@@ -190,7 +195,14 @@ mod tests {
         fs::write(&old, b"12345").unwrap();
         fs::write(&new, b"123").unwrap();
         fs::write(old.with_extension("mp4.partial"), b"half written").unwrap();
-        fs::write(root.join("stray.mp4"), b"not in a game folder").unwrap();
+        fs::write(
+            root.join("Clips").join("stray.mp4"),
+            b"not in a game folder",
+        )
+        .unwrap();
+        let outside = root.join("Alpha");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("ReplayAlpha3.mp4"), b"not under Clips").unwrap();
         let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
             .write(true)
@@ -210,7 +222,7 @@ mod tests {
     #[test]
     fn a_thumbnail_is_named_for_its_clip() {
         let library = Library::new(r"D:\Replay");
-        let picture = library.thumbnail_path(Path::new(r"D:\Replay\Alpha\ReplayAlpha1.mp4"));
+        let picture = library.thumbnail_path(Path::new(r"D:\Replay\Clips\Alpha\ReplayAlpha1.mp4"));
         assert_eq!(picture, library.thumbnails_dir().join("ReplayAlpha1.jpg"));
         // Kept with the settings, never in the clip folder.
         assert!(!picture.starts_with(r"D:\Replay"));
@@ -222,7 +234,20 @@ mod tests {
         let library = Library::new(r"D:\Replay");
         assert_eq!(
             library.clips_dir("Battlefield 6"),
-            Path::new(r"D:\Replay\Battlefield 6")
+            Path::new(r"D:\Replay\Clips\Battlefield 6")
         );
+    }
+
+    /// Counts what is in a real clip folder, by game, so the listing can be checked
+    /// without a window: `REPLAY_TEST_FOLDER=<clip folder>`.
+    #[test]
+    #[ignore = "reads a real clip folder"]
+    fn counts_the_clips_in_a_folder() {
+        let folder = std::env::var("REPLAY_TEST_FOLDER").expect("REPLAY_TEST_FOLDER");
+        let mut games = std::collections::BTreeMap::new();
+        for clip in Library::new(folder).clips() {
+            *games.entry(clip.game).or_insert(0) += 1;
+        }
+        println!("clips by game: {games:?}");
     }
 }
