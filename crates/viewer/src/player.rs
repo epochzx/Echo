@@ -22,7 +22,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
-use crate::widgets::{ClipAction, button, clip_menu, dots, icon, icon_by_words};
+use crate::widgets::{ClipAction, Compression, button, clip_menu, dots, icon, icon_by_words};
 use crate::{files, filmstrip, format, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
@@ -114,6 +114,9 @@ pub enum Event {
     /// The player has let go of the clip at this path for another, and this is to be
     /// written into its file (`write_muted`): which of its sounds are muted.
     Left(PathBuf, Muted),
+    /// Compress was picked from the clip's menu. What comes of it is to be muted as the
+    /// clip is here.
+    Compress(ClipFile, Muted),
 }
 
 /// What on the trim bar the mouse has hold of.
@@ -147,6 +150,10 @@ pub struct Player {
     mic: bool,
     /// Which of them the clip's file says are muted.
     said: Muted,
+    /// The clip's file says it was compressed already, and its menu does not offer it.
+    compressed: bool,
+    /// The window is compressing the clip, or waiting to: its menu brings the box back.
+    compressing: bool,
     /// Where in a recording each clip saved during it starts, in seconds. None in a clip.
     bookmarks: Vec<f64>,
     /// The engine has said it is playing, and not since that it stopped.
@@ -202,7 +209,8 @@ impl Player {
         cx: &mut Context<Self>,
     ) -> Self {
         // A clip is opened as it was left: with what was muted in it still muted.
-        let said = replay_core::mp4::about(&clip.path).muted;
+        let about = replay_core::mp4::about(&clip.path);
+        let said = about.muted;
         let mut player = Self {
             clip,
             library,
@@ -218,6 +226,8 @@ impl Player {
             game: !said.game,
             mic: !said.mic,
             said,
+            compressed: about.compressed,
+            compressing: false,
             bookmarks: Vec::new(),
             rolling: false,
             sound_due: false,
@@ -274,7 +284,9 @@ impl Player {
         for picture in self.strip.drain(..).flatten() {
             cx.drop_image(picture, Some(window));
         }
-        // Read each time: a cut saved over the file has only the ones still in it.
+        // Read each time: the file may be another, compressed since or a cut of this one.
+        self.compressed = replay_core::mp4::about(&self.clip.path).compressed;
+        // And a cut saved over the file has only the bookmarks still in it.
         self.bookmarks = replay_core::mp4::bookmarks(&self.clip.path)
             .iter()
             .map(|bookmark| bookmark.start.as_secs_f64())
@@ -413,6 +425,11 @@ impl Player {
         } else {
             self.said
         }
+    }
+
+    /// Takes the keyboard back, after something over the player had it.
+    pub fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.keys, cx);
     }
 
     /// Lets go of the clip's file for good, and gives what is then to be written into it
@@ -636,7 +653,16 @@ impl Player {
     fn asked(&mut self, action: ClipAction, window: &mut Window, cx: &mut Context<Self>) {
         self.show_menu(false, cx);
         match action {
-            // Compress is here for when it is built; for now it only closes the menu.
+            // The window asks how, and does it.
+            // Asked again of a clip that is being compressed, its box comes back.
+            ClipAction::Compress if !self.busy() || self.compressing => {
+                // The box lies where the picture is, so the clip stands still under it.
+                if let Some(video) = &self.video {
+                    video.pause();
+                }
+                self.playing = false;
+                cx.emit(Event::Compress(self.clip.clone(), self.muted()));
+            }
             ClipAction::Compress => {}
             ClipAction::ShowInFolder => self.show_in_folder(cx),
             ClipAction::Delete => self.delete(window, cx),
@@ -838,6 +864,54 @@ impl Player {
         cx.notify();
     }
 
+    /// The window is to compress the clip. Nothing here touches the clip until that has
+    /// ended (`compressing_ended`). It is told once when Compress is pressed, with
+    /// `let_go` false, and again as the work begins on a clip that is to be replaced:
+    /// the clip is then let go of as for a Save, since it cannot be replaced while it is
+    /// held open to play or pictures are being made of it.
+    pub fn compressing_began(&mut self, let_go: bool, cx: &mut Context<Self>) {
+        if let Some(video) = &self.video {
+            video.pause();
+            if let_go {
+                video.close();
+            }
+        }
+        if let_go {
+            self.video = None;
+            self.making = None;
+        }
+        self.playing = false;
+        self.saving = true;
+        self.compressing = true;
+        self.problem = None;
+        cx.notify();
+    }
+
+    /// Compressing has ended. `written` is the compressed clip, which plays from here on
+    /// as a cut does after a save: the clip under its own name, or the new clip in place
+    /// of the one it was made of. With none written the clip is as it was, and the window
+    /// has said why. `let_go` is whether the clip was let go of for it.
+    pub fn compressing_ended(
+        &mut self,
+        let_go: bool,
+        muted: Muted,
+        written: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compressing = false;
+        match written {
+            Some(clip) => self.saved(let_go, muted, Ok(clip), window, cx),
+            None => {
+                self.saving = false;
+                if let_go {
+                    self.open(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     /// A save has ended. The cut is what plays from here on: the clip cut down under its
     /// own name, or the copy in place of the clip it was made of. `muted` is what the cut
     /// was written with.
@@ -987,9 +1061,12 @@ impl Player {
                     div()
                         .relative()
                         .child(
-                            clip_menu(cx.listener(|this, action: &ClipAction, window, cx| {
-                                this.asked(*action, window, cx);
-                            }))
+                            clip_menu(
+                                Compression::of(self.compressing, self.compressed),
+                                cx.listener(|this, action: &ClipAction, window, cx| {
+                                    this.asked(*action, window, cx);
+                                }),
+                            )
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
                                     // A press on the button closes the menu itself.

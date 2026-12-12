@@ -8,14 +8,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Entity, MouseDownEvent, ObjectFit, Pixels, RenderImage, SharedString,
-    Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img, prelude::*, px,
+    Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
+    SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
+    prelude::*, px,
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
 use replay_core::mp4::Muted;
 
-use crate::gallery::{Gallery, Open, Recording};
+use crate::compress::Quality;
+use crate::compressing::{self, Compressing};
+use crate::gallery::{Compress, Gallery, Open, Recording};
 use crate::player::Player;
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
@@ -43,6 +46,15 @@ pub struct Viewer {
     settings: Entity<Settings>,
     /// The clip being played, which takes the gallery's place while it is.
     player: Option<Entity<Player>>,
+    /// The clip being compressed, or asked about: its box, and the work once begun.
+    compressing: Option<Entity<Compressing>>,
+    /// That box is showing, over the clips or the player. Closed, work under way goes on.
+    boxed: bool,
+    /// The player that clip was open in when compressing it was asked for.
+    compressing_from: Option<EntityId>,
+    /// What that box was last left on, which the next one opens on: the quality, and
+    /// whether the clip is replaced.
+    chosen: (Quality, bool),
     /// What the running recorder says about itself; `None` when none is running.
     recorder: Option<Option<Status>>,
     /// When a recorder was started from here and has not been seen running yet.
@@ -67,7 +79,9 @@ pub struct Viewer {
     _switched: Task<()>,
     _saved: Subscription,
     _opened: Subscription,
+    _compress: Subscription,
     _player: Option<Subscription>,
+    _compressing: Option<Subscription>,
 }
 
 impl Viewer {
@@ -86,6 +100,13 @@ impl Viewer {
             &gallery,
             window,
             |this: &mut Self, _, open: &Open, window, cx| this.play(open.0.clone(), window, cx),
+        );
+        let compress = cx.subscribe_in(
+            &gallery,
+            window,
+            |this: &mut Self, _, asked: &Compress, window, cx| {
+                this.compress(asked.0.clone(), None, window, cx);
+            },
         );
         let saved = cx.subscribe(&settings, |this: &mut Self, _, saved: &Saved, cx| {
             let library = Library::new(&saved.0.library_dir);
@@ -109,6 +130,11 @@ impl Viewer {
             gallery,
             settings,
             player: None,
+            compressing: None,
+            boxed: false,
+            compressing_from: None,
+            // The same quality, in the clip's place: what compressing is for.
+            chosen: (Quality::default(), true),
             recorder: link::look(),
             starting: None,
             switching: false,
@@ -124,7 +150,9 @@ impl Viewer {
             _switched: Task::ready(()),
             _saved: saved,
             _opened: opened,
+            _compress: compress,
             _player: None,
+            _compressing: None,
         };
         viewer.find_logo(cx);
         viewer.find_art(cx);
@@ -188,6 +216,11 @@ impl Viewer {
         let status = self.recorder.as_ref().and_then(Option::as_ref);
         if self.switching && format::switchable(status).is_empty() {
             self.switch_list(false, cx);
+        }
+        // A clip waiting to be compressed until the game is closed hears that it has been.
+        if let Some(compressing) = self.compressing.clone() {
+            let played = self.played();
+            compressing.update(cx, |compressing, cx| compressing.played(played, cx));
         }
         if refresh && self.page == Page::Clips {
             self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
@@ -277,9 +310,7 @@ impl Viewer {
         self.switching = open;
         // A clip being played has its picture in a window of its own, which would lie
         // over the list.
-        if let Some(player) = &self.player {
-            player.update(cx, |player, _| player.cover(open));
-        }
+        self.cover(cx);
         cx.notify();
     }
 
@@ -391,22 +422,174 @@ impl Viewer {
 
     /// Plays `clip` where the gallery was.
     fn play(&mut self, clip: ClipFile, window: &mut Window, cx: &mut Context<Self>) {
+        // Not the clip that is being compressed: nothing can take the place of a clip the
+        // player holds open, and leaving it would write into a file ffmpeg is reading.
+        let spoken_for = self.compressing.as_ref().is_some_and(|compressing| {
+            let compressing = compressing.read(cx);
+            compressing.under_way() && compressing.clip() == clip.path
+        });
+        if spoken_for {
+            return;
+        }
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
         let player = cx.new(|cx| Player::new(clip, library, window, cx));
-        self._player = Some(cx.subscribe(
+        self._player = Some(cx.subscribe_in(
             &player,
-            |this: &mut Self, _, event: &player::Event, cx| match event {
+            window,
+            |this: &mut Self, _, event: &player::Event, window, cx| match event {
                 player::Event::Closed => this.show(Page::Clips, cx),
                 player::Event::Changed(clip) => {
                     this.gallery
                         .update(cx, |gallery, cx| gallery.forget(clip, cx));
                 }
                 player::Event::Left(clip, muted) => this.write_muted(clip.clone(), *muted, cx),
+                player::Event::Compress(clip, muted) => {
+                    this.compress(clip.clone(), Some(*muted), window, cx);
+                }
             },
         ));
         self.player = Some(player);
         self.page = Page::Clips;
         cx.notify();
+    }
+
+    /// Opens the box that compresses `clip`, over whatever is showing. `muted` is given
+    /// for a clip open in the player: what is muted in it there, which the compressed
+    /// clip is to say of itself.
+    fn compress(
+        &mut self,
+        clip: ClipFile,
+        muted: Option<Muted>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // One clip at a time: asked for while one is under way, that one's box comes back.
+        if let Some(compressing) = &self.compressing {
+            compressing.update(cx, |compressing, cx| compressing.take_keys(window, cx));
+            self.boxed = true;
+            self.cover(cx);
+            cx.notify();
+            return;
+        }
+        let library = Library::new(&self.settings.read(cx).saved().library_dir);
+        let (chosen, played) = (self.chosen, self.played());
+        let compressing =
+            cx.new(|cx| Compressing::new(clip, library, chosen, muted, played, window, cx));
+        self._compressing = Some(cx.subscribe_in(
+            &compressing,
+            window,
+            |this: &mut Self, compressing, event: &compressing::Event, window, cx| match event {
+                // The clip is spoken for from here: its card says so, and the player it
+                // is open in leaves it alone.
+                compressing::Event::Asked => {
+                    this.chosen = compressing.read(cx).chosen();
+                    let clip = compressing.read(cx).clip().to_owned();
+                    this.gallery
+                        .update(cx, |gallery, cx| gallery.set_compressing(Some(clip), cx));
+                    if let Some(player) = this.compressed_from() {
+                        player.update(cx, |player, cx| player.compressing_began(false, cx));
+                    }
+                }
+                compressing::Event::Began { replace } => {
+                    if let Some(player) = this.compressed_from().filter(|_| *replace) {
+                        player.update(cx, |player, cx| player.compressing_began(true, cx));
+                    }
+                }
+                compressing::Event::Ended {
+                    let_go,
+                    muted,
+                    written,
+                } => {
+                    this.gallery
+                        .update(cx, |gallery, cx| gallery.set_compressing(None, cx));
+                    let clip = written.as_ref().map(|done| done.clip.clone());
+                    match this.compressed_from() {
+                        // The player plays what was written, and says so itself
+                        // (`player::Event::Changed`).
+                        Some(player) => {
+                            let muted = muted.unwrap_or_default();
+                            player.update(cx, |player, cx| {
+                                player.compressing_ended(*let_go, muted, clip, window, cx);
+                            });
+                        }
+                        None => {
+                            if let Some(clip) = clip {
+                                this.gallery
+                                    .update(cx, |gallery, cx| gallery.forget(&clip, cx));
+                            }
+                        }
+                    }
+                    // With the box closed, a clip that came out smaller says so on its
+                    // card and that is all; one that did not brings the box back to say why.
+                    if !this.boxed {
+                        if written.is_some() {
+                            this.compressing_over();
+                        } else {
+                            compressing.update(cx, |compressing, cx| {
+                                compressing.take_keys(window, cx);
+                            });
+                            this.boxed = true;
+                            this.cover(cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                compressing::Event::Closed => {
+                    this.chosen = compressing.read(cx).chosen();
+                    this.boxed = false;
+                    // Work under way goes on without its box.
+                    if !compressing.read(cx).under_way() {
+                        this.compressing_over();
+                    }
+                    this.cover(cx);
+                    // The keys are the player's again: the box had them.
+                    if let Some(player) = &this.player {
+                        player.update(cx, |player, cx| player.take_keys(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        // Asked for from the player, when what is muted there is given.
+        self.compressing_from = muted
+            .and(self.player.as_ref())
+            .map(|player| player.entity_id());
+        self.compressing = Some(compressing);
+        self.boxed = true;
+        self.cover(cx);
+        cx.notify();
+    }
+
+    /// The player the clip being compressed was open in when that was asked for, if it is
+    /// still the one showing: it left the clip alone meanwhile and plays what comes of it.
+    fn compressed_from(&self) -> Option<Entity<Player>> {
+        self.player
+            .clone()
+            .filter(|player| Some(player.entity_id()) == self.compressing_from)
+    }
+
+    /// Lets go of the clip that was compressed, or was not after all, and of its box.
+    fn compressing_over(&mut self) {
+        self.compressing = None;
+        self._compressing = None;
+        self.compressing_from = None;
+        self.boxed = false;
+    }
+
+    /// The game being played, by name, if the recorder says one is.
+    fn played(&self) -> Option<SharedString> {
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        format::played(status).map(|game| game.to_owned().into())
+    }
+
+    /// Takes the picture of a clip being played off the window while something of the
+    /// window's own shows where it is, and puts it back after: the picture is a window of
+    /// its own, which would lie over the list of open games or the box that compresses.
+    fn cover(&self, cx: &mut Context<Self>) {
+        let covered = self.switching || self.boxed;
+        if let Some(player) = &self.player {
+            player.update(cx, |player, _| player.cover(covered));
+        }
     }
 
     /// Writes into a clip the player has let go of which of its sounds are muted, and has
@@ -750,13 +933,29 @@ impl Render for Viewer {
             })
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .child(match (self.page, &self.player) {
                         (Page::Clips, Some(player)) => player.clone().into_any_element(),
                         (Page::Clips, None) => self.gallery.clone().into_any_element(),
                         (Page::Settings, _) => self.settings.clone().into_any_element(),
-                    }),
+                    })
+                    // Over whichever of them shows, and not over the top bar: the window
+                    // can still be moved and closed.
+                    .when_some(
+                        self.compressing.clone().filter(|_| self.boxed),
+                        |under, compressing| {
+                            under.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .child(compressing),
+                            )
+                        },
+                    ),
             )
     }
 }

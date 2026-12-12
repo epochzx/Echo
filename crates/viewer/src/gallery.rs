@@ -27,7 +27,9 @@ use replay_core::mp4::About;
 
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
-use crate::widgets::{ClipAction, button, clip_menu, danger_button, dots, icon, icon_by_words};
+use crate::widgets::{
+    ClipAction, Compression, button, clip_menu, danger_button, dots, icon, icon_by_words,
+};
 use crate::{files, format, theme};
 
 /// Space around the grid and between cards.
@@ -84,6 +86,9 @@ pub struct Gallery {
     drag: Option<Drag>,
     /// The clip whose menu is open, and where on the window the menu's corner is.
     menu: Option<(PathBuf, Point<Pixels>)>,
+    /// The clip being compressed, or waiting to be: its card says so where its size is,
+    /// and it is neither played nor deleted meanwhile.
+    compressing: Option<PathBuf>,
     /// Why the last thing asked of a clip's menu did not happen.
     problem: Option<SharedString>,
     /// The session being recorded whole, which has a card until its file is a clip.
@@ -188,6 +193,11 @@ pub struct Open(pub ClipFile);
 
 impl EventEmitter<Open> for Gallery {}
 
+/// Compress was picked from a clip's menu.
+pub struct Compress(pub ClipFile);
+
+impl EventEmitter<Compress> for Gallery {}
+
 /// The scrollbar being dragged: where the mouse went down and how far the list was
 /// scrolled then.
 #[derive(Clone, Copy)]
@@ -238,6 +248,7 @@ impl Gallery {
             cache: cx.new(|cx| PictureCache::new(PICTURES_KEPT, cx)),
             drag: None,
             menu: None,
+            compressing: None,
             problem: None,
             recording: None,
             live: None,
@@ -435,6 +446,14 @@ impl Gallery {
         // from the start without building every row.
         self.list
             .reset_with_uniform_height(self.rows.len(), self.row_height);
+    }
+
+    /// Says which clip is being compressed, or that none is any longer.
+    pub fn set_compressing(&mut self, clip: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.compressing != clip {
+            self.compressing = clip;
+            cx.notify();
+        }
     }
 
     /// Drops what is remembered of a clip whose file was written again under the same
@@ -901,6 +920,7 @@ impl Gallery {
             .as_ref()
             .is_some_and(|(open, _)| *open == clip.path);
         let selected = self.selected.contains(&clip.path);
+        let compressing = self.compressing.as_deref() == Some(clip.path.as_path());
         // The circle that selects a clip shows on the card under the mouse, and on every
         // card once any is selected.
         let circles_show = !self.selected.is_empty();
@@ -1058,9 +1078,33 @@ impl Gallery {
                                     .truncate()
                                     .child(clip.game.clone()),
                             )
-                            .child(div().text_xs().text_color(theme::muted()).truncate().child(
-                                format!("{} \u{b7} {}", format::size(clip.size), format::age(age)),
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    // Green for a clip made smaller, and while it is
+                                    // being: then the words stand where its size does.
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .when(compressing || about.compressed, |size| {
+                                                size.text_color(theme::smaller())
+                                            })
+                                            .child(if compressing {
+                                                "Compressing...".to_owned()
+                                            } else {
+                                                format::size(clip.size)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("\u{b7} {}", format::age(age))),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1089,14 +1133,26 @@ impl Gallery {
     /// The menu for one clip, with its corner at `at`.
     fn clip_menu(&self, clip: &Path, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let clip = clip.to_owned();
+        // A clip is compressed once: one that says it has been is not offered it again.
+        let compressed = self.about.get(&clip).is_some_and(|about| about.compressed);
+        let under_way = self.compressing.as_deref() == Some(clip.as_path());
         deferred(
             anchored().position(at).snap_to_window().child(
                 clip_menu(
+                    Compression::of(under_way, compressed),
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
-                        // Compress is here for when it is built; for now it only closes
-                        // the menu.
+                        // Not while ffmpeg is reading it, or about to take its place.
+                        ClipAction::Delete if under_way => {
+                            this.menu = None;
+                            cx.notify();
+                        }
+                        // The window asks how, and does it.
                         ClipAction::Compress => {
                             this.menu = None;
+                            let asked = this.all.iter().find(|file| file.path == clip).cloned();
+                            if let Some(asked) = asked {
+                                cx.emit(Compress(asked));
+                            }
                             cx.notify();
                         }
                         ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
@@ -1195,6 +1251,8 @@ impl Gallery {
             .clips
             .iter()
             .filter(|clip| self.selected.contains(&clip.path))
+            // Not the one ffmpeg is reading, or about to take the place of.
+            .filter(|clip| self.compressing.as_deref() != Some(clip.path.as_path()))
             .map(|clip| clip.path.clone())
             .collect();
         if clips.is_empty() {

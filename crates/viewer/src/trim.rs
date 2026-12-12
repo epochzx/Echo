@@ -72,6 +72,12 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     if let Err(e) = replay_core::mp4::mark_trimmed(into) {
         eprintln!("the clip is not marked as trimmed: {e}");
     }
+    // A cut of a compressed clip is as compressed as the clip, and is not offered again.
+    if replay_core::mp4::about(clip).compressed
+        && let Err(e) = replay_core::mp4::mark_compressed(into)
+    {
+        eprintln!("the cut is not marked as compressed: {e}");
+    }
     // A cut of a recording keeps the bookmarks that fall inside it.
     let bookmarks = carried(&replay_core::mp4::bookmarks(clip), cut);
     if let Err(e) = replay_core::mp4::mark_bookmarks(into, &bookmarks) {
@@ -113,15 +119,7 @@ pub fn save_copy(
     end: Duration,
     muted: Muted,
 ) -> Result<PathBuf, Problem> {
-    let mut at = now();
-    let mut copy = library.clip_path(game, &at);
-    while copy.exists() {
-        at.millisecond = (at.millisecond + 1) % 1000;
-        copy = library.clip_path(game, &at);
-    }
-    if let Some(folder) = copy.parent() {
-        fs::create_dir_all(folder)?;
-    }
+    let copy = new_clip(library, game)?;
     // Written under another name and renamed when whole, so the gallery never lists half
     // a clip.
     let partial = copy.with_extension("mp4.partial");
@@ -131,6 +129,57 @@ pub fn save_copy(
         let _ = fs::remove_file(&partial);
     })?;
     Ok(copy)
+}
+
+/// Where a new clip of `game` made now goes: a name no clip has, in a folder that is there.
+pub(crate) fn new_clip(library: &Library, game: &str) -> std::io::Result<PathBuf> {
+    let mut at = now();
+    let mut clip = library.clip_path(game, &at);
+    while clip.exists() {
+        at.millisecond = (at.millisecond + 1) % 1000;
+        clip = library.clip_path(game, &at);
+    }
+    if let Some(folder) = clip.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    Ok(clip)
+}
+
+/// Puts the file at `partial` in `clip`'s place: the clip as it was goes to the Recycle
+/// Bin, and what replaces it has its name and the date `saved`, the clip's own. Nothing
+/// must hold the clip open. If the clip cannot be put in the bin, `partial` is removed
+/// and the clip stays.
+pub(crate) fn take_the_place_of(
+    partial: &Path,
+    clip: &Path,
+    saved: std::time::SystemTime,
+) -> Result<(), Problem> {
+    // A player that has just let go of the clip may take a moment to have done so.
+    let mut binned = files::recycle(clip);
+    for _ in 0..RECYCLE_TRIES {
+        if binned.is_ok() {
+            break;
+        }
+        std::thread::sleep(RECYCLE_WAIT);
+        binned = files::recycle(clip);
+    }
+    if let Err(e) = binned {
+        let _ = fs::remove_file(partial);
+        return Err(format!("the clip as it was could not be put in the Recycle Bin: {e}").into());
+    }
+    fs::rename(partial, clip).map_err(|e| {
+        format!(
+            "the clip as it was is in the Recycle Bin, and what was to replace it is at {} \
+             but could not be given its name: {e}",
+            partial.display()
+        )
+    })?;
+    // Its place in the gallery is by when it was clipped, not when it was written again.
+    let _ = fs::File::options()
+        .write(true)
+        .open(clip)
+        .and_then(|file| file.set_modified(saved));
+    Ok(())
 }
 
 /// Cuts `clip` itself down to the part from `start` to `end`. The clip as it was goes to
@@ -146,31 +195,7 @@ pub fn save_over(
     let partial = clip.with_extension("mp4.partial");
     let cut = trim(clip, &partial, start, end)?;
     mute(&partial, muted);
-    // A player that has just let go of the clip may take a moment to have done so.
-    let mut binned = files::recycle(clip);
-    for _ in 0..RECYCLE_TRIES {
-        if binned.is_ok() {
-            break;
-        }
-        std::thread::sleep(RECYCLE_WAIT);
-        binned = files::recycle(clip);
-    }
-    if let Err(e) = binned {
-        let _ = fs::remove_file(&partial);
-        return Err(format!("the clip as it was could not be put in the Recycle Bin: {e}").into());
-    }
-    fs::rename(&partial, clip).map_err(|e| {
-        format!(
-            "the clip as it was is in the Recycle Bin, and the cut is at {} but could not \
-             be given its name: {e}",
-            partial.display()
-        )
-    })?;
-    // Its place in the gallery is by when it was clipped, not when it was cut.
-    let _ = fs::File::options()
-        .write(true)
-        .open(clip)
-        .and_then(|file| file.set_modified(saved));
+    take_the_place_of(&partial, clip, saved)?;
     Ok(cut)
 }
 

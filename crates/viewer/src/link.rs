@@ -247,9 +247,10 @@ mod tests {
             .expect("its status note");
         let (state, game) = format::clipping(Some(&status));
         println!(
-            "top bar: {state} {} (session: {})",
+            "top bar: {state} {} (session: {}, a game played: {:?})",
             game.unwrap_or_default(),
-            status.session
+            status.session,
+            format::played(Some(&status))
         );
     }
 }

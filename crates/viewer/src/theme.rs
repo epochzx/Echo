@@ -61,6 +61,12 @@ pub fn problem() -> Rgba {
     rgb(0xf87171)
 }
 
+/// A clip made smaller: the size of a compressed clip on its card, and what compressing
+/// is reckoned to bring a clip down to.
+pub fn smaller() -> Rgba {
+    rgb(0x4ade80)
+}
+
 /// Behind a clip's length, over its picture.
 pub fn badge() -> Rgba {
     rgba(0x000000b8)

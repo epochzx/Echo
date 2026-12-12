@@ -6,6 +6,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod art;
+mod compress;
+mod compressing;
 mod files;
 mod filmstrip;
 mod format;

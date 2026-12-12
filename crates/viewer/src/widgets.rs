@@ -160,9 +160,35 @@ pub fn dots() -> Div {
         .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme::muted())))
 }
 
+/// What a clip's menu says of compressing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    /// It can be: the line asks for it.
+    Offered,
+    /// It is being, or is waiting to be: the line brings its box back.
+    UnderWay,
+    /// It has been, and is not offered it again: the line says so and takes no click.
+    Done,
+}
+
+impl Compression {
+    /// `under_way` for the clip being compressed now, `compressed` for one whose file
+    /// says it has been.
+    pub fn of(under_way: bool, compressed: bool) -> Self {
+        match (under_way, compressed) {
+            (true, _) => Self::UnderWay,
+            (false, true) => Self::Done,
+            (false, false) => Self::Offered,
+        }
+    }
+}
+
 /// A clip's menu: the same lines on a card and in the player. `asked` hears which line
 /// was clicked; the caller places it, and closes it on a press elsewhere.
-pub fn clip_menu(asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+pub fn clip_menu(
+    compression: Compression,
+    asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let asked = Rc::new(asked);
     let ask = |action: ClipAction| {
         let asked = asked.clone();
@@ -180,7 +206,14 @@ pub fn clip_menu(asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static) -
         .border_color(theme::border())
         .bg(theme::raised())
         .shadow_lg()
-        .child(menu_item("compress", COMPRESS, "Compress").on_click(ask(ClipAction::Compress)))
+        .child(match compression {
+            Compression::Done => done_menu_item("compress", COMPRESS, "Compressed"),
+            Compression::UnderWay => menu_item("compress", COMPRESS, "Compressing...")
+                .on_click(ask(ClipAction::Compress)),
+            Compression::Offered => {
+                menu_item("compress", COMPRESS, "Compress").on_click(ask(ClipAction::Compress))
+            }
+        })
         .child(
             menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
         )
@@ -205,6 +238,23 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
                 .text_size(px(14.))
                 .text_color(theme::muted()),
         )
+        .child(label)
+}
+
+/// A line of a clip's menu for something already done to the clip: dimmed, and nothing
+/// happens under the mouse or on a click.
+fn done_menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .text_color(theme::faint())
+        .child(icon_by_words(glyph).text_size(px(14.)))
         .child(label)
 }
 
