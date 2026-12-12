@@ -639,7 +639,8 @@ mod tests {
     /// tracks, 25 s or more> cargo test -p echo-viewer holds_play_up -- --ignored
     /// --nocapture`. Nothing shows and nothing is heard. `ECHO_TEST_NOT_REAL_TIME` in the
     /// environment takes the engine out of its real-time mode first, for what the mode
-    /// saves. ⚠️ The engine starts its count of frames again at a change and posts it a
+    /// saves, and `ECHO_TEST_NOT_MUTED` plays the clip's sound as the player does, which
+    /// is for a clip of silence only. ⚠️ The engine starts its count of frames again at a change and posts it a
     /// few frames at a time, so four or five fewer drawn after a change is the count.
     #[test]
     #[ignore = "needs a silent clip named by ECHO_TEST_CLIP"]
@@ -675,6 +676,10 @@ mod tests {
         assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
         let sounds = video.tracks().iter().filter(|(sound, _)| *sound).count();
         video.play_sound_track(0);
+        // As the player has it. ⚠️ Only ever on a clip of silence.
+        if std::env::var_os("ECHO_TEST_NOT_MUTED").is_some() {
+            video.mute(false);
+        }
         video.play();
         wait(None, Duration::from_secs(2));
         println!(
