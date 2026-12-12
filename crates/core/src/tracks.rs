@@ -76,7 +76,10 @@ fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
 }
 
 /// The contents of each box named `kind` directly inside `data`, as ranges of `data`.
-fn boxes<'a>(data: &'a [u8], kind: &'a [u8; 4]) -> impl Iterator<Item = Range<usize>> + 'a {
+pub(crate) fn boxes<'a>(
+    data: &'a [u8],
+    kind: &'a [u8; 4],
+) -> impl Iterator<Item = Range<usize>> + 'a {
     let mut at = 0;
     std::iter::from_fn(move || {
         while at + 8 <= data.len() {

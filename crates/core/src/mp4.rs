@@ -7,6 +7,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::tracks::boxes;
+
 /// The largest `moov` box read into memory. A clip's is a few hundred kilobytes.
 const MOOV_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -33,6 +35,12 @@ const BOOKMARKS: [u8; 16] = [
 ];
 /// The most of that box that is read: over a hundred thousand bookmarks.
 const BOOKMARKS_LIMIT: u64 = 1024 * 1024;
+
+/// The name of our fourth box, which says the viewer has compressed the clip's picture
+/// again. Every such pass loses a little, so a clip is given one.
+const COMPRESSED: [u8; 16] = [
+    0x3c, 0x97, 0x1a, 0xe5, 0x48, 0xd2, 0x4e, 0x06, 0x8b, 0x74, 0xf0, 0x29, 0xa6, 0x5d, 0xc1, 0x83,
+];
 
 /// A moment in a session recorded whole at which the clip key was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +86,25 @@ pub struct About {
     pub trimmed: bool,
     /// Which of its sounds are muted: the file carries that mark too.
     pub muted: Muted,
+    /// The viewer has compressed its picture again: the file carries that mark as well.
+    pub compressed: bool,
+}
+
+/// What a clip's file holds: how its picture is compressed and how many sounds it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Streams {
+    /// The four letters the file names its picture's compression by (`hvc1`, `avc1`).
+    /// `None` for a file with no picture.
+    pub picture: Option<[u8; 4]>,
+    /// How many sound tracks it has.
+    pub sounds: usize,
+}
+
+/// What the file at `path` holds. `None` if it is not an MP4 that says so.
+pub fn streams(path: &Path) -> Option<Streams> {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    streams_in(&mut file, length)
 }
 
 /// What the file at `path` says about its clip. A file that cannot be read says nothing.
@@ -101,7 +128,15 @@ pub fn duration(path: &Path) -> Option<Duration> {
 pub fn mark_trimmed(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
-    mark_in(&mut file, length)
+    mark_in(&mut file, length, &TRIMMED)
+}
+
+/// Marks the clip at `path` as compressed again by the viewer, as `mark_trimmed` marks a
+/// cut: a box of our own added to the end of the file. Marking twice adds one.
+pub fn mark_compressed(path: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    mark_in(&mut file, length, &COMPRESSED)
 }
 
 /// Writes into the clip at `path` which of its sounds are muted. The first time it is a
@@ -178,16 +213,64 @@ fn bookmark_in(
     add_box(file, length, whole, &BOOKMARKS, &listed)
 }
 
-fn mark_in(file: &mut (impl Read + Write + Seek), length: u64) -> io::Result<()> {
+/// Adds the box of ours named `name`, which says something by being there, unless the
+/// file has it already.
+fn mark_in(file: &mut (impl Read + Write + Seek), length: u64, name: &[u8; 16]) -> io::Result<()> {
     let mut marked = false;
     let whole = each_box(file, length, |kind, contents, file| {
-        marked |= our_box(kind, contents, file)? == Some(TRIMMED);
+        marked |= our_box(kind, contents, file)? == Some(*name);
         Ok(())
     })?;
     if marked {
         return Ok(());
     }
-    add_box(file, length, whole, &TRIMMED, &[])
+    add_box(file, length, whole, name, &[])
+}
+
+fn streams_in(file: &mut (impl Read + Seek), length: u64) -> Option<Streams> {
+    let mut streams = None;
+    let _ = each_box(file, length, |kind, contents, file| {
+        if kind == b"moov" && contents <= MOOV_LIMIT {
+            let mut moov = vec![0; contents as usize];
+            file.read_exact(&mut moov)?;
+            streams = Some(streams_of(&moov));
+        }
+        Ok(())
+    });
+    streams
+}
+
+/// Works on the contents of a `moov` box: each track says what it holds, and a picture's
+/// says how it is compressed.
+fn streams_of(moov: &[u8]) -> Streams {
+    let mut streams = Streams::default();
+    for track in boxes(moov, b"trak") {
+        let track = &moov[track];
+        for media in boxes(track, b"mdia") {
+            let media = &track[media];
+            // Version and flags, four unused bytes, then what the track holds.
+            let holds = boxes(media, b"hdlr")
+                .next()
+                .and_then(|handler| media[handler].get(8..12));
+            match holds {
+                Some(b"soun") => streams.sounds += 1,
+                Some(b"vide") if streams.picture.is_none() => {
+                    streams.picture = compression(media);
+                }
+                _ => {}
+            }
+        }
+    }
+    streams
+}
+
+/// The name a track's frames are described under, from the contents of its `mdia` box.
+fn compression(media: &[u8]) -> Option<[u8; 4]> {
+    let information = &media[boxes(media, b"minf").next()?];
+    let table = &information[boxes(information, b"stbl").next()?];
+    let described = &table[boxes(table, b"stsd").next()?];
+    // Version and flags, how many descriptions, then the first one's size and its name.
+    described.get(12..16)?.try_into().ok()
 }
 
 fn mute_in(file: &mut (impl Read + Write + Seek), length: u64, muted: Muted) -> io::Result<()> {
@@ -249,6 +332,7 @@ fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
         }
         match our_box(kind, contents, file)? {
             Some(TRIMMED) => about.trimmed = true,
+            Some(COMPRESSED) => about.compressed = true,
             Some(MUTED) if contents > MUTED.len() as u64 => {
                 let mut byte = [0];
                 file.read_exact(&mut byte)?;
@@ -385,8 +469,72 @@ mod tests {
     fn marked(file: Vec<u8>) -> io::Result<Vec<u8>> {
         let length = file.len() as u64;
         let mut file = Cursor::new(file);
-        mark_in(&mut file, length)?;
+        mark_in(&mut file, length, &TRIMMED)?;
         Ok(file.into_inner())
+    }
+
+    fn compressed(file: Vec<u8>) -> io::Result<Vec<u8>> {
+        let length = file.len() as u64;
+        let mut file = Cursor::new(file);
+        mark_in(&mut file, length, &COMPRESSED)?;
+        Ok(file.into_inner())
+    }
+
+    #[test]
+    fn a_compressed_clip_says_so_beside_its_other_marks() {
+        assert!(!about_of(clip()).compressed);
+        let small = compressed(clip()).unwrap();
+        assert_eq!(small.len(), clip().len() + 24);
+        assert_eq!(small[..clip().len()], clip()[..]);
+        let said = about_of(small.clone());
+        assert!(said.compressed && !said.trimmed);
+        assert_eq!(said.duration, Some(Duration::from_secs(1)));
+        // Marked again, it is the same file; marked as cut, it is both.
+        assert_eq!(compressed(small.clone()).unwrap(), small);
+        let both = about_of(marked(small).unwrap());
+        assert!(both.compressed && both.trimmed);
+    }
+
+    /// A track holding `holds` (`vide`, `soun`) whose frames are described as `named`.
+    fn track(holds: &[u8; 4], named: &[u8; 4]) -> Vec<u8> {
+        let mut handler = vec![0; 8];
+        handler.extend_from_slice(holds);
+        let mut described = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16];
+        described.extend_from_slice(named);
+        described.extend_from_slice(&[0; 8]);
+        let table = boxed(b"stbl", &boxed(b"stsd", &described));
+        let media = [boxed(b"hdlr", &handler), boxed(b"minf", &table)].concat();
+        boxed(b"trak", &boxed(b"mdia", &media))
+    }
+
+    #[test]
+    fn a_clip_says_how_its_picture_is_compressed_and_how_many_sounds_it_has() {
+        let moov = [
+            old_header(600),
+            track(b"vide", b"hvc1"),
+            track(b"soun", b"mp4a"),
+            track(b"soun", b"mp4a"),
+            track(b"soun", b"mp4a"),
+        ]
+        .concat();
+        let mut file = boxed(b"ftyp", b"isom");
+        file.extend(boxed(b"moov", &moov));
+        file.extend(boxed(b"mdat", &[7; 300]));
+        let length = file.len() as u64;
+        assert_eq!(
+            streams_in(&mut Cursor::new(file), length),
+            Some(Streams {
+                picture: Some(*b"hvc1"),
+                sounds: 3,
+            })
+        );
+        // A file with no tracks holds nothing; one that is no MP4 does not say.
+        let length = clip().len() as u64;
+        assert_eq!(
+            streams_in(&mut Cursor::new(clip()), length),
+            Some(Streams::default())
+        );
+        assert_eq!(streams_in(&mut Cursor::new(vec![0xff; 64]), 64), None);
     }
 
     fn about_of(file: Vec<u8>) -> About {
