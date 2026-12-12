@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -21,6 +21,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 use replay_core::library::{ClipFile, Library};
+use replay_core::mp4::About;
 
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{button, danger_button, icon, icon_by_words};
@@ -67,7 +68,8 @@ pub struct Gallery {
     /// False until the library has been read once.
     listed: bool,
     pictures: HashMap<PathBuf, Picture>,
-    lengths: HashMap<PathBuf, Option<Duration>>,
+    /// What each clip's file says about it: how long it runs and whether it was trimmed.
+    about: HashMap<PathBuf, About>,
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
     drag: Option<Drag>,
@@ -195,7 +197,7 @@ impl Gallery {
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             listed: false,
             pictures: HashMap::new(),
-            lengths: HashMap::new(),
+            about: HashMap::new(),
             thumbnails: Thumbnails::start(made),
             cache: cx.new(|cx| PictureCache::new(PICTURES_KEPT, cx)),
             drag: None,
@@ -361,7 +363,7 @@ impl Gallery {
         let picture = self.library.thumbnail_path(clip);
         let _ = std::fs::remove_file(&picture);
         self.pictures.remove(clip);
-        self.lengths.remove(clip);
+        self.about.remove(clip);
         self.cache
             .update(cx, |cache, cx| cache.forget(&picture, cx));
         self.read_lengths(cx);
@@ -369,12 +371,12 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Reads how long each clip runs, for the clips not read yet.
+    /// Reads how long each clip runs and whether it was trimmed, for the clips not read yet.
     fn read_lengths(&mut self, cx: &mut Context<Self>) {
         let unread: Vec<PathBuf> = self
             .all
             .iter()
-            .filter(|clip| !self.lengths.contains_key(&clip.path))
+            .filter(|clip| !self.about.contains_key(&clip.path))
             .map(|clip| clip.path.clone())
             .collect();
         if unread.is_empty() {
@@ -387,14 +389,14 @@ impl Gallery {
                     .background_spawn(async move {
                         some.into_iter()
                             .map(|clip| {
-                                let length = replay_core::mp4::duration(&clip);
-                                (clip, length)
+                                let about = replay_core::mp4::about(&clip);
+                                (clip, about)
                             })
                             .collect::<Vec<_>>()
                     })
                     .await;
                 let kept = this.update(cx, |this, cx| {
-                    this.lengths.extend(read);
+                    this.about.extend(read);
                     cx.notify();
                 });
                 if kept.is_err() {
@@ -648,7 +650,7 @@ impl Gallery {
         let clip = self.clips[index].clone();
         let picture = self.picture(&clip.path);
         let no_picture = matches!(self.pictures.get(&clip.path), Some(Picture::Missing));
-        let length = self.lengths.get(&clip.path).copied().flatten();
+        let about = self.about.get(&clip.path).copied().unwrap_or_default();
         let age = SystemTime::now()
             .duration_since(clip.saved)
             .unwrap_or_default();
@@ -719,17 +721,27 @@ impl Gallery {
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
-                    .when_some(length, |frame, length| {
+                    .when_some(about.duration, |frame, length| {
                         frame.child(
                             div()
                                 .absolute()
                                 .right_2()
                                 .bottom_2()
                                 .px_1p5()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .rounded_sm()
                                 .bg(theme::badge())
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                                // A clip that was cut down says so: scissors, and its
+                                // length in the same blue.
+                                .when(about.trimmed, |badge| {
+                                    badge
+                                        .text_color(theme::accent())
+                                        .child(icon_by_words(SCISSORS).text_size(px(11.)))
+                                })
                                 .child(format::length(length)),
                         )
                     })
@@ -885,7 +897,7 @@ impl Gallery {
                         // The picture is ours, made from the clip, and goes with it.
                         let _ = std::fs::remove_file(&picture);
                         this.pictures.remove(&clip);
-                        this.lengths.remove(&clip);
+                        this.about.remove(&clip);
                         this.problem = None;
                         this.refresh(cx);
                     }
@@ -930,7 +942,7 @@ impl Gallery {
                     if gone {
                         let _ = std::fs::remove_file(picture);
                         this.pictures.remove(clip);
-                        this.lengths.remove(clip);
+                        this.about.remove(clip);
                         this.selected.remove(clip);
                     }
                 }
@@ -1012,6 +1024,8 @@ const DELETE: &str = "\u{e74d}";
 const FILTER: &str = "\u{e71c}";
 const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
+/// And for scissors, on a clip that was cut down.
+const SCISSORS: &str = "\u{e8c6}";
 const TICK: &str = "\u{e73e}";
 
 /// How wide the select circle is on a card, and the smaller one beside a heading.
@@ -1374,6 +1388,8 @@ impl ImageCache for PictureCache {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]

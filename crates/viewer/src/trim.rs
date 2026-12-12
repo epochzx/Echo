@@ -67,6 +67,10 @@ pub fn trim(clip: &Path, into: &Path, start: Duration, end: Duration) -> Result<
     if let Err(e) = tracks::play_first_sound_track_only(into) {
         eprintln!("every sound track is marked to play at once: {e}");
     }
+    // What the gallery shows a cut clip by.
+    if let Err(e) = replay_core::mp4::mark_trimmed(into) {
+        eprintln!("the clip is not marked as trimmed: {e}");
+    }
     Ok(cut)
 }
 
@@ -391,6 +395,9 @@ mod tests {
         let copied = replay_core::mp4::duration(&copy).expect("the copy's length");
         assert!(near(copied, 2.2), "the copy runs {copied:?}");
         assert_eq!(replay_core::mp4::duration(&mine), Some(whole));
+        // The copy says it was cut down; the clip it was cut from does not.
+        assert!(replay_core::mp4::about(&copy).trimmed);
+        assert!(!replay_core::mp4::about(&mine).trimmed);
 
         // Over the clip: the same name and date, the cut inside, nothing left beside it.
         let cut = save_over(&mine, from, to).unwrap();
@@ -400,6 +407,24 @@ mod tests {
         assert_eq!(fs::metadata(&mine).unwrap().modified().unwrap(), then);
         let length = replay_core::mp4::duration(&mine).expect("the cut's length");
         assert!(near(length, 2.2), "the clip now runs {length:?}");
+        assert!(replay_core::mp4::about(&mine).trimmed);
+
+        // A cut of a cut: Windows reads a clip that carries the mark, and the new one
+        // carries it once.
+        let again = save_copy(
+            &mine,
+            &library,
+            "Test Game",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let shorter = replay_core::mp4::about(&again);
+        assert!(shorter.trimmed);
+        assert!(
+            near(shorter.duration.expect("its length"), 1.),
+            "{shorter:?}"
+        );
         println!(
             "{whole:?} cut to {length:?}; copy {} runs {copied:?}",
             copy.file_name().unwrap().to_string_lossy()
