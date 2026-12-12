@@ -84,7 +84,10 @@ impl Recorder {
         // Zero for every timestamp, picture and sound alike.
         let origin = clock::now();
         let window = i64::from(capture.clip_seconds) * SECOND;
-        let audio = Audio::start(audio, game, origin, window)?;
+        let mut starting = Starting {
+            audio: Audio::start(audio, game, origin, window)?,
+            encoder: None,
+        };
         let gpu = Gpu::new()?;
         let source = match only {
             Some(only) => Source::window(only)?,
@@ -124,6 +127,7 @@ impl Recorder {
                     .push(frame.time, frame.keyframe, frame.sample);
             })?
         };
+        starting.encoder = Some(Arc::clone(&encoder));
 
         let feed = Arc::new(Mutex::new(Agile(Feed {
             encoder: Arc::clone(&encoder),
@@ -160,11 +164,13 @@ impl Recorder {
                 .expect("spawning a thread")
         };
 
+        // All of it is running: from here `stop` is what ends them.
+        starting.encoder = None;
         Ok(Self {
             capture: Some(capture),
             pacer: Some((stopping, pacer)),
             encoder,
-            audio,
+            audio: starting.audio.take(),
             buffer,
             stats,
             interval,
@@ -213,6 +219,26 @@ impl Recorder {
         }
         self.capture = None;
         self.encoder.stop();
+        if let Some(audio) = self.audio.take() {
+            audio.stop();
+        }
+    }
+}
+
+/// The parts of a recording that run on threads of their own, while the rest of it is still
+/// being started. Dropped, it stops them: a recording that fails to start part way would
+/// otherwise leave its sound being recorded, and its encoder waiting, for as long as the
+/// recorder runs.
+struct Starting {
+    audio: Option<Audio>,
+    encoder: Option<Arc<Encoder>>,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.stop();
+        }
         if let Some(audio) = self.audio.take() {
             audio.stop();
         }
@@ -375,5 +401,174 @@ impl Feed {
         self.converter.convert(texture, &target)?;
         self.encoder.submit(&sample, time, self.interval)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use replay_core::config::{Audio, Capture, ClipTarget, PcAudio};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        IDXGIAdapter3, IDXGIFactory1,
+    };
+    use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount, GetThreadDescription,
+        OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::core::{BOOL, Interface};
+
+    use super::*;
+
+    /// Windows' `PROCESS_MEMORY_COUNTERS_EX`, which the bindings keep behind a feature
+    /// nothing else here needs.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        quota_peak_paged_pool: usize,
+        quota_paged_pool: usize,
+        quota_peak_non_paged_pool: usize,
+        quota_non_paged_pool: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+        private: usize,
+    }
+
+    windows_core::link!("kernel32.dll" "system" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut MemoryCounters, size: u32) -> BOOL);
+
+    /// What this process holds: private bytes and GPU memory in MB, and open handles.
+    fn held(adapter: &IDXGIAdapter3) -> (f64, f64, u32) {
+        const MB: f64 = 1024.0 * 1024.0;
+        unsafe {
+            let process = GetCurrentProcess();
+            let mut counters = MemoryCounters::default();
+            let size = size_of::<MemoryCounters>() as u32;
+            K32GetProcessMemoryInfo(process, &mut counters, size)
+                .ok()
+                .unwrap();
+            let mut gpu = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut gpu)
+                .unwrap();
+            let mut handles = 0;
+            GetProcessHandleCount(process, &mut handles).unwrap();
+            (
+                counters.private as f64 / MB,
+                gpu.CurrentUsage as f64 / MB,
+                handles,
+            )
+        }
+    }
+
+    /// How many of this process's threads carry this name.
+    fn threads_named(name: &str) -> usize {
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut count = 0;
+            let mut more = Thread32First(snapshot, &mut entry);
+            while more.is_ok() {
+                if entry.th32OwnerProcessID == GetCurrentProcessId()
+                    && let Ok(thread) =
+                        OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, entry.th32ThreadID)
+                {
+                    if let Ok(text) = GetThreadDescription(thread) {
+                        count += usize::from(text.to_string().is_ok_and(|text| text == name));
+                        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+                    }
+                    let _ = CloseHandle(thread);
+                }
+                more = Thread32Next(snapshot, &mut entry);
+            }
+            let _ = CloseHandle(snapshot);
+            count
+        }
+    }
+
+    #[test]
+    #[ignore = "starts recording the PC's sound, not the microphone, and stops at once"]
+    fn a_recording_that_fails_to_start_leaves_nothing_running() {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let audio = Audio {
+            pc: PcAudio::All,
+            mic: false,
+            ..Audio::default()
+        };
+        // There is no such window, so the picture cannot start. The sound, which starts
+        // first, already has.
+        let nowhere = HWND(1 as _);
+        for _ in 0..3 {
+            assert!(Recorder::start(&Capture::default(), &audio, Some(nowhere), None).is_err());
+        }
+        assert_eq!(threads_named("audio"), 0);
+        assert_eq!(threads_named("encoder events"), 0);
+    }
+
+    #[test]
+    #[ignore = "records the main display, without sound, into memory ten times over"]
+    fn a_stopped_recording_gives_its_memory_back() {
+        const WARM_UP: usize = 2;
+        const RECORDINGS: usize = 8;
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let adapter: IDXGIAdapter3 = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .unwrap()
+                .EnumAdapters1(0)
+                .unwrap()
+                .cast()
+                .unwrap()
+        };
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::Off,
+            mic: false,
+            ..Audio::default()
+        };
+        let record = |label: &str| {
+            let recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            recorder.stop();
+            // The GPU lets go of what was released a moment later.
+            std::thread::sleep(Duration::from_millis(500));
+            let now = held(&adapter);
+            println!(
+                "{label}: {:.0} MB private, {:.0} MB on the GPU, {} handles",
+                now.0, now.1, now.2
+            );
+            now
+        };
+
+        // The first recordings load the encoder and the capture machinery for good.
+        let mut before = (0.0, 0.0, 0);
+        for round in 1..=WARM_UP {
+            before = record(&format!("warm-up {round}"));
+        }
+        let mut after = before;
+        for round in 1..=RECORDINGS {
+            after = record(&format!("recording {round}"));
+        }
+
+        let each = |from: f64, to: f64| (to - from) / RECORDINGS as f64;
+        let (private, gpu) = (each(before.0, after.0), each(before.1, after.1));
+        assert!(
+            private < 5.0 && gpu < 5.0,
+            "each stopped recording left {private:.1} MB private and {gpu:.1} MB on the GPU behind"
+        );
     }
 }
