@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -30,6 +31,10 @@ const HEIGHT: u32 = 270;
 const JPEG_QUALITY: u8 = 85;
 /// Samples read before giving up on a clip that never yields a picture.
 const PATIENCE: usize = 240;
+/// Frames read on from a keyframe for the one asked for, at most: a recorded clip has one
+/// every second, a compressed one every 60 frames, and a gap over a hole in the frames is
+/// longer.
+const FRAMES_AFTER_A_KEYFRAME: usize = 600;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
@@ -205,6 +210,12 @@ impl Stills {
 
     /// The next picture in the clip and its time: the first, on a clip just opened.
     pub fn read(&self) -> Result<(Duration, RgbImage), Box<dyn Error>> {
+        let (at, sample) = self.next()?.ok_or("the clip has no picture")?;
+        Ok((at, self.picture(&sample)?))
+    }
+
+    /// The next frame as the decoder gave it, and its time; `None` past the last.
+    fn next(&self) -> Result<Option<(Duration, IMFSample)>, Box<dyn Error>> {
         for _ in 0..PATIENCE {
             let (mut flags, mut at) = (0, 0);
             let mut sample: Option<IMFSample> = None;
@@ -217,16 +228,19 @@ impl Stills {
                     Some(&mut at),
                     Some(&mut sample),
                 )?;
-                if let Some(sample) = sample {
-                    let picture = picture(&sample, self.width, self.height, self.stride)?;
-                    return Ok((trim::time(at), picture));
-                }
+            }
+            if let Some(sample) = sample {
+                return Ok(Some((trim::time(at), sample)));
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 break;
             }
         }
-        Err("the clip has no picture".into())
+        Ok(None)
+    }
+
+    fn picture(&self, sample: &IMFSample) -> Result<RgbImage, Box<dyn Error>> {
+        unsafe { picture(sample, self.width, self.height, self.stride) }
     }
 
     /// The picture the clip can show soonest for `time`: the keyframe a seek there lands
@@ -234,6 +248,30 @@ impl Stills {
     pub fn at(&self, time: Duration) -> Result<(Duration, RgbImage), Box<dyn Error>> {
         unsafe { trim::seek(&self.reader, trim::ticks(time))? };
         self.read()
+    }
+
+    /// The frame a player stopped at `time` shows: the last that starts at or before it.
+    /// Read on from the keyframe before, a keyframe gap's work at most, and only the one
+    /// kept is made into pixels. `stop` turning true gives up.
+    pub fn exactly(
+        &self,
+        time: Duration,
+        stop: &AtomicBool,
+    ) -> Result<(Duration, RgbImage), Box<dyn Error>> {
+        unsafe { trim::seek(&self.reader, trim::ticks(time))? };
+        let mut kept = self.next()?.ok_or("the clip has no picture")?;
+        // A thousandth over: the engine's time and the file's are rounded apart.
+        let until = time + Duration::from_millis(1);
+        for _ in 0..FRAMES_AFTER_A_KEYFRAME {
+            if stop.load(Ordering::Relaxed) {
+                return Err("given up".into());
+            }
+            match self.next()? {
+                Some(next) if next.0 <= until => kept = next,
+                _ => break,
+            }
+        }
+        Ok((kept.0, self.picture(&kept.1)?))
     }
 }
 

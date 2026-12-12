@@ -12,7 +12,7 @@ use echo_core::library::{ClipFile, Library};
 use echo_core::mp4::Muted;
 use echo_core::tracks;
 use futures::StreamExt;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, Pixels, RenderImage, SharedString, Subscription, Task, WeakEntity,
@@ -51,6 +51,9 @@ const SHORTEST: f64 = 0.5;
 const UNMOVED: f64 = 0.05;
 /// A seek the engine has not answered after this long is taken as done.
 const SEEK_PATIENCE: Duration = Duration::from_secs(1);
+/// How far, in seconds, the engine can be from where a still under a box was made for
+/// and the still still be its frame: well under one frame at 60 a second.
+const STILL_LEEWAY: f64 = 0.005;
 
 /// Windows' icons for play, pause and back.
 const PLAY: &str = "\u{e768}";
@@ -242,6 +245,14 @@ pub struct Player {
     deleting: bool,
     /// The picture is off the window, for something of the window's own to show there.
     covered: bool,
+    /// A box (Compress, Save audio) stands over the player.
+    boxed: bool,
+    /// The frame the clip stood still on as a box came up, drawn in the picture's place
+    /// while the box shows so that the box's shade dims it: the picture itself is a
+    /// window of its own, over the shade.
+    still: Option<Arc<RenderImage>>,
+    /// Holds the clip's file open while that frame is being made.
+    still_making: Option<filmstrip::Making>,
     /// The clip's menu is open, and shows through a hole cut in the picture.
     menu: bool,
     /// Where the button that opens the menu is on the window.
@@ -264,6 +275,7 @@ pub struct Player {
     keys: FocusHandle,
     _events: Task<()>,
     _pictures: Task<()>,
+    _still: Task<()>,
     _released: Subscription,
 }
 
@@ -313,6 +325,9 @@ impl Player {
             saving: false,
             deleting: false,
             covered: false,
+            boxed: false,
+            still: None,
+            still_making: None,
             // `ECHO_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
@@ -329,13 +344,14 @@ impl Player {
             keys: cx.focus_handle(),
             _events: Task::ready(()),
             _pictures: Task::ready(()),
+            _still: Task::ready(()),
             _released: cx.on_release(|this: &mut Self, cx| {
                 // Closed with the window and not left: what was muted is written here.
                 if let Some((clip, muted)) = this.leave() {
                     write_muted(&clip, muted);
                 }
                 // GPUI keeps a drawn picture until told to drop it.
-                for picture in this.strip.drain(..).flatten() {
+                for picture in this.strip.drain(..).flatten().chain(this.still.take()) {
                     cx.drop_image(picture, None);
                 }
             }),
@@ -359,6 +375,10 @@ impl Player {
         for picture in self.strip.drain(..).flatten() {
             cx.drop_image(picture, Some(window));
         }
+        // A still being made under a box is of the file as it was too. One made already
+        // stays until the box goes: the clip as it was, dimmed, not the new one's start.
+        self.still_making = None;
+        self._still = Task::ready(());
         // Read each time: the file may be another, compressed since or a cut of this one.
         let about = echo_core::mp4::about(&self.clip.path);
         self.compressed = about.compressed;
@@ -402,7 +422,7 @@ impl Player {
             });
         match opened {
             Ok(video) => {
-                if self.covered {
+                if self.covered || self.still.is_some() {
                     video.show(false);
                 }
                 self.video = Some(Rc::new(video));
@@ -530,6 +550,7 @@ impl Player {
             video.close();
         }
         self.making = None;
+        self.still_making = None;
         self.playing = false;
     }
 
@@ -728,10 +749,12 @@ impl Player {
         self.show_picture();
     }
 
-    /// Says whether a box (Compress, Save audio) stands over the player. While it does,
-    /// the box cuts its own hole in the picture (`box_hole`), so the clip's menu and its
-    /// sounds list are closed, as the picture has one hole: a failed compress brings its
-    /// box back unasked. Once it has gone the picture is made whole again.
+    /// Says whether a box (Compress, Save audio) stands over the player. As one comes up
+    /// the clip stands still, and the frame it stopped on is made to be drawn in the
+    /// picture's place under the box's shade (`make_still`). Until it is ready the box
+    /// cuts its own hole in the picture (`box_hole`), so the clip's menu and its sounds
+    /// list are closed, as the picture has one hole: a failed compress brings its box
+    /// back unasked. Once the box has gone the picture is back, whole.
     pub fn boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
         if boxed {
             if self.menu || self.sounds_list {
@@ -739,15 +762,79 @@ impl Player {
                 self.sounds_list = false;
                 cx.notify();
             }
-        } else if let Some(video) = &self.video {
+            if !std::mem::replace(&mut self.boxed, true) {
+                if let Some(video) = &self.video {
+                    video.pause();
+                }
+                self.playing = false;
+                self.make_still(true, cx);
+            }
+            return;
+        }
+        if std::mem::replace(&mut self.boxed, false) {
+            self.still_making = None;
+            self._still = Task::ready(());
+            // The picture is put back before the still goes, so nothing flashes black.
+            let still = self.still.take();
+            self.show_picture();
+            if let Some(still) = still {
+                cx.drop_image(still, None);
+            }
+            cx.notify();
+        }
+        if let Some(video) = &self.video {
             video.cut(None);
         }
     }
 
-    /// Has the picture on the window unless a list of the top bar's shows where it is.
+    /// Starts making the frame the clip stands on, at the size the picture has on the
+    /// screen, and draws it in the picture's place once it is ready (`boxed`). The
+    /// engine can still be a frame on as it pauses: a frame made for where it no longer
+    /// is is made again, `again` once.
+    fn make_still(&mut self, again: bool, cx: &mut Context<Self>) {
+        let Some(video) = self.video.clone() else {
+            return;
+        };
+        let within = video.size_on_screen();
+        if within.0 == 0 || within.1 == 0 {
+            return;
+        }
+        let time = video.position().max(0.);
+        let (made, frame) = oneshot::channel();
+        self.still_making = Some(filmstrip::frame(
+            self.clip.path.clone(),
+            Duration::from_secs_f64(time),
+            within,
+            made,
+        ));
+        self._still = cx.spawn(async move |this, cx| {
+            let Ok((_, still)) = frame.await else {
+                return;
+            };
+            let _ = this.update(cx, |this: &mut Self, cx| {
+                this.still_making = None;
+                if !this.boxed {
+                    return;
+                }
+                let now = this.video.as_ref().map_or(time, |video| video.position());
+                if again && (now - time).abs() > STILL_LEEWAY {
+                    this.make_still(false, cx);
+                    return;
+                }
+                if let Some(old) = this.still.replace(Arc::new(still)) {
+                    cx.drop_image(old, None);
+                }
+                this.show_picture();
+                cx.notify();
+            });
+        });
+    }
+
+    /// Has the picture on the window unless a list of the top bar's shows where it is,
+    /// or the frame it stands on is drawn in its place under a box.
     fn show_picture(&self) {
         if let Some(video) = &self.video {
-            video.show(!self.covered);
+            video.show(!self.covered && self.still.is_none());
         }
     }
 
@@ -1335,6 +1422,16 @@ impl Player {
                 space.child("Saving\u{2026}")
             })
             .when(self.deleting, |space| space.child("Deleting\u{2026}"))
+            // Under a box, the frame the clip stands on, where the picture was: drawn
+            // here, so the box's shade dims it with the rest of the window.
+            .when_some(self.still.clone(), |space, still| {
+                space.child(
+                    img(still)
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
             // The picture itself is a window of the engine's, laid over this space and
             // sized to the picture's own shape. This only says where.
             .child(

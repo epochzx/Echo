@@ -186,6 +186,12 @@ impl Video {
         }
     }
 
+    /// The picture's width and height on the screen, in its own pixels; none until placed.
+    pub fn size_on_screen(&self) -> (u32, u32) {
+        let (_, _, width, height) = self.placed.get();
+        (width.max(0) as u32, height.max(0) as u32)
+    }
+
     /// Leaves the picture out of one part of the parent window (left, top, right and
     /// bottom, in the screen's own pixels), so that what the viewer draws there shows
     /// through: a menu that hangs over the picture. `None` makes the picture whole again.

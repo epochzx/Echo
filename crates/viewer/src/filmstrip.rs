@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
+use futures::channel::oneshot;
 use gpui::RenderImage;
 use image::{Frame, RgbImage, RgbaImage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -175,6 +176,48 @@ fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
     }
 }
 
+/// Starts making, on a thread of its own, the frame of `clip` a player stopped at `time`
+/// shows, fitting inside `within`. It is sent on `made` with its own time; nothing is
+/// sent if it cannot be made or the `Making` is dropped first, which lets go of the
+/// clip's file.
+pub fn frame(
+    clip: PathBuf,
+    time: Duration,
+    within: (u32, u32),
+    made: oneshot::Sender<(Duration, RenderImage)>,
+) -> Making {
+    let stop = Arc::new(AtomicBool::new(false));
+    let given_up = stop.clone();
+    let spawned = std::thread::Builder::new()
+        .name("frame".into())
+        .spawn(move || {
+            unsafe {
+                // A game running beside the viewer goes first.
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+                    return;
+                }
+            }
+            let frame =
+                Stills::open(&clip, within).and_then(|stills| stills.exactly(time, &given_up));
+            match frame {
+                Ok((at, picture)) => {
+                    let _ = made.send((at, drawable(&picture)));
+                }
+                Err(e) => eprintln!("no still of the clip: {e}"),
+            }
+            // The clip's file is let go of before this returns.
+            unsafe {
+                let _ = MFShutdown();
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("no still of the clip: {e}");
+    }
+    Making(stop)
+}
+
 /// A picture as GPUI draws one: blue first, and nothing see-through.
 fn drawable(picture: &RgbImage) -> RenderImage {
     let mut pixels = Vec::with_capacity(picture.as_raw().len() / 3 * 4);
@@ -256,6 +299,70 @@ mod tests {
         // Nothing known of the strip yet.
         assert_eq!(order(3, 0), [0, 1, 2]);
         assert!(order(0, 4).is_empty());
+    }
+
+    /// The still made for a box over the player is the frame a player stopped at that
+    /// time shows: the last frame starting at or before it, keyframe or not, read on a
+    /// thread of its own. Times only, on a pattern of 60 frames a second with a keyframe
+    /// each second: `cargo test -p echo-viewer the_still -- --ignored`.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn the_still_is_the_frame_a_stopped_player_shows() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let program = crate::compress::program().expect("ffmpeg");
+        let folder = std::env::temp_dir().join("echo-still");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("pattern.mp4");
+        let made = Command::new(&program)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+            ])
+            .arg("testsrc2=s=640x360:r=60:d=4")
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "60"])
+            .args(["-pix_fmt", "yuv420p", "-f", "mp4"])
+            .arg(&clip)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        for asked in [0., 0.5, 1., 1.009, 1.99, 2.5, 3.2] {
+            let (made, frame) = oneshot::channel();
+            let making = frame_of(&clip, asked, made);
+            let (at, picture) = futures::executor::block_on(frame).expect("a still");
+            drop(making);
+            let shown = (asked * 60.).floor() / 60.;
+            assert!(
+                (at.as_secs_f64() - shown).abs() < 0.002,
+                "asked {asked}: got the frame at {:.4}, not {shown:.4}",
+                at.as_secs_f64()
+            );
+            let size = picture.size(0);
+            assert!(size.width.0 <= 320 && size.height.0 <= 180, "{size:?}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    fn frame_of(
+        clip: &std::path::Path,
+        seconds: f64,
+        made: oneshot::Sender<(Duration, RenderImage)>,
+    ) -> Making {
+        frame(
+            clip.to_owned(),
+            Duration::from_secs_f64(seconds),
+            (320, 180),
+            made,
+        )
     }
 
     /// Makes the pictures for a clip with no window open and prints the time each is
