@@ -1554,7 +1554,8 @@ fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
 fn level_of(slider: Slider) -> (u32, fn(&mut Config) -> &mut u32) {
     match slider {
         Slider::Sounds => (SOUND_VOLUME_MOST, |draft| &mut draft.sounds.volume),
-        _ => (MIC_LEVEL_MOST, |draft| &mut draft.audio.mic_volume),
+        Slider::Mic => (MIC_LEVEL_MOST, |draft| &mut draft.audio.mic_volume),
+        Slider::Bitrate => unreachable!("the bitrate is no level out of a hundred"),
     }
 }
 
