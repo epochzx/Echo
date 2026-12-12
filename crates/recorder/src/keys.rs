@@ -244,11 +244,12 @@ mod tests {
     }
 
     /// The timer itself, on the real window, with the key told to the listener by hand:
-    /// no key is sent. It listens to the keyboard for the ten seconds it takes, hears
-    /// nothing but F24 and keeps nothing.
+    /// no key is sent. It listens to the keyboard for the ten seconds it takes and keeps
+    /// nothing. ⚠️ It hears the real keys too: Ctrl, Alt, Shift or Win going down while
+    /// it runs ends the hold it is waiting on, and it fails.
     /// `cargo test -p replay-recorder a_key_held_sets_its_event -- --ignored`
     #[test]
-    #[ignore = "listens to the keyboard for ten seconds"]
+    #[ignore = "listens to the keyboard for ten seconds, and fails if a modifier is pressed meanwhile"]
     fn a_key_held_sets_its_event_once_and_one_let_go_early_does_not() {
         let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
         let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
