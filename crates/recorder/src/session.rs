@@ -74,13 +74,18 @@ impl SessionFile {
     /// `picture` gives the picture's stream type, asked for when that first frame is here:
     /// an encoder only knows its headers once it has made a frame. `sound` is each sound
     /// track's type, and `frame_time` how long one picture lasts.
+    ///
+    /// With `from`, a time on the recorder's clock, the file starts on the first keyframe
+    /// at or after it and holds nothing from before: the recorder's own sound saying the
+    /// recording has started is played in that time, and so is not in the file.
     pub fn start(
         path: &Path,
         picture: impl Fn() -> Result<IMFMediaType> + Send + 'static,
         sound: Vec<Agile<IMFMediaType>>,
         frame_time: i64,
+        from: Option<i64>,
     ) -> Self {
-        let (to, from) = mpsc::channel();
+        let (to, messages) = mpsc::channel();
         let (collected, told) = mpsc::channel();
         let into = path.to_owned();
         let thread = std::thread::Builder::new()
@@ -92,11 +97,12 @@ impl SessionFile {
                     picture: Box::new(picture),
                     sound,
                     frame_time,
+                    from,
                     open: None,
                     waiting: VecDeque::new(),
                     bookmarks: Vec::new(),
                 }
-                .run(from, &collected);
+                .run(messages, &collected);
             })
             .expect("spawning a thread");
         Self {
@@ -162,6 +168,8 @@ struct Writer {
     picture: Box<dyn Fn() -> Result<IMFMediaType> + Send>,
     sound: Vec<Agile<IMFMediaType>>,
     frame_time: i64,
+    /// The time the file may not start before, where it is held off.
+    from: Option<i64>,
     /// The file, once its first picture has come.
     open: Option<Open>,
     /// Sound that came before the first picture.
@@ -280,8 +288,9 @@ impl Writer {
                 self.waiting.push_back((stream, frame));
                 return Ok(());
             }
-            // A picture can only start on a keyframe.
-            if !frame.keyframe {
+            // A picture can only start on a keyframe, and a file held off starts on none
+            // from before its time.
+            if !frame.keyframe || self.from.is_some_and(|from| frame.time < from) {
                 return Ok(());
             }
             self.open = Some(self.begin(frame.time)?);
@@ -508,6 +517,7 @@ mod tests {
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind()), Agile(kind())],
             FRAME_TIME,
+            None,
         );
         let mut taps: Vec<_> = (0..3).map(|stream| file.tap(stream)).collect();
         // Sound from before the picture, which the file is to leave out.
@@ -587,6 +597,54 @@ mod tests {
         );
     }
 
+    /// How long a file of 200 frames of picture and sound comes out, in frames, started
+    /// with `from`: every picture a keyframe, so only `from` decides where it starts.
+    fn frames_kept(name: &str, from: Option<i64>) -> f64 {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let path = scratch(name);
+        let _ = std::fs::remove_file(&path);
+        let kind = || Aac::new(192_000).unwrap().stream().unwrap();
+        let picture = Agile(kind());
+        let file = SessionFile::start(
+            &path,
+            move || Ok(Agile::clone(&picture).0),
+            vec![Agile(kind())],
+            FRAME_TIME,
+            from,
+        );
+        let mut taps: Vec<_> = (0..2).map(|stream| file.tap(stream)).collect();
+        let small = frame(0, 300);
+        for number in 0..200 {
+            let at = Frame {
+                time: number * FRAME_TIME,
+                ..small.clone()
+            };
+            // Sound first, as it is while a file waits for its first picture.
+            taps[1](&at);
+            taps[PICTURE](&at);
+        }
+        let collected = file.end();
+        collected.recv_timeout(Duration::from_secs(30)).unwrap();
+        finish();
+        let length = mp4::about(&path).duration.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        length.as_secs_f64() * SECOND as f64 / FRAME_TIME as f64
+    }
+
+    #[test]
+    fn a_file_held_off_holds_nothing_from_before_its_time() {
+        // Not held off, it starts on the first keyframe it is given.
+        let whole = frames_kept("replay-whole-test.mp4", None);
+        assert!((whole - 200.).abs() < 2., "{whole} frames");
+        // Held off until frame 120, the keyframes and the sound before it are left out.
+        let held = frames_kept("replay-held-test.mp4", Some(120 * FRAME_TIME));
+        assert!((held - 80.).abs() < 2., "{held} frames");
+        // A time between two frames is waited out: it starts on the next one.
+        let between = frames_kept("replay-between-test.mp4", Some(120 * FRAME_TIME + 1));
+        assert!((between - 79.).abs() < 2., "{between} frames");
+    }
+
     /// One sound track stops coming part of the way through, as when its device's thread
     /// has ended. The file must go on being written to disk, not be kept in memory until
     /// it ends. Prints how much was on disk two seconds after the last frame.
@@ -608,6 +666,7 @@ mod tests {
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind())],
             FRAME_TIME,
+            None,
         );
         let mut taps: Vec<_> = (0..2).map(|stream| file.tap(stream)).collect();
         let (large, small) = (frame(0, BYTES), frame(0, 300));

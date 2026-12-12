@@ -224,8 +224,16 @@ impl Recorder {
     /// buffer holds: up to a keyframe interval before now, so that nothing of the moment
     /// it was asked for is missed. The replay buffers go on as they were. A session
     /// already being written is ended first.
-    pub fn record(&mut self, path: &Path) {
+    ///
+    /// With `hold`, the file starts that long from now instead, on a keyframe asked for
+    /// then, and holds nothing from before: the time in which the sound that says the
+    /// recording has started is played, which is thereby not in the file.
+    pub fn record(&mut self, path: &Path, hold: Option<Duration>) {
         self.end_recording();
+        let from = hold.map(|hold| {
+            let ticks = i64::try_from(hold.as_nanos() / 100).unwrap_or(i64::MAX);
+            (clock::now() - self.origin).saturating_add(ticks)
+        });
         let encoder = Arc::clone(&self.encoder);
         let sound = self.audio.as_ref().map(Audio::tracks);
         let file = SessionFile::start(
@@ -235,14 +243,19 @@ impl Recorder {
                 .as_ref()
                 .map_or_else(Vec::new, |sound| sound.streams()),
             self.interval,
+            from,
         );
         {
             // Under the one lock, so no frame is missed and none goes twice.
             let mut buffer = self.buffer.lock().unwrap();
             let mut tap = file.tap(session::PICTURE);
-            if buffer.since_keyframe().iter().all(&mut tap) {
+            // A file held off wants nothing the buffer already holds.
+            if from.is_some() || buffer.since_keyframe().iter().all(&mut tap) {
                 buffer.tap(tap);
             }
+        }
+        if let Some(from) = from {
+            self.encoder.keyframe_from(from);
         }
         if let Some(sound) = sound {
             sound.tap(|track| file.tap(session::PICTURE + 1 + track));
@@ -641,7 +654,7 @@ mod tests {
         let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
         std::thread::sleep(Duration::from_millis(2500));
         assert!(recorder.recording().is_none());
-        recorder.record(&path);
+        recorder.record(&path, None);
         assert_eq!(recorder.recording(), Some(path.as_path()));
         std::thread::sleep(Duration::from_secs(3));
         // The clip key: the clip is saved from the buffer as ever, and marked in the file.
@@ -698,6 +711,54 @@ mod tests {
         );
         // The replay buffer went on holding everything since the start.
         assert!(clip.frames.len() > 200, "{} frames", clip.frames.len());
+    }
+
+    /// A session's file held off for 0.7 s, then recorded until 3 s after it was asked
+    /// for: prints how long the file runs, which says how soon after its time was up it
+    /// started. That is at once where the encoder gives a keyframe when asked, and up
+    /// to a second later where it does not. The file shows the screen, is never looked
+    /// at, and is deleted.
+    #[test]
+    #[ignore = "records the main display, without sound, to a file in REPLAY_TEST_FOLDER, \
+                or the temporary folder, for three seconds"]
+    fn a_file_held_off_starts_when_its_time_is_up() {
+        const HOLD: Duration = Duration::from_millis(700);
+        const ASKED: Duration = Duration::from_secs(3);
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::Off,
+            mic: false,
+            ..Audio::default()
+        };
+        let path = std::env::var_os("REPLAY_TEST_FOLDER")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join("replay-held-off-test.mp4");
+        let _ = std::fs::remove_file(&path);
+
+        let mut recorder = Recorder::start(&capture, &audio, None, None).unwrap();
+        std::thread::sleep(Duration::from_millis(2300));
+        recorder.record(&path, Some(HOLD));
+        std::thread::sleep(ASKED);
+        recorder.stop();
+        session::finish();
+
+        let length = replay_core::mp4::about(&path).duration;
+        let _ = std::fs::remove_file(&path);
+        let length = length.expect("a file that says how long it runs");
+        let most = ASKED - HOLD;
+        println!(
+            "it runs {length:?}: it started {:?} after its time was up",
+            most.saturating_sub(length)
+        );
+        // Not before its time, give or take what stopping takes, and no later than the
+        // next keyframe the clock brings.
+        assert!(length <= most + Duration::from_millis(300), "{length:?}");
+        assert!(length >= most - Duration::from_millis(1200), "{length:?}");
     }
 
     #[test]

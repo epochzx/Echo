@@ -8,6 +8,7 @@
 
 use std::f32::consts::TAU;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use replay_core::config::Sounds;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
@@ -122,14 +123,15 @@ impl Cue {
 }
 
 impl Sound {
+    /// Seconds from its start to the end of its last note.
+    fn lasts(&self) -> f32 {
+        let ends = self.notes.iter().map(|note| note.at + note.length);
+        ends.fold(0., f32::max)
+    }
+
     /// The sound as samples from -1 to 1, one a sample frame, its loudest at 1.
     fn samples(&self) -> Vec<f32> {
-        let end = self
-            .notes
-            .iter()
-            .map(|note| note.at + note.length)
-            .fold(0., f32::max);
-        let mut samples = vec![0.; (end * RATE as f32).ceil() as usize];
+        let mut samples = vec![0.; (self.lasts() * RATE as f32).ceil() as usize];
         for note in self.notes {
             let first = (note.at * RATE as f32) as usize;
             let count = (note.length * RATE as f32) as usize;
@@ -261,6 +263,29 @@ pub fn play_started_alone() {
 /// Whether the settings have the sound for a file that started by itself on.
 fn started_alone_wanted(sounds: &Sounds) -> bool {
     sounds.volume > 0 && sounds.auto_recording_started
+}
+
+/// How long after the recording started sound has been asked for a session's file waits
+/// past the sound's own length, so that none of the sound is in the file. Windows takes
+/// a moment to start playing a sound, and how long has not been measured: this is a
+/// guess with room in it.
+const CLEAR: Duration = Duration::from_millis(300);
+
+/// How long from now a session's file holds off starting so that its recording started
+/// sound, played now, is over before it: None where that sound is off, and nothing is
+/// to be kept out. `alone` is a file that started by itself, not by the record key.
+pub fn started_takes(alone: bool) -> Option<Duration> {
+    let made = MADE.lock().unwrap();
+    made.as_ref().and_then(|made| takes(&made.sounds, alone))
+}
+
+fn takes(sounds: &Sounds, alone: bool) -> Option<Duration> {
+    let heard = if alone {
+        started_alone_wanted(sounds)
+    } else {
+        Cue::RecordingStarted.wanted(sounds)
+    };
+    heard.then(|| Duration::from_secs_f32(Cue::RecordingStarted.sound().lasts()) + CLEAR)
 }
 
 fn play_if(cue: Cue, wanted: impl FnOnce(&Sounds) -> bool) {
@@ -442,6 +467,27 @@ mod tests {
         };
         assert!(started_alone_wanted(&alone) && !Cue::RecordingStarted.wanted(&alone));
         assert!(!started_alone_wanted(&Sounds { volume: 0, ..alone }));
+    }
+
+    #[test]
+    fn a_file_holds_off_only_for_a_started_sound_that_will_be_heard() {
+        let on = Sounds::default();
+        // The record key's sound is on: the file waits out the sound and a little more.
+        let lasts = Duration::from_secs_f32(Cue::RecordingStarted.sound().lasts());
+        assert!(takes(&on, false).is_some_and(|takes| takes >= lasts + CLEAR));
+        // And for under a second, so little of what follows the key is lost.
+        assert!(takes(&on, false).unwrap() < Duration::from_secs(1));
+        // A file that started by itself makes no sound until that is switched on.
+        assert_eq!(takes(&on, true), None);
+        let alone = Sounds {
+            auto_recording_started: true,
+            recording_started: false,
+            ..on
+        };
+        assert_eq!(takes(&alone, true), takes(&on, false));
+        assert_eq!(takes(&alone, false), None);
+        // Turned all the way down nothing is heard, and nothing is waited for.
+        assert_eq!(takes(&Sounds { volume: 0, ..on }, false), None);
     }
 
     #[test]

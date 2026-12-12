@@ -64,6 +64,9 @@ pub struct Encoder {
     /// input, and the encoder makes keyframes of its own. `i64::MIN` before the first.
     asked: AtomicI64,
     seen: AtomicI64,
+    /// A time from which the first frame is to be a keyframe, whatever the clock says:
+    /// see [`Encoder::keyframe_from`]. `i64::MAX` while there is none.
+    wanted: AtomicI64,
     /// The driver has refused a request for a keyframe, and is not asked again.
     refused: AtomicBool,
     name: String,
@@ -119,6 +122,7 @@ impl Encoder {
                 fps: settings.fps,
                 asked: AtomicI64::new(i64::MIN),
                 seen: AtomicI64::new(i64::MIN),
+                wanted: AtomicI64::new(i64::MAX),
                 refused: AtomicBool::new(false),
                 name,
                 thread: Mutex::new(None),
@@ -173,7 +177,12 @@ impl Encoder {
                 .asked
                 .load(Ordering::Acquire)
                 .max(self.seen.load(Ordering::Acquire));
-            if keyframe_due(last, time, duration, self.fps) {
+            // One asked for from a time comes with the first frame at or after it.
+            let wanted = time >= self.wanted.load(Ordering::Acquire);
+            if wanted {
+                self.wanted.store(i64::MAX, Ordering::Release);
+            }
+            if wanted || keyframe_due(last, time, duration, self.fps) {
                 self.ask_for_keyframe(time);
             }
             // Spend the credit first: the transform may raise its next request before
@@ -183,6 +192,13 @@ impl Encoder {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
             self.transform.0.ProcessInput(0, sample, 0)
         }
+    }
+
+    /// Has the first frame submitted at or after `time` made a keyframe, beside the ones
+    /// the clock asks for: something is to start there, and can only start on one. A
+    /// driver that refuses leaves it to start on the next keyframe that comes.
+    pub fn keyframe_from(&self, time: i64) {
+        self.wanted.store(time, Ordering::Release);
     }
 
     /// Has the next frame submitted, the one stamped `time`, made a keyframe. The encoder

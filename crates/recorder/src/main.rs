@@ -129,18 +129,17 @@ fn record() -> Result<(), Box<dyn Error>> {
     let (clips, saver) = start_saver();
     let mut last_clip: Option<Instant> = None;
     let mut last_look = Instant::now();
-    // Whether a session was being written to a file when that was last looked at.
-    let mut whole = false;
     loop {
         // A session's file starting or ending is heard, whatever started or ended it. One
         // that started by itself has a switch of its own in the settings.
-        if let Some((cue, alone)) = cue_for(whole, session.recording(), session.whole.keyed) {
+        if let Some((cue, alone)) = cue_for(session.heard, session.recording(), session.whole.keyed)
+        {
             if alone {
                 cues::play_started_alone();
             } else {
                 cues::play(cue);
             }
-            whole = !whole;
+            session.heard = !session.heard;
         }
         let woken = wait(
             &[
@@ -406,6 +405,10 @@ struct Session {
     /// What last refused to start, so it is not tried again every second.
     refused: Option<Target>,
     whole: Whole,
+    /// Whether a file was being written when the sound for one starting or ending was
+    /// last played. A file that starts while it was follows another, as when the
+    /// recording starts over, and is not heard starting.
+    heard: bool,
 }
 
 impl Session {
@@ -444,7 +447,14 @@ impl Session {
             (true, false) => {
                 let path = library.clip_path(&target.title, &local_time());
                 println!("recording the session to {}", path.display());
-                recorder.record(&path);
+                // One that is about to be heard starting holds off until that sound is
+                // over, so the sound is not in it.
+                let hold = if self.heard {
+                    None
+                } else {
+                    cues::started_takes(!self.whole.keyed)
+                };
+                recorder.record(&path, hold);
             }
             (false, true) => {
                 recorder.end_recording();
