@@ -23,9 +23,9 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WM_NCHITTEST, WNDCLASSW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW, SW_HIDE,
+    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows::core::{BSTR, Interface, Result, implement, w};
 
@@ -128,6 +128,15 @@ impl Video {
                     Err(e)
                 }
             }
+        }
+    }
+
+    /// Takes the picture off the window, or puts it back. It is a window of its own over
+    /// the viewer's, so anything the viewer draws there is under it until it is hidden.
+    /// The clip goes on playing.
+    pub fn show(&self, shown: bool) {
+        unsafe {
+            let _ = ShowWindow(self.window, if shown { SW_SHOWNA } else { SW_HIDE });
         }
     }
 

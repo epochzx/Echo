@@ -4,12 +4,15 @@
 //! games, or if its window fills the display edge to edge. Once seen in front, a game stays
 //! the game being played until its process ends, so tabbing out to something else does not
 //! end it.
+//!
+//! More than one game can be open. Each stays known until its process ends, and the one
+//! being played is the one whose window was last in front, or the one picked since then
+//! in the viewer.
 
 use std::path::PathBuf;
 
 use replay_core::control::is_ours;
 use replay_core::games;
-use windows::Win32::Foundation::HWND;
 
 use crate::foreground::{self, Titles};
 
@@ -21,8 +24,18 @@ pub struct Watch {
     titles: Titles,
     /// The program in front at the last look.
     front: Option<Seen>,
-    game: Option<Game>,
+    open: Open,
     also: Option<String>,
+}
+
+/// The games that are open, and which of them is being played.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Open {
+    /// Every game seen in front that is still running, the one last brought to the front
+    /// at the end.
+    games: Vec<Game>,
+    /// The process of the one being played.
+    playing: Option<u32>,
 }
 
 struct Seen {
@@ -68,20 +81,34 @@ impl Watch {
         Self {
             titles: Titles::new(),
             front: None,
-            game: None,
+            open: Open::default(),
             also: std::env::var(ALSO_A_GAME).ok(),
         }
     }
 
+    /// The game being played.
     pub fn game(&self) -> Option<&Game> {
-        self.game.as_ref()
+        self.open.game()
     }
 
-    /// Looks at what is in front now. True if the game being played changed: one started,
-    /// ended, or put up a different window. Cheap enough for every second: a program is
-    /// only looked up when a different one has come to the front.
+    /// Every game that is open, the one last brought to the front at the end.
+    pub fn games(&self) -> &[Game] {
+        &self.open.games
+    }
+
+    /// Has the open game with this process be the one played, as picked in the viewer. It
+    /// stays so until a game's window is next in front. True if that changed which game
+    /// is played.
+    pub fn play(&mut self, process: u32) -> bool {
+        self.open.play(process)
+    }
+
+    /// Looks at what is in front now. True if the game being played changed (one started,
+    /// ended, or put up a different window) or another game opened or closed. Cheap enough
+    /// for every second: a program is only looked up when a different one has come to the
+    /// front.
     pub fn look(&mut self) -> bool {
-        let before = self.game.clone();
+        let before = self.open.clone();
         match foreground::window() {
             Some((window, process)) => {
                 if self
@@ -103,23 +130,15 @@ impl Watch {
                         seen.game = true;
                     }
                     if seen.game {
-                        show(&mut self.game, seen, window);
+                        self.open
+                            .front(seen, window.0 as isize, foreground::window_size(window));
                     }
                 }
             }
             None => self.front = None,
         }
-        if let Some(game) = &mut self.game {
-            if !still_running(game) {
-                self.game = None;
-            } else if game
-                .window
-                .is_some_and(|window| !foreground::is_window(window))
-            {
-                game.window = None;
-            }
-        }
-        self.game != before
+        self.open.tidy(still_running, foreground::is_window);
+        self.open != before
     }
 
     fn identify(&mut self, process: u32) -> Option<Seen> {
@@ -141,31 +160,69 @@ impl Watch {
     }
 }
 
-/// Notes that the game `seen` has `window` in front.
-fn show(game: &mut Option<Game>, seen: &Seen, window: HWND) {
-    let size = foreground::window_size(window);
-    let number = window.0 as isize;
-    match game {
-        Some(game) if game.process == seen.process => {
-            let area = |(width, height): (i32, i32)| i64::from(width) * i64::from(height);
-            // A small window over the game (a dialog, a launcher's prompt) is not the game.
-            if game.window == Some(number)
-                || game.window.is_none()
-                || area(size) * 2 >= area(game.size)
-            {
-                game.window = Some(number);
-                game.size = size;
+impl Open {
+    fn game(&self) -> Option<&Game> {
+        let playing = self.playing?;
+        self.games.iter().find(|game| game.process == playing)
+    }
+
+    /// Notes that the game `seen` has `window`, of this size, in front. The game in front
+    /// is the game being played.
+    fn front(&mut self, seen: &Seen, window: isize, size: (i32, i32)) {
+        match self
+            .games
+            .iter()
+            .position(|game| game.process == seen.process)
+        {
+            Some(place) => {
+                // Kept in the order they were last in front.
+                if place + 1 != self.games.len() {
+                    let game = self.games.remove(place);
+                    self.games.push(game);
+                }
+                let game = self.games.last_mut().expect("just put there");
+                let area = |(width, height): (i32, i32)| i64::from(width) * i64::from(height);
+                // A small window over the game (a dialog, a launcher's prompt) is not the game.
+                if game.window == Some(window)
+                    || game.window.is_none()
+                    || area(size) * 2 >= area(game.size)
+                {
+                    game.window = Some(window);
+                    game.size = size;
+                }
             }
-        }
-        _ => {
-            *game = Some(Game {
+            None => self.games.push(Game {
                 process: seen.process,
                 title: seen.title.clone(),
-                window: Some(number),
+                window: Some(window),
                 size,
                 file: seen.file.clone(),
                 path: seen.path.clone(),
-            });
+            }),
+        }
+        self.playing = Some(seen.process);
+    }
+
+    fn play(&mut self, process: u32) -> bool {
+        let open = self.games.iter().any(|game| game.process == process);
+        if !open || self.playing == Some(process) {
+            return false;
+        }
+        self.playing = Some(process);
+        true
+    }
+
+    /// Lets go of the games that have ended and the windows that have closed. When the
+    /// game being played has ended, the one last in front of those still open is played.
+    fn tidy(&mut self, running: impl Fn(&Game) -> bool, is_window: impl Fn(isize) -> bool) {
+        self.games.retain(running);
+        for game in &mut self.games {
+            if game.window.is_some_and(|window| !is_window(window)) {
+                game.window = None;
+            }
+        }
+        if self.game().is_none() {
+            self.playing = self.games.last().map(|game| game.process);
         }
     }
 }
@@ -176,5 +233,95 @@ fn still_running(game: &Game) -> bool {
     match &game.path {
         Some(path) => foreground::path_of(game.process).as_ref() == Some(path),
         None => foreground::name_of(game.process).as_deref() == Some(game.file.as_str()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHOLE: (i32, i32) = (2560, 1440);
+
+    fn seen(process: u32, title: &str) -> Seen {
+        Seen {
+            process,
+            file: title.to_owned(),
+            title: title.to_owned(),
+            path: None,
+            ours: false,
+            game: true,
+        }
+    }
+
+    /// Three games, brought to the front one after another.
+    fn three() -> Open {
+        let mut open = Open::default();
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        open.front(&seen(3, "Gamma"), 30, WHOLE);
+        open
+    }
+
+    fn played(open: &Open) -> Option<&str> {
+        open.game().map(|game| game.title.as_str())
+    }
+
+    #[test]
+    fn the_game_in_front_is_played_and_the_others_stay_open() {
+        let mut open = Open::default();
+        assert_eq!(played(&open), None);
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        assert_eq!(played(&open), Some("Alpha"));
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        assert_eq!(played(&open), Some("Beta"));
+        assert_eq!(open.games.len(), 2);
+        // Back in front, the first is the one played again, and is not listed twice.
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        assert_eq!(played(&open), Some("Alpha"));
+        let order: Vec<u32> = open.games.iter().map(|game| game.process).collect();
+        assert_eq!(order, [2, 1]);
+    }
+
+    #[test]
+    fn a_pick_holds_until_a_game_is_next_in_front() {
+        let mut open = three();
+        assert!(open.play(1));
+        assert_eq!(played(&open), Some("Alpha"));
+        // Already the one played, and one that is not open, change nothing.
+        assert!(!open.play(1));
+        assert!(!open.play(99));
+        // With something that is no game in front, the pick stands.
+        open.tidy(|_| true, |_| true);
+        assert_eq!(played(&open), Some("Alpha"));
+        open.front(&seen(2, "Beta"), 20, WHOLE);
+        assert_eq!(played(&open), Some("Beta"));
+    }
+
+    #[test]
+    fn when_the_game_played_ends_the_one_last_in_front_is_played() {
+        let mut open = three();
+        open.tidy(|game| game.process != 3, |_| true);
+        assert_eq!(played(&open), Some("Beta"));
+        // One that ends while another is played is only let go of.
+        open.tidy(|game| game.process != 1, |_| true);
+        assert_eq!(played(&open), Some("Beta"));
+        assert_eq!(open.games.len(), 1);
+        open.tidy(|_| false, |_| true);
+        assert_eq!(open, Open::default());
+    }
+
+    #[test]
+    fn a_small_window_over_the_game_is_not_the_game() {
+        let mut open = Open::default();
+        open.front(&seen(1, "Alpha"), 10, WHOLE);
+        open.front(&seen(1, "Alpha"), 11, (640, 360));
+        assert_eq!(open.game().unwrap().window, Some(10));
+        // A window about as big takes its place, and so does any once the game has none.
+        open.front(&seen(1, "Alpha"), 12, (1920, 1080));
+        assert_eq!(open.game().unwrap().window, Some(12));
+        open.tidy(|_| true, |window| window != 12);
+        assert_eq!(open.game().unwrap().window, None);
+        open.front(&seen(1, "Alpha"), 11, (640, 360));
+        assert_eq!(open.game().unwrap().window, Some(11));
     }
 }

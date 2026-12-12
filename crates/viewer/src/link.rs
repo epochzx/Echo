@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use replay_core::config::Config;
 use replay_core::control::{
-    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status, VIEWER,
-    VIEWER_CLOSE, VIEWER_SHOW,
+    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status, VIEWER,
+    VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+    FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW,
@@ -153,6 +153,24 @@ unsafe fn read(memory: *const u8) -> Option<Status> {
 /// Asks the running recorder to read the settings file again. False if none is running.
 pub fn reload() -> bool {
     signal(RELOAD)
+}
+
+/// Asks the running recorder to clip another of the games that are open: the one with
+/// this process id, as its status lists it. False if none is running.
+pub fn switch_to(process: u32) -> bool {
+    unsafe {
+        let Ok(memory) = OpenFileMappingW(FILE_MAP_WRITE.0, false, &HSTRING::from(WANTED)) else {
+            return false;
+        };
+        let view = MapViewOfFile(memory, FILE_MAP_WRITE, 0, 0, WANTED_SIZE);
+        let named = !view.Value.is_null();
+        if named {
+            (*view.Value.cast::<AtomicU32>()).store(process, Ordering::Release);
+            let _ = UnmapViewOfFile(view);
+        }
+        let _ = CloseHandle(memory);
+        named && signal(SWITCH)
+    }
 }
 
 fn signal(event: &str) -> bool {

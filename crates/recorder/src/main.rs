@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use replay_core::config::{ClipTarget, Config, PcAudio};
-use replay_core::control::{RELOAD, Status};
+use replay_core::control::{GAMES_LISTED, OpenGame, RELOAD, Status};
 use replay_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -114,24 +114,25 @@ fn record() -> Result<(), Box<dyn Error>> {
     if let Err(e) = session.follow(&watch, &config, false) {
         eprintln!("cannot record: {e}");
     }
-    control.publish(&session.status(&config));
+    control.publish(&session.status(&watch, &config));
 
     let (clips, saver) = start_saver();
     let mut last_clip: Option<Instant> = None;
     let mut last_look = Instant::now();
     loop {
         let woken = wait(
-            &[control.clip, control.stop, control.reload],
+            &[control.clip, control.stop, control.reload, control.switch],
             LOOK.saturating_sub(last_look.elapsed()),
         );
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(0)) {
             last_look = Instant::now();
+            // The note lists the open games too, so it is written again whenever they
+            // change, whether or not what is recorded did.
             if watch.look() {
-                match session.follow(&watch, &config, false) {
-                    Ok(true) => control.publish(&session.status(&config)),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("cannot record: {e}"),
+                if let Err(e) = session.follow(&watch, &config, false) {
+                    eprintln!("cannot record: {e}");
                 }
+                control.publish(&session.status(&watch, &config));
             }
         }
         match woken {
@@ -173,7 +174,16 @@ fn record() -> Result<(), Box<dyn Error>> {
                 keys::rebind(config.hotkeys.clip);
                 library = Library::new(&config.library_dir);
                 announce(&config, &library);
-                control.publish(&session.status(&config));
+                control.publish(&session.status(&watch, &config));
+            }
+            // Another of the open games was picked in the viewer.
+            Wake::Event(3) => {
+                if watch.play(control.wanted()) {
+                    if let Err(e) = session.follow(&watch, &config, false) {
+                        eprintln!("cannot record: {e}");
+                    }
+                    control.publish(&session.status(&watch, &config));
+                }
             }
             Wake::Event(_) | Wake::Failed => break,
             Wake::Messages => pump_messages(),
@@ -325,8 +335,9 @@ impl Session {
     }
 
     /// The note the viewer reads. With nothing being recorded, `app` and `recording` are
-    /// empty.
-    fn status(&self, config: &Config) -> Status {
+    /// empty. The games open are listed whether or not one is being recorded, the ones
+    /// last in front if there are more than fit.
+    fn status(&self, watch: &Watch, config: &Config) -> Status {
         let (app, recording, whole_display) =
             self.running
                 .as_ref()
@@ -341,7 +352,18 @@ impl Session {
             app,
             recording,
             whole_display,
+            game: watch.game().map(|game| game.process),
             config: config.clone(),
+            games: watch
+                .games()
+                .iter()
+                .rev()
+                .take(GAMES_LISTED)
+                .map(|game| OpenGame {
+                    process: game.process,
+                    title: game.title.clone(),
+                })
+                .collect(),
         }
     }
 }

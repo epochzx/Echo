@@ -23,6 +23,16 @@ pub const STATUS_SIZE: usize = 8192;
 /// Where the text starts in that memory.
 pub const STATUS_HEADER: usize = 8;
 
+/// Clip another of the open games. An event carries nothing, so which game goes in
+/// [`WANTED`] first.
+pub const SWITCH: &str = "Local\\Replay.Recorder.Switch";
+/// A block of shared memory holding one number: the process id of the game [`SWITCH`]
+/// asks for, as [`Status::games`] lists it.
+pub const WANTED: &str = "Local\\Replay.Recorder.Wanted";
+pub const WANTED_SIZE: usize = 4;
+/// The most open games the status lists, so the note always fits its memory.
+pub const GAMES_LISTED: usize = 8;
+
 /// A mutex the one open viewer holds for as long as its window is open.
 pub const VIEWER: &str = "Local\\Replay.Viewer";
 /// Events anyone may set to ask the open viewer for something: to come to the front, and
@@ -50,8 +60,22 @@ pub struct Status {
     pub recording: String,
     /// The picture is a whole display, not one game's window.
     pub whole_display: bool,
+    /// The process id of the game being played, while there is one.
+    #[serde(default)]
+    pub game: Option<u32>,
     /// The settings in use. They differ from the file's until the recorder reloads.
     pub config: Config,
+    /// Every game that is open, the one being played among them: what [`SWITCH`] can
+    /// choose between.
+    #[serde(default)]
+    pub games: Vec<OpenGame>,
+}
+
+/// A game that is open, as the status lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenGame {
+    pub process: u32,
+    pub title: String,
 }
 
 impl Status {
@@ -76,10 +100,58 @@ mod tests {
             app: "bf6".to_owned(),
             recording: "2560x1440 at 60 fps, 50 Mbps H.265 on \"an encoder\"".to_owned(),
             whole_display: true,
+            game: Some(4120),
             config: Config::default(),
+            games: vec![
+                OpenGame {
+                    process: 4120,
+                    title: "Battlefield 6".to_owned(),
+                },
+                OpenGame {
+                    process: 977,
+                    title: "Mini Metro".to_owned(),
+                },
+            ],
         };
         let text = status.encode().unwrap();
-        assert_eq!(Status::decode(&text), Some(status));
+        assert_eq!(Status::decode(&text), Some(status.clone()));
+        // With no game open there is none to name and none to list.
+        let idle = Status {
+            app: String::new(),
+            game: None,
+            games: Vec::new(),
+            ..status
+        };
+        assert_eq!(Status::decode(&idle.encode().unwrap()), Some(idle));
+    }
+
+    #[test]
+    fn a_status_from_before_games_were_listed_still_reads() {
+        let old = "app = \"bf6\"\nrecording = \"\"\nwhole_display = false\n[config]\n";
+        let status = Status::decode(old.as_bytes()).unwrap();
+        assert_eq!((status.game, status.games.len()), (None, 0));
+    }
+
+    #[test]
+    fn as_many_games_as_are_listed_fit_the_memory() {
+        let status = Status {
+            app: "x".repeat(200),
+            recording: "x".repeat(200),
+            whole_display: false,
+            game: Some(u32::MAX),
+            config: Config {
+                library_dir: "x".repeat(260).into(),
+                ..Config::default()
+            },
+            games: vec![
+                OpenGame {
+                    process: u32::MAX,
+                    title: "x".repeat(200),
+                };
+                GAMES_LISTED
+            ],
+        };
+        assert!(status.encode().is_some());
     }
 
     #[test]
@@ -95,7 +167,9 @@ mod tests {
             app: "x".repeat(STATUS_SIZE),
             recording: String::new(),
             whole_display: false,
+            game: None,
             config: Config::default(),
+            games: Vec::new(),
         };
         assert_eq!(status.encode(), None);
     }

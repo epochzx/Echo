@@ -92,6 +92,8 @@ pub struct Player {
     /// Holds the clip's file open while they are being made.
     making: Option<filmstrip::Making>,
     saving: bool,
+    /// The picture is off the window, for something of the window's own to show there.
+    covered: bool,
     note: Option<SharedString>,
     problem: Option<SharedString>,
     keys: FocusHandle,
@@ -128,6 +130,7 @@ impl Player {
             strip: Vec::new(),
             making: None,
             saving: false,
+            covered: false,
             note: None,
             problem: None,
             keys: cx.focus_handle(),
@@ -188,7 +191,12 @@ impl Player {
                 Video::open(parent, &self.clip.path, muted, events).map_err(|e| e.to_string())
             });
         match opened {
-            Ok(video) => self.video = Some(Rc::new(video)),
+            Ok(video) => {
+                if self.covered {
+                    video.show(false);
+                }
+                self.video = Some(Rc::new(video));
+            }
             Err(e) => {
                 self.problem
                     .get_or_insert_with(|| format!("The clip could not be opened: {e}").into());
@@ -332,6 +340,16 @@ impl Player {
             self.playing = false;
             // Play runs a few frames on before it hears the pause: back to the handle.
             self.seek(self.end);
+        }
+    }
+
+    /// Takes the picture off the window while something of the window's own has to show
+    /// where it is (a list dropped down from the top bar), and puts it back after. The
+    /// picture is a window of its own, over anything drawn under it.
+    pub fn cover(&mut self, covered: bool) {
+        self.covered = covered;
+        if let Some(video) = &self.video {
+            video.show(!covered);
         }
     }
 

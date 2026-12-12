@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use replay_core::config::{Capture, ClipTarget, PcAudio};
-use replay_core::control::Status;
+use replay_core::control::{OpenGame, Status};
 
 /// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
 pub fn size(bytes: u64) -> String {
@@ -87,6 +87,21 @@ pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
         }
         Some(_) => ("Clipping desktop", None),
     }
+}
+
+/// The open games the top bar offers to switch between, in order of title. None unless
+/// more than one is open, and none while the whole screen is clipped at all times: a clip
+/// is then of the screen whichever game is played.
+pub fn switchable(status: Option<&Status>) -> Vec<&OpenGame> {
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    if status.games.len() < 2 || status.config.capture.target == ClipTarget::Desktop {
+        return Vec::new();
+    }
+    let mut games: Vec<&OpenGame> = status.games.iter().collect();
+    games.sort_by_cached_key(|game| (game.title.to_lowercase(), game.process));
+    games
 }
 
 /// Which of the PC's sound is recorded, as the settings name the choice.
@@ -194,7 +209,9 @@ mod tests {
                 app: app.to_owned(),
                 recording: String::new(),
                 whole_display,
+                game: None,
                 config,
+                games: Vec::new(),
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
@@ -207,6 +224,49 @@ mod tests {
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
         assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
+    }
+
+    #[test]
+    fn games_are_offered_to_switch_between_only_when_there_is_a_choice() {
+        use replay_core::config::Config;
+
+        let status = |titles: &[&str], target| {
+            let mut config = Config::default();
+            config.capture.target = target;
+            Status {
+                app: titles.first().copied().unwrap_or_default().to_owned(),
+                recording: String::new(),
+                whole_display: target == ClipTarget::Desktop,
+                game: Some(1),
+                config,
+                games: titles
+                    .iter()
+                    .zip(1..)
+                    .map(|(title, process)| OpenGame {
+                        process,
+                        title: (*title).to_owned(),
+                    })
+                    .collect(),
+            }
+        };
+        let offered = |status: &Status| -> Vec<String> {
+            switchable(Some(status))
+                .into_iter()
+                .map(|game| game.title.clone())
+                .collect()
+        };
+        assert!(switchable(None).is_empty());
+        assert!(offered(&status(&[], ClipTarget::Game)).is_empty());
+        assert!(offered(&status(&["Mini Metro"], ClipTarget::Game)).is_empty());
+        // By title, whichever was in front last.
+        let two = ["Mini Metro", "Battlefield 6"];
+        assert_eq!(
+            offered(&status(&two, ClipTarget::Game)),
+            ["Battlefield 6", "Mini Metro"]
+        );
+        assert_eq!(offered(&status(&two, ClipTarget::Hybrid)).len(), 2);
+        // The whole screen is clipped whichever game is played.
+        assert!(offered(&status(&two, ClipTarget::Desktop)).is_empty());
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! The window's root: the top bar, and under it the gallery, a clip being played, or the
 //! settings.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Entity, SharedString, Subscription, Task, Window, WindowControlArea, div, prelude::*,
-    px,
+    Bounds, Context, Entity, MouseDownEvent, Pixels, SharedString, Subscription, Task, Window,
+    WindowControlArea, canvas, deferred, div, prelude::*, px,
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
@@ -22,6 +24,9 @@ const LOOK: Duration = Duration::from_secs(1);
 const LOOKS_PER_REFRESH: u32 = 3;
 /// A recorder started from here that has not appeared after this long did not start.
 const START_PATIENCE: Duration = Duration::from_secs(4);
+/// How long after another game is picked the recorder is asked what it is clipping, so
+/// the top bar does not wait for the next look to say.
+const SWITCH_WAIT: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -39,8 +44,14 @@ pub struct Viewer {
     recorder: Option<Option<Status>>,
     /// When a recorder was started from here and has not been seen running yet.
     starting: Option<Instant>,
+    /// The list of open games is dropped down from the top bar.
+    switching: bool,
+    /// Where the button that drops it down is, so a press on it is not taken for a press
+    /// outside the list.
+    switch_button: Rc<Cell<Bounds<Pixels>>>,
     problem: Option<SharedString>,
     _looking: Task<()>,
+    _switched: Task<()>,
     _saved: Subscription,
     _opened: Subscription,
     _player: Option<Subscription>,
@@ -87,8 +98,11 @@ impl Viewer {
             player: None,
             recorder: link::look(),
             starting: None,
+            switching: false,
+            switch_button: Rc::default(),
             problem: None,
             _looking: looking,
+            _switched: Task::ready(()),
             _saved: saved,
             _opened: opened,
             _player: None,
@@ -131,9 +145,141 @@ impl Viewer {
             self.recorder = seen;
             cx.notify();
         }
+        // The list of open games goes when there is no longer a choice to make.
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        if self.switching && format::switchable(status).is_empty() {
+            self.switch_list(false, cx);
+        }
         if refresh && self.page == Page::Clips {
             self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
         }
+    }
+
+    /// Drops the list of open games down from the top bar, or closes it.
+    fn switch_list(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.switching = open;
+        // A clip being played has its picture in a window of its own, which would lie
+        // over the list.
+        if let Some(player) = &self.player {
+            player.update(cx, |player, _| player.cover(open));
+        }
+        cx.notify();
+    }
+
+    /// Asks the recorder to clip the open game with this process id.
+    fn switch_to(&mut self, process: u32, cx: &mut Context<Self>) {
+        self.switch_list(false, cx);
+        if !link::switch_to(process) {
+            return;
+        }
+        self._switched = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SWITCH_WAIT).await;
+            let _ = this.update(cx, |this, cx| this.look(false, cx));
+        });
+    }
+
+    /// The button after the game's name, and under it while it is open the games that are
+    /// open, by title: a click on one has the recorder clip it.
+    fn switcher(
+        &self,
+        games: Vec<(u32, SharedString, bool)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.switching;
+        let place = self.switch_button.clone();
+        let button_place = place.clone();
+        div()
+            .relative()
+            .flex_none()
+            .ml_1()
+            .child(
+                div()
+                    .id("switch-game")
+                    // Or a press on it would drag the window.
+                    .occlude()
+                    .relative()
+                    .w(px(24.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(theme::raised())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.switch_list(!this.switching, cx);
+                    }))
+                    .child(
+                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(
+                        icon(CHEVRON_DOWN)
+                            .text_size(px(10.))
+                            .text_color(theme::muted()),
+                    ),
+            )
+            .when(open, |control| {
+                control.child(
+                    deferred(
+                        div()
+                            .id("open-games")
+                            .occlude()
+                            .absolute()
+                            .top(px(26.))
+                            .left_0()
+                            .min_w(px(200.))
+                            .max_w(px(360.))
+                            .p_1()
+                            .flex()
+                            .flex_col()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::raised())
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(
+                                move |this, event: &MouseDownEvent, _, cx| {
+                                    // A press on the button closes the list itself.
+                                    if !button_place.get().contains(&event.position) {
+                                        this.switch_list(false, cx);
+                                    }
+                                },
+                            ))
+                            .children(games.into_iter().map(|(process, title, played)| {
+                                div()
+                                    .id(("open-game", process as usize))
+                                    .h(px(30.))
+                                    .px_2()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .text_sm()
+                                    .text_color(if played {
+                                        theme::text()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_to(process, cx);
+                                    }))
+                                    .child(div().min_w_0().truncate().child(title))
+                            })),
+                    )
+                    .with_priority(1),
+                )
+            })
     }
 
     /// Plays `clip` where the gallery was.
@@ -193,6 +339,19 @@ impl Viewer {
             None => ("Recorder not running", None),
         };
         let running = status.is_some_and(|status| !status.app.is_empty());
+        // The games to switch between, when more than one is open: its process, its
+        // title, and whether it is the one being clipped.
+        let playing = status.and_then(|status| status.game);
+        let games: Vec<(u32, SharedString, bool)> = format::switchable(status)
+            .into_iter()
+            .map(|game| {
+                (
+                    game.process,
+                    game.title.clone().into(),
+                    playing == Some(game.process),
+                )
+            })
+            .collect();
 
         div()
             .window_control_area(WindowControlArea::Drag)
@@ -246,6 +405,9 @@ impl Viewer {
                                         .truncate()
                                         .child(game),
                                 )
+                            })
+                            .when(!games.is_empty(), |line| {
+                                line.child(self.switcher(games, cx))
                             }),
                     ),
             )
@@ -348,6 +510,8 @@ const MONITOR: &str = "\u{e7f4}";
 const SPEAKER: &str = "\u{e767}";
 const CLIPS: &str = "\u{e714}";
 const GEAR: &str = "\u{e713}";
+/// And for a list that drops down.
+const CHEVRON_DOWN: &str = "\u{e70d}";
 
 /// One group of settings in the top bar, set off from the one before it by a line.
 fn glance() -> gpui::Div {

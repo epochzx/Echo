@@ -6,7 +6,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use replay_core::control::{CLIP, STOP};
-use replay_core::control::{INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status};
+use replay_core::control::{
+    INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status, WANTED, WANTED_SIZE,
+};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
@@ -24,8 +26,11 @@ pub struct Control {
     pub clip: HANDLE,
     pub stop: HANDLE,
     pub reload: HANDLE,
+    pub switch: HANDLE,
     /// The shared memory the status is written to. It goes when the process does.
     status: *mut u8,
+    /// The shared memory a game asked for with `switch` is named in.
+    wanted: *mut u8,
     _instance: HANDLE,
 }
 
@@ -49,15 +54,34 @@ impl Control {
             if status.is_null() {
                 return Err(windows::core::Error::from_thread());
             }
+            let memory = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                WANTED_SIZE as u32,
+                &HSTRING::from(WANTED),
+            )?;
+            let wanted = MapViewOfFile(memory, FILE_MAP_WRITE, 0, 0, WANTED_SIZE).Value;
+            if wanted.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
             // Auto-reset: each signal is one request.
             Ok(Some(Self {
                 clip: CreateEventW(None, false, false, &HSTRING::from(CLIP))?,
                 stop: CreateEventW(None, false, false, &HSTRING::from(STOP))?,
                 reload: CreateEventW(None, false, false, &HSTRING::from(RELOAD))?,
+                switch: CreateEventW(None, false, false, &HSTRING::from(SWITCH))?,
                 status: status.cast(),
+                wanted: wanted.cast(),
                 _instance: instance,
             }))
         }
+    }
+
+    /// The process id of the game last asked for with the switch event.
+    pub fn wanted(&self) -> u32 {
+        unsafe { (*self.wanted.cast::<AtomicU32>()).load(Ordering::Acquire) }
     }
 
     /// Replaces the status anyone can read. The counter at the front is odd while the text
