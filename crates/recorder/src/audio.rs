@@ -205,6 +205,30 @@ impl History {
     fn full(&self) -> bool {
         self.positions.len() == self.most
     }
+
+    /// The blocks `blocks` blocks after the oldest kept, copied out as stretches of at
+    /// most [`STRETCH`] blocks: as samples, ready to be made into tracks, with no copy
+    /// as bytes on the way.
+    fn stretches(&self, blocks: std::ops::Range<usize>) -> Vec<Stretch> {
+        (blocks.start..blocks.end)
+            .step_by(STRETCH)
+            .map(|first| {
+                let part = first..(first + STRETCH).min(blocks.end);
+                Stretch {
+                    positions: part.clone().map(|index| self.positions[index]).collect(),
+                    sound: (0..self.sound.len())
+                        .map(|source| {
+                            let mut sound = Vec::with_capacity(part.len() * BLOCK);
+                            for index in part.clone() {
+                                sound.extend_from_slice(self.block(source, index));
+                            }
+                            sound
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
 }
 
 /// Blocks of every source, one after another: each source's sound, and the sample frame
@@ -582,7 +606,12 @@ impl Tracks {
         while self.reach() < end && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let blocks = self.blocks(pinned, start, end);
+        let (held, copied) = self.blocks(pinned, start, end);
+        let sources = self.sources.len();
+        let in_turn = held
+            .chunks(STRETCH)
+            .map(|part| Stretch::read(part, sources))
+            .chain(copied.into_iter().map(Ok));
         std::thread::scope(|scope| {
             let (stretches, making): (Vec<_>, Vec<_>) = self
                 .tracks
@@ -601,8 +630,8 @@ impl Tracks {
                     (send, making)
                 })
                 .unzip();
-            for part in blocks.chunks(STRETCH) {
-                let stretch = match Stretch::read(part, self.sources.len()) {
+            for stretch in in_turn {
+                let stretch = match stretch {
                     Ok(stretch) => Arc::new(stretch),
                     Err(e) => {
                         eprintln!(
@@ -630,9 +659,14 @@ impl Tracks {
 
     /// The blocks a clip from `start` up to `end` is made of, oldest first, with the
     /// encoder's run-up before them: those `pinned`, then those kept since, where on the
-    /// drive those that are there are and the rest copied out, so the sound thread is not
-    /// kept waiting while tracks are made.
-    fn blocks(&self, pinned: &[Frame<Held>], start: i64, end: i64) -> Vec<Frame<Held>> {
+    /// drive those that are there are, and the rest copied out as stretches of samples, so
+    /// the sound thread is not kept waiting while tracks are made.
+    fn blocks(
+        &self,
+        pinned: &[Frame<Held>],
+        start: i64,
+        end: i64,
+    ) -> (Vec<Frame<Held>>, Vec<Stretch>) {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
         let after = pinned.last().map_or(i64::MIN, |block| block.time);
@@ -674,12 +708,18 @@ impl Tracks {
         };
         let (wanted, until) = (first(start), first(end));
         let from = wanted.saturating_sub(RUN_UP);
-        (from..until)
-            .map(|index| match place(index) {
-                (Some(block), _) => block.clone(),
-                (None, kept) => in_memory(history.bytes(kept)),
-            })
-            .collect()
+        // Those pinned or on the drive come first, and the rest are in memory.
+        let split = (pins + olds).clamp(from, until);
+        let held = (from..split)
+            .filter_map(|index| place(index).0.cloned())
+            .collect();
+        let copied = if split < until {
+            let memory = |index: usize| newer + index - pins - olds;
+            history.stretches(memory(split)..memory(until))
+        } else {
+            Vec::new()
+        };
+        (held, copied)
     }
 
     /// The frames of one track that start within `wanted`, made of the stretches of
@@ -1494,24 +1534,38 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(500));
 
-        let blocks = tracks.blocks(&[], i64::MIN, i64::MAX);
+        let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
         // From the newest block a full 50 s (2343.75 blocks) back, to the last.
         let first = 3000 - 2345;
-        let positions: Vec<i64> = blocks.iter().map(|block| block.time).collect();
+        assert!(
+            matches!(held[0].payload, Held::Disk(_)),
+            "the oldest is on the drive"
+        );
+        assert!(!copied.is_empty(), "the newest are copied out of memory");
+        // Those held read back, then those copied, follow on as one.
+        let stretches: Vec<Stretch> = std::iter::once(Stretch::read(&held, 2).unwrap())
+            .chain(copied)
+            .collect();
+        let positions: Vec<i64> = stretches
+            .iter()
+            .flat_map(|stretch| stretch.positions.iter().copied())
+            .collect();
         assert_eq!(
             positions,
             (first..3000)
                 .map(|block| block * FRAME as i64)
                 .collect::<Vec<_>>()
         );
-        assert!(
-            matches!(blocks[0].payload, Held::Disk(_)),
-            "the oldest is on the drive"
-        );
-        assert!(matches!(blocks.last().unwrap().payload, Held::Memory(_)));
-        let stretch = Stretch::read(&blocks, 2).unwrap();
+        let whole: Vec<Vec<i16>> = (0..2)
+            .map(|source| {
+                stretches
+                    .iter()
+                    .flat_map(|stretch| stretch.sound[source].iter().copied())
+                    .collect()
+            })
+            .collect();
         for (index, block) in (first..3000).enumerate() {
-            for (source, sound) in stretch.sound.iter().enumerate() {
+            for (source, sound) in whole.iter().enumerate() {
                 assert!(
                     sound[index * BLOCK..(index + 1) * BLOCK]
                         .iter()
@@ -1554,7 +1608,12 @@ mod tests {
         );
         assert_eq!(tail[0].frames.len(), 200);
         feed_on(3150..5500);
-        assert!(tracks.blocks(&[], i64::MIN, i64::MAX)[0].time > 3000 * FRAME as i64);
+        let oldest = {
+            let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
+            held.first()
+                .map_or_else(|| copied[0].positions[0], |block| block.time)
+        };
+        assert!(oldest > 3000 * FRAME as i64);
         let late = tracks.between_pinned(
             &pinned,
             time_of(first * FRAME as i64),
@@ -1565,7 +1624,7 @@ mod tests {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
             assert_eq!(made, times(first..3000));
         }
-        drop((blocks, clip, late, tail, pinned, tracks));
+        drop((held, clip, late, tail, pinned, tracks));
         assert!(
             !library.join(crate::spill::FOLDER).exists(),
             "nothing is left on the drive"
