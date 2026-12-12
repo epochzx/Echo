@@ -1,5 +1,5 @@
 //! The window: the clip gallery and the settings. It runs only while it is open, and the
-//! recorder runs without it.
+//! recorder runs without it. The tray icon that brings it back is the recorder's.
 
 // No console window comes up with the viewer. What it prints is seen only when its output
 // is sent somewhere: `replay-viewer 2> viewer.log`.
@@ -19,9 +19,11 @@ mod video;
 mod viewer;
 mod widgets;
 
+use futures::StreamExt;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
+use crate::link::Asked;
 use crate::viewer::{Page, Viewer};
 
 const USAGE: &str = "usage: replay-viewer [settings]
@@ -51,9 +53,19 @@ fn main() {
     // A window opened to be looked at by a test does not take the keyboard from whatever
     // the user is doing.
     let looked_at = std::env::var_os("REPLAY_SHOW").is_some();
+    // One viewer at a time: opened again, the open one comes to the front. A window opened
+    // to be looked at stands apart from the user's own, and hears nothing asked of that.
+    let asked = if looked_at {
+        None
+    } else {
+        let Some(asked) = link::claim() else {
+            return;
+        };
+        Some(asked)
+    };
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 focus: !looked_at,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -68,8 +80,35 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| Viewer::new(page, window, cx)),
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |cx| {
+            let window = match opening.await {
+                Ok(window) => window,
+                Err(e) => {
+                    eprintln!("the window could not be opened: {e}");
+                    return;
+                }
+            };
+            let Some(mut asked) = asked else {
+                return;
+            };
+            while let Some(asked) = asked.next().await {
+                match asked {
+                    Asked::Show => {
+                        let _ = window.update(cx, |_, window, _| {
+                            if let Some(window) = player::own_window(window) {
+                                link::come_forward(window);
+                            }
+                        });
+                    }
+                    // Exit on the tray icon, which stops the recorder too.
+                    Asked::Close => cx.update(|cx| cx.quit()),
+                }
+            }
+        })
+        .detach();
+        // Closing the window ends the viewer and leaves the recorder, and its tray icon,
+        // running.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

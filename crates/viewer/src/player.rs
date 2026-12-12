@@ -182,7 +182,7 @@ impl Player {
         });
         // A window opened to be looked at makes no sound.
         let muted = std::env::var_os("REPLAY_SHOW").is_some();
-        let opened = parent(window)
+        let opened = own_window(window)
             .ok_or_else(|| "the window has no handle".to_owned())
             .and_then(|parent| {
                 Video::open(parent, &self.clip.path, muted, events).map_err(|e| e.to_string())
@@ -808,7 +808,7 @@ impl Player {
 }
 
 /// The viewer's own window, as Windows knows it.
-fn parent(window: &Window) -> Option<HWND> {
+pub fn own_window(window: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
         _ => None,

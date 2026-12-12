@@ -1,5 +1,6 @@
 //! The viewer's side of talking to the recorder: is one running, what does it say about
-//! itself, and asking it for things. The names are in `replay_core::control`.
+//! itself, asking it for things, and hearing what its tray icon asks of the viewer. The
+//! names are in `replay_core::control`.
 
 use std::fs::{self, File};
 use std::io;
@@ -8,21 +9,96 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use futures::channel::mpsc::{self, UnboundedReceiver};
 use replay_core::config::Config;
 use replay_core::control::{
-    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status,
+    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status, VIEWER,
+    VIEWER_CLOSE, VIEWER_SHOW,
 };
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    EVENT_MODIFY_STATE, OpenEventW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::HSTRING;
 
 /// Starts a program with no console window of its own.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// What another program asks of the open viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// To come to the front: Open Replay on the tray icon, or the viewer opened again.
+    Show,
+    /// To close: Exit on the tray icon.
+    Close,
+}
+
+/// Becomes the one open viewer, and hears what is asked of it from then on. `None` if a
+/// viewer is open already: that one has been asked to come to the front instead.
+pub fn claim() -> Option<UnboundedReceiver<Asked>> {
+    let (asked, heard) = mpsc::unbounded();
+    unsafe {
+        // Held and never let go: it goes when the viewer does.
+        let instance = CreateMutexW(None, false, &HSTRING::from(VIEWER));
+        if instance.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            // Being opened by the user lets this process put a window in front. This
+            // hands that on to the viewer already open.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            signal(VIEWER_SHOW);
+            return None;
+        }
+        // Auto-reset: each signal is one request.
+        let show = CreateEventW(None, false, false, &HSTRING::from(VIEWER_SHOW));
+        let close = CreateEventW(None, false, false, &HSTRING::from(VIEWER_CLOSE));
+        if let (Ok(show), Ok(close)) = (show, close) {
+            let events = [show.0 as isize, close.0 as isize];
+            let waiting = std::thread::Builder::new()
+                .name("asked".into())
+                .spawn(move || {
+                    let events = events.map(|event| HANDLE(event as _));
+                    loop {
+                        let woken = WaitForMultipleObjects(&events, false, INFINITE);
+                        let wanted = match woken.0.checked_sub(WAIT_OBJECT_0.0) {
+                            Some(0) => Asked::Show,
+                            Some(1) => Asked::Close,
+                            _ => break,
+                        };
+                        if asked.unbounded_send(wanted).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if let Err(e) = waiting {
+                eprintln!("the viewer will not hear the tray icon: {e}");
+            }
+        }
+    }
+    Some(heard)
+}
+
+/// Puts the viewer's window in front of the others, out of the taskbar if it was there.
+/// Windows allows it because whoever asked handed on its right to (the tray icon's click,
+/// or the user opening the viewer again); where it does not, the taskbar button flashes.
+///
+/// GPUI's `activate_window` is not used: it sends a keypress of its own to be let in
+/// front, and nothing here sends input.
+pub fn come_forward(window: HWND) {
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(window);
+    }
+}
 
 /// What the running recorder says about itself, or `None` if none is running. The inner
 /// `None` is a recorder that has not said anything yet.
@@ -113,7 +189,7 @@ pub fn log_path() -> PathBuf {
 }
 
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
-/// the recorder runs while a game is open.
+/// the recorder runs while a game is open. Exit on its tray icon is what stops it.
 pub fn start() -> io::Result<()> {
     let program = recorder_program(&std::env::current_exe()?);
     let log = log_path();

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub use replay_core::control::{CLIP, STOP};
 use replay_core::control::{INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, Status};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
@@ -80,13 +81,15 @@ impl Control {
     }
 }
 
-/// Signals the running recorder. False if none is running.
+/// Sets a named event: the running recorder's, or the open viewer's. False if nothing has
+/// made one by that name, which is the recorder not running or the viewer not open.
 pub fn signal(event: &str) -> Result<bool> {
     unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(event)) {
             Ok(handle) => {
-                SetEvent(handle)?;
-                Ok(true)
+                let set = SetEvent(handle);
+                let _ = CloseHandle(handle);
+                set.map(|()| true)
             }
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
             Err(e) => Err(e),

@@ -15,6 +15,7 @@ mod gpu;
 mod keys;
 mod recorder;
 mod timeline;
+mod tray;
 mod watch;
 
 use std::error::Error;
@@ -41,6 +42,7 @@ use windows::core::BOOL;
 use crate::clock::SECOND;
 use crate::control::Control;
 use crate::recorder::{Clip, Recorder};
+use crate::tray::Tray;
 use crate::watch::{Game, Watch};
 
 const USAGE: &str = "usage: replay-recorder          watch for games and record until stopped
@@ -103,6 +105,7 @@ fn record() -> Result<(), Box<dyn Error>> {
     keys::listen(config.hotkeys.clip, control.clip)?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
     unsafe { SetConsoleCtrlHandler(Some(on_console_signal), true)? };
+    let tray = Tray::show(control.stop);
 
     announce(&config, &library);
     let mut watch = Watch::new();
@@ -178,6 +181,8 @@ fn record() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // The icon goes at once, whatever stopped the recorder.
+    drop(tray);
     // Clips already asked for are written before leaving.
     drop(clips);
     let _ = saver.join();

@@ -1,5 +1,6 @@
 //! What the recorder and the viewer agree on to talk to each other: the names of the
-//! Windows objects the running recorder owns, and the note it keeps about itself.
+//! Windows objects the running recorder and the open viewer own, and the note the recorder
+//! keeps about itself.
 //!
 //! Only the names and the note's wording live here; each program does its own calls.
 
@@ -21,6 +22,13 @@ pub const STATUS: &str = "Local\\Replay.Recorder.Status";
 pub const STATUS_SIZE: usize = 8192;
 /// Where the text starts in that memory.
 pub const STATUS_HEADER: usize = 8;
+
+/// A mutex the one open viewer holds for as long as its window is open.
+pub const VIEWER: &str = "Local\\Replay.Viewer";
+/// Events anyone may set to ask the open viewer for something: to come to the front, and
+/// to close.
+pub const VIEWER_SHOW: &str = "Local\\Replay.Viewer.Show";
+pub const VIEWER_CLOSE: &str = "Local\\Replay.Viewer.Close";
 
 /// The file name, without `.exe`, of each program that is part of this app.
 pub const RECORDER_EXE: &str = "replay-recorder";
