@@ -230,11 +230,13 @@ impl Recorder {
     /// so the slow part can happen elsewhere. The sound is collected when the clip is
     /// written, once it has caught up with the picture.
     pub fn clip(&self) -> Result<Clip> {
+        let sound = self.audio.as_ref().map(Audio::tracks);
         Ok(Clip {
             frames: self.buffer.lock().unwrap().snapshot(),
             stream: Agile(self.encoder.output_type()?),
             last_duration: self.interval,
-            sound: self.audio.as_ref().map(Audio::tracks),
+            pinned: sound.as_ref().map_or_else(Vec::new, |tracks| tracks.pin()),
+            sound,
         })
     }
 
@@ -354,6 +356,9 @@ pub struct Clip {
     stream: Agile<IMFMediaType>,
     last_duration: i64,
     sound: Option<Arc<Tracks>>,
+    /// The sound held for it when it was asked for, where the buffer keeps sound on the
+    /// drive (`Tracks::pin`).
+    pinned: Vec<Frame<Held>>,
 }
 
 pub struct Written {
@@ -374,7 +379,7 @@ impl Clip {
         let start = first.time;
         let end = last.time + self.last_duration;
         let sound = self.sound.as_ref().map_or_else(Vec::new, |tracks| {
-            tracks.between(start, end, session::SOUND_PATIENCE)
+            tracks.between_pinned(&self.pinned, start, end, session::SOUND_PATIENCE)
         });
 
         let mut streams = vec![Stream {
@@ -623,6 +628,68 @@ mod tests {
         }
         assert_eq!(threads_named("audio"), 0);
         assert_eq!(threads_named("encoder events"), 0);
+    }
+
+    /// Records for 45 s with a clip length of a minute, so the oldest 15 s of what is held
+    /// are on the drive, and saves a clip of it all. The clip is deleted unless
+    /// `ECHO_TEST_KEEP` is set, for `ffprobe` and `ffmpeg` to measure it; it shows the
+    /// screen, so it is never looked at.
+    #[test]
+    #[ignore = "records the main display and the PC's sound, not the microphone, for 45 s, \
+                to ECHO_TEST_FOLDER's drive, or the temporary folder's"]
+    fn a_clip_longer_than_memory_is_read_back_from_the_drive() {
+        start_media_foundation();
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            clip_seconds: 60,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::All,
+            mic: false,
+            ..Audio::default()
+        };
+        let library = std::env::var_os("ECHO_TEST_FOLDER")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("echo-long-recording-{}", std::process::id()));
+        let path = library.join("echo-long-clip-test.mp4");
+
+        let recorder = Recorder::start(&capture, &audio, None, None, &library).unwrap();
+        std::thread::sleep(Duration::from_secs(45));
+        let clip = recorder.clip().unwrap();
+        let on_drive = clip
+            .frames
+            .iter()
+            .filter(|frame| matches!(frame.payload, Held::Disk(_)))
+            .count();
+        let written = clip.write(&path).unwrap();
+        recorder.stop();
+        drop(clip);
+        let left = library.join(crate::spill::FOLDER).exists();
+
+        let about = echo_core::mp4::about(&path);
+        println!(
+            "{}: {} sound tracks, runs {:?} ({:.2} s by its frames), {on_drive} frames read \
+             from the drive",
+            path.display(),
+            written.sound_tracks,
+            about.duration,
+            written.duration as f64 / SECOND as f64
+        );
+        if std::env::var_os("ECHO_TEST_KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&library);
+        }
+        assert!(
+            !left,
+            "nothing is left on the drive once the recording has stopped"
+        );
+        assert!(on_drive > 0);
+        let length = about.duration.expect("a file that says how long it runs");
+        assert!(
+            (43.0..46.0).contains(&length.as_secs_f64()),
+            "it runs {length:?}"
+        );
+        assert_eq!(written.sound_tracks, 3);
     }
 
     /// Records for a quarter of a minute, the session to a file for the last ten seconds

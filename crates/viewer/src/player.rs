@@ -24,8 +24,7 @@ use windows::Win32::Foundation::HWND;
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
 use crate::widgets::{
-    ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_button, icon_by_words,
-    list_box, tip,
+    ClipAction, Compression, button, checkbox, clip_menu, dots, icon, icon_by_words, list_box,
 };
 use crate::{files, filmstrip, format, theme, trim};
 
@@ -57,8 +56,8 @@ const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 const PLAY: &str = "\u{e768}";
 const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
-/// Layers one on another, for the clip's sound tracks.
-const TRACKS: &str = "\u{e81e}";
+/// A list that drops up.
+const CHEVRON_UP: &str = "\u{e70e}";
 /// A speaker and a microphone, and each crossed out.
 pub const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
@@ -1191,22 +1190,41 @@ impl Player {
         .with_priority(1)
     }
 
-    /// The icon that drops up the list of the clip's sounds, lit while the list is open.
+    /// The button that drops up the list of the clip's sounds.
     fn sounds_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let place = self.sounds_button.clone();
-        icon_button("audio-tracks", TRACKS, self.sounds_list)
+        div()
+            .id("audio-tracks")
             .relative()
-            .tooltip(tip("Audio tracks"))
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(if self.sounds_list {
+                theme::hover()
+            } else {
+                theme::raised()
+            })
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
             .on_click(cx.listener(|this, _, _, cx| this.show_sounds(!this.sounds_list, cx)))
             .child(
                 canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
                     .absolute()
                     .size_full(),
             )
+            .child("Audio tracks")
+            .child(icon(CHEVRON_UP).text_size(px(10.)))
     }
 
     /// The clip's sounds, `sounds` of `tracks`, each ticked while it is heard, hung
-    /// upwards from their button's right end. A click ticks or unticks one and leaves the
+    /// upwards from their button's left end. A click ticks or unticks one and leaves the
     /// list open.
     fn sounds_list(&self, sounds: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = self.sounds_button.get();
@@ -1218,8 +1236,8 @@ impl Player {
             .collect();
         deferred(
             anchored()
-                .anchor(Anchor::BottomRight)
-                .position(point(button.right(), button.top() - px(4.)))
+                .anchor(Anchor::BottomLeft)
+                .position(point(button.left(), button.top() - px(4.)))
                 .snap_to_window()
                 .child(
                     div()
@@ -1319,10 +1337,9 @@ impl Player {
             )
     }
 
-    /// The volume: an icon that mutes, and to its left, while the mouse is over either or
+    /// The volume: an icon that mutes, and beside it, while the mouse is over either or
     /// has hold of it, a slider. One box holds both with nothing between them, so the
-    /// mouse stays over it on the way from the icon to the slider. The slider opens
-    /// leftwards into the room spare, so nothing beside the icon moves.
+    /// mouse stays over it on the way from the icon to the slider.
     fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let along = self.volume.along();
         let place = self.slider.clone();
@@ -1338,13 +1355,32 @@ impl Player {
                 this.over_volume = *over;
                 cx.notify();
             }))
+            .child(
+                div()
+                    .id("volume-icon")
+                    .size(px(30.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .text_color(if self.volume.sounds() {
+                        theme::text()
+                    } else {
+                        theme::faint()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.mute(cx)))
+                    .child(icon(self.volume.glyph()).text_size(px(16.))),
+            )
             .when(self.over_volume || self.sliding, |control| {
                 control.child(
                     div()
                         .id("volume-slider")
                         .relative()
-                        .ml_2()
-                        .mr_1()
+                        .ml_1()
+                        .mr_2()
                         .w(px(volume::SLIDER))
                         .h_full()
                         .flex()
@@ -1388,44 +1424,57 @@ impl Player {
                         ),
                 )
             })
-            .child(
-                icon_button("volume-icon", self.volume.glyph(), false)
-                    .text_color(if self.volume.sounds() {
-                        theme::text()
-                    } else {
-                        theme::faint()
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.mute(cx))),
-            )
     }
 
-    /// The row between the picture and the trim bar, in three parts: the time and any
-    /// problem at the left, play in the middle under the picture, and the sound and the
-    /// two saves at the right. The two sides share the room left over equally, so play
-    /// stays at the middle; the right one never shrinks below what it holds, and the left
-    /// one gives way first when the window is narrow.
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.length > 0. && !self.busy();
         let can_save = ready && self.trimmed();
-        let left = div()
-            .flex_1()
-            .min_w_0()
+        let times = format!(
+            "{} / {}",
+            format::moment(self.at),
+            format::moment(self.length)
+        );
+        div()
+            .h(px(52.))
+            .px_4()
             .flex()
+            .flex_none()
             .items_center()
             .gap_3()
             .child(
                 div()
+                    .id("play")
+                    .size(px(32.))
                     .flex()
                     .flex_none()
-                    .gap_1()
-                    .text_sm()
-                    .child(format::moment(self.at))
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::raised())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
                     .child(
-                        div()
-                            .text_color(theme::muted())
-                            .child(format!("/ {}", format::moment(self.length))),
+                        icon(if self.playing || self.plays_on {
+                            PAUSE
+                        } else {
+                            PLAY
+                        })
+                        .text_size(px(13.)),
                     ),
             )
+            .child(div().flex_none().text_sm().child(times))
+            .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
+                row.child(self.sounds_button(cx))
+                    .when(self.sounds_list, |row| {
+                        row.child(self.sounds_list(sounds, cx))
+                    })
+            })
+            // After the sounds' button, so that the slider coming and going moves nothing
+            // but the room left over.
+            .child(self.volume_control(cx))
             .child(
                 div()
                     .flex_1()
@@ -1434,42 +1483,7 @@ impl Player {
                     .text_sm()
                     .text_color(theme::problem())
                     .children(self.problem.clone()),
-            );
-        let play = div()
-            .id("play")
-            .size(px(40.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(theme::text())
-            .text_color(theme::background())
-            .cursor_pointer()
-            .hover(|style| style.opacity(0.85))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
-            .child(if self.playing || self.plays_on {
-                icon(PAUSE).text_size(px(15.))
-            } else {
-                // The triangle's weight is left of its box's middle: a pixel right looks
-                // centred in the circle.
-                icon(PLAY).text_size(px(15.)).relative().left(px(1.))
-            });
-        let right = div()
-            .flex_1()
-            .flex()
-            .justify_end()
-            .items_center()
-            .gap_1()
-            // First of the side, so the slider opening leftwards moves nothing.
-            .child(self.volume_control(cx))
-            .when_some(self.apart.as_deref().map(tracks::sounds), |side, sounds| {
-                side.child(self.sounds_button(cx))
-                    .when(self.sounds_list, |side| {
-                        side.child(self.sounds_list(sounds, cx))
-                    })
-            })
-            .child(div().mx_2().w(px(1.)).h(px(20.)).bg(theme::border()))
+            )
             .child(
                 button("save-copy", "Save copy", false)
                     .when(!can_save, |button| button.opacity(0.4).cursor_default())
@@ -1481,24 +1495,13 @@ impl Player {
             )
             .child(
                 button("save", "Save", true)
-                    .ml_1()
                     .when(!can_save, |button| button.opacity(0.4).cursor_default())
                     .when(can_save, |button| {
                         button.on_click(cx.listener(|this, _, window, cx| {
                             this.save(true, window, cx);
                         }))
                     }),
-            );
-        div()
-            .h(px(52.))
-            .px_4()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .child(left)
-            .child(play)
-            .child(right)
+            )
     }
 
     /// The pictures of the clip that lie along the trim bar, side by side at the clip's

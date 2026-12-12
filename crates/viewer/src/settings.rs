@@ -829,7 +829,7 @@ impl Settings {
             .collect();
         row(
             "Clip length",
-            "Over 30s, the older part is kept on the capture folder's drive until it is clipped",
+            "Over 30s, the older part of the buffer is kept on the capture folder's drive",
             self.list(List::Length, format::clip_length(current), lines, cx),
         )
     }

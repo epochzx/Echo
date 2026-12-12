@@ -32,7 +32,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
+use echo_core::config::{ClipTarget, Config, Hotkeys, MEMORY_SECONDS, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library};
@@ -214,7 +214,11 @@ fn record() -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                 };
-                let anew = changed.capture != config.capture || changed.audio != config.audio;
+                // A buffer kept partly on the drive moves to the new capture folder's.
+                let moved = changed.library_dir != config.library_dir
+                    && changed.capture.clip_seconds > MEMORY_SECONDS;
+                let anew =
+                    changed.capture != config.capture || changed.audio != config.audio || moved;
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
                 watch.hold(!config.recording.switch);

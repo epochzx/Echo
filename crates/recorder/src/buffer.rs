@@ -323,7 +323,12 @@ mod tests {
 
         const FPS: i64 = 60;
         const SIZE: usize = 50_000_000 / 8 / FPS as usize;
-        const WINDOW: i64 = 300 * SECOND;
+        // `ECHO_TEST_MINUTES` for another length: 13 is a clip past 4 GB.
+        let minutes: i64 = std::env::var("ECHO_TEST_MINUTES")
+            .ok()
+            .and_then(|minutes| minutes.parse().ok())
+            .unwrap_or(5);
+        let window = minutes * 60 * SECOND;
         crate::com::start_media_foundation();
         let library = std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
@@ -331,9 +336,9 @@ mod tests {
         let start = crate::memory::private();
 
         let folder = Folder::make(&library).unwrap();
-        let mut buffer = ReplayBuffer::spilling(WINDOW, MEMORY, Spill::start(&folder, "video"));
+        let mut buffer = ReplayBuffer::spilling(window, MEMORY, Spill::start(&folder, "video"));
         drop(folder);
-        let frames = (WINDOW + 60 * SECOND) * FPS / SECOND;
+        let frames = (window + 60 * SECOND) * FPS / SECOND;
         let began = Instant::now();
         let mut most = 0.0_f64;
         for number in 0..frames {
@@ -398,8 +403,8 @@ mod tests {
             clip.len(),
             about.duration
         );
-        let seconds = about.duration.unwrap().as_secs_f64();
-        assert!((300.0..301.5).contains(&seconds), "{seconds} s");
+        let seconds = about.duration.unwrap().as_secs_f64() - (minutes * 60) as f64;
+        assert!((0.0..1.5).contains(&seconds), "{seconds} s over");
         assert!(size >= (clip.len() * SIZE) as u64);
         drop((clip, buffer));
         assert!(

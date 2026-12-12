@@ -140,7 +140,13 @@ const QUEUED_MOST: u32 = 64 << 20;
 /// Waits while `writer` has more than [`QUEUED_MOST`] waiting to be written. It takes
 /// frames as fast as it is given them and writes them when it can, which for frames read
 /// from the drive, each of them memory of its own, held a clip of five minutes at once.
+///
+/// A writer that has written nothing for [`STUCK`] is waited for no more: the next sample
+/// it is given says what is wrong, or is written when it can be.
 fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
+    const STUCK: std::time::Duration = std::time::Duration::from_secs(10);
+    let mut written = None;
+    let mut since = std::time::Instant::now();
     loop {
         let mut statistics = MF_SINK_WRITER_STATISTICS {
             cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
@@ -148,6 +154,12 @@ fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
         };
         unsafe { writer.GetStatistics(MF_SINK_WRITER_ALL_STREAMS.0, &mut statistics)? };
         if statistics.dwByteCountQueued <= QUEUED_MOST {
+            return Ok(());
+        }
+        if written != Some(statistics.qwByteCountProcessed) {
+            written = Some(statistics.qwByteCountProcessed);
+            since = std::time::Instant::now();
+        } else if since.elapsed() > STUCK {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));

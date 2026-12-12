@@ -15,8 +15,9 @@
 //! lives only while a file is being made with it.
 //!
 //! Memory keeps as much sound as the picture's memory does, and a little more; a longer
-//! buffer keeps the older sound on the drive (`spill`), and a clip's tracks are made of
-//! it a stretch at a time, so making them holds no more for a long clip than a short one.
+//! buffer keeps the older sound on the drive (`spill`). A clip's tracks are made of it a
+//! stretch at a time, so the sound read for them is no more for a long clip than a short
+//! one; their compressed frames are held until the file is written, and grow with it.
 //!
 //! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
 //! and Discord's own stream beside it; both change together when Discord starts, ends or
@@ -541,19 +542,47 @@ impl Tracks {
         }
     }
 
-    /// Each track's frames from `start` up to `end`, made now of the sound kept. Sound
-    /// is kept a moment after the picture it belongs to, so this waits up to `patience`
-    /// for it to get there.
+    /// As [`Tracks::between_pinned`], with nothing pinned.
+    #[cfg(test)]
+    pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
+        self.between_pinned(&[], start, end, patience)
+    }
+
+    /// What of the sound a clip asked for now will want, held from now on. A buffer that
+    /// keeps sound on the drive goes on letting go of the oldest while the clips before
+    /// this one are saved, which for long ones takes a while. Nothing with none on the
+    /// drive: the clips before a short one take a moment.
+    pub fn pin(&self) -> Vec<Frame<Held>> {
+        let Some(older) = &self.older else {
+            return Vec::new();
+        };
+        let kept = self.kept.lock().unwrap();
+        let history = &kept.history;
+        let mut all = older.held();
+        all.extend((0..history.positions.len()).map(|index| in_memory(history.bytes(index))));
+        all
+    }
+
+    /// Each track's frames from `start` up to `end`, made now of the sound `pinned` when
+    /// the clip was asked for ([`Tracks::pin`]) and what has been kept since. Sound is
+    /// kept a moment after the picture it belongs to, so this waits up to `patience` for
+    /// it to get there.
     ///
     /// The tracks are made side by side, each on a thread that gives way to anything
     /// else wanting a processor: half a minute of seven tracks is two seconds' work. They
     /// are given the sound a stretch at a time, read in turn from where it is kept.
-    pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
+    pub fn between_pinned(
+        &self,
+        pinned: &[Frame<Held>],
+        start: i64,
+        end: i64,
+        patience: Duration,
+    ) -> Vec<TrackClip> {
         let deadline = Instant::now() + patience;
         while self.reach() < end && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let blocks = self.blocks(start, end);
+        let blocks = self.blocks(pinned, start, end);
         std::thread::scope(|scope| {
             let (stretches, making): (Vec<_>, Vec<_>) = self
                 .tracks
@@ -600,19 +629,37 @@ impl Tracks {
     }
 
     /// The blocks a clip from `start` up to `end` is made of, oldest first, with the
-    /// encoder's run-up before them: where on the drive those that are there are, and
-    /// the rest copied out, so the sound thread is not kept waiting while tracks are made.
-    fn blocks(&self, start: i64, end: i64) -> Vec<Frame<Held>> {
+    /// encoder's run-up before them: those `pinned`, then those kept since, where on the
+    /// drive those that are there are and the rest copied out, so the sound thread is not
+    /// kept waiting while tracks are made.
+    fn blocks(&self, pinned: &[Frame<Held>], start: i64, end: i64) -> Vec<Frame<Held>> {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
-        let older = self.older.as_ref().map_or_else(Vec::new, Spill::held);
-        let at = |index: usize| {
-            older.get(index).map_or_else(
-                || history.positions[index - older.len()],
-                |block| block.time,
-            )
+        let after = pinned.last().map_or(i64::MIN, |block| block.time);
+        let older: Vec<Frame<Held>> = self
+            .older
+            .as_ref()
+            .map_or_else(Vec::new, Spill::held)
+            .into_iter()
+            .filter(|block| block.time > after)
+            .collect();
+        let newer = history.positions.partition_point(|at| *at <= after);
+        let (pins, olds) = (pinned.len(), older.len());
+        // Where the block `index` into all of those is.
+        let place = |index: usize| {
+            if index < pins {
+                (Some(&pinned[index]), 0)
+            } else if index < pins + olds {
+                (Some(&older[index - pins]), 0)
+            } else {
+                (None, newer + index - pins - olds)
+            }
         };
-        let count = older.len() + history.positions.len();
+        let at = |index: usize| match place(index) {
+            (Some(block), _) => block.time,
+            (None, kept) => history.positions[kept],
+        };
+        let count = pins + olds + history.positions.len() - newer;
         let first = |time: i64| {
             let (mut low, mut high) = (0, count);
             while low < high {
@@ -628,16 +675,9 @@ impl Tracks {
         let (wanted, until) = (first(start), first(end));
         let from = wanted.saturating_sub(RUN_UP);
         (from..until)
-            .map(|index| match older.get(index) {
-                Some(block) => block.clone(),
-                None => {
-                    let block = history.bytes(index - older.len());
-                    Frame {
-                        time: block.time,
-                        keyframe: true,
-                        payload: Held::Memory(block.payload),
-                    }
-                }
+            .map(|index| match place(index) {
+                (Some(block), _) => block.clone(),
+                (None, kept) => in_memory(history.bytes(kept)),
             })
             .collect()
     }
@@ -686,6 +726,15 @@ impl Tracks {
             .positions
             .back()
             .map_or(i64::MIN, |at| time_of(at + FRAME as i64))
+    }
+}
+
+/// A block of every source copied out of memory, as a clip is given it.
+fn in_memory(block: Frame<Bytes>) -> Frame<Held> {
+    Frame {
+        time: block.time,
+        keyframe: block.keyframe,
+        payload: Held::Memory(block.payload),
     }
 }
 
@@ -1445,7 +1494,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(500));
 
-        let blocks = tracks.blocks(i64::MIN, i64::MAX);
+        let blocks = tracks.blocks(&[], i64::MIN, i64::MAX);
         // From the newest block a full 50 s (2343.75 blocks) back, to the last.
         let first = 3000 - 2345;
         let positions: Vec<i64> = blocks.iter().map(|block| block.time).collect();
@@ -1483,7 +1532,40 @@ mod tests {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
             assert_eq!(made, times(first..3000));
         }
-        drop((blocks, clip, tracks));
+
+        // A clip asked for now and written only once the buffer has moved on past all of
+        // it, as one waiting behind a long one's save would be: what it pinned is whole.
+        let pinned = tracks.pin();
+        let feed_on = |blocks: std::ops::Range<i64>| {
+            for block in blocks {
+                let sound: Vec<[i16; BLOCK]> = (0..2)
+                    .map(|source| [said(block % 3000, source); BLOCK])
+                    .collect();
+                tracks.keep(&sound, block * FRAME as i64);
+            }
+        };
+        // One that ends after it was asked for has its last moments, kept since.
+        feed_on(3000..3150);
+        let tail = tracks.between_pinned(
+            &pinned,
+            time_of(2900 * FRAME as i64),
+            time_of(3100 * FRAME as i64),
+            Duration::ZERO,
+        );
+        assert_eq!(tail[0].frames.len(), 200);
+        feed_on(3150..5500);
+        assert!(tracks.blocks(&[], i64::MIN, i64::MAX)[0].time > 3000 * FRAME as i64);
+        let late = tracks.between_pinned(
+            &pinned,
+            time_of(first * FRAME as i64),
+            time_of(3000 * FRAME as i64),
+            Duration::ZERO,
+        );
+        for track in &late {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(first..3000));
+        }
+        drop((blocks, clip, late, tail, pinned, tracks));
         assert!(
             !library.join(crate::spill::FOLDER).exists(),
             "nothing is left on the drive"
@@ -1587,6 +1669,57 @@ mod tests {
             "{:.1} MB private while a session's file is written, {:.1} MB once it has ended",
             recording - start,
             ended - start
+        );
+    }
+
+    /// What a long clip's sound costs: the three sources and seven tracks of the settings
+    /// as they ship, `ECHO_TEST_MINUTES` of noise kept (10 otherwise), the older part on
+    /// the drive of `ECHO_TEST_FOLDER` (the temporary folder's otherwise), and a clip made
+    /// of all of it. No device is read and nothing is played.
+    #[test]
+    #[ignore = "keeps minutes of noise, on the drive past 33 s, and compresses it seven times over"]
+    fn what_a_long_clips_sound_costs() {
+        crate::com::start_media_foundation();
+        let minutes: i64 = std::env::var("ECHO_TEST_MINUTES")
+            .ok()
+            .and_then(|minutes| minutes.parse().ok())
+            .unwrap_or(10);
+        let library = std::env::var_os("ECHO_TEST_FOLDER")
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+            .join(format!("echo-long-sound-cost-{}", std::process::id()));
+        let start = crate::memory::private();
+        let folder = Folder::make(&library).unwrap();
+        let window = minutes * 60 * SECOND + SLACK;
+        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window, Some(&folder)).unwrap();
+        drop(folder);
+        let blocks = (window / FRAME_TIME) as usize + 1;
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, blocks + 100);
+        std::thread::sleep(Duration::from_secs(2));
+        let kept = crate::memory::private();
+
+        let end = time_of(position);
+        let began = Instant::now();
+        let clip = tracks.between(end - minutes * 60 * SECOND, end, Duration::ZERO);
+        let took = began.elapsed();
+        let frames: usize = clip.iter().map(|track| track.frames.len()).sum();
+        let bytes: usize = clip
+            .iter()
+            .flat_map(|track| &track.frames)
+            .map(|frame| frame.payload.len())
+            .sum();
+        let (made, most) = (crate::memory::private(), crate::memory::peak());
+        drop(clip);
+        drop(tracks);
+        let _ = std::fs::remove_dir_all(&library);
+        println!(
+            "{minutes} min of 3 sources kept: {:.1} MB private; a clip's 7 tracks of it took \
+             {took:?}: {frames} frames, {:.1} MB, {:.1} MB private held with them, {:.1} MB at \
+             the most",
+            kept - start,
+            bytes as f64 / (1024.0 * 1024.0),
+            made - start,
+            most - start
         );
     }
 
