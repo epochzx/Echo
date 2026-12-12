@@ -471,7 +471,7 @@ mod tests {
         let game_sound = Config {
             audio: replay_core::config::Audio {
                 pc: PcAudio::Game,
-                ..config.audio
+                ..config.audio.clone()
             },
             ..config.clone()
         };

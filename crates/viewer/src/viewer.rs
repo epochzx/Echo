@@ -162,8 +162,12 @@ impl Viewer {
         self._player = None;
         if self.page != page || left {
             self.page = page;
-            if page == Page::Clips {
-                self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
+            match page {
+                Page::Clips => self.gallery.update(cx, |gallery, cx| gallery.refresh(cx)),
+                // Windows' default sound device may be another by now, and the page names it.
+                Page::Settings => self
+                    .settings
+                    .update(cx, |settings, cx| settings.read_devices(cx)),
             }
             cx.notify();
         }

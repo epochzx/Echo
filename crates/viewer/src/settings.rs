@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Window, canvas, deferred, div,
-    prelude::*, px,
+    Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Task, Window, anchored, canvas,
+    deferred, div, point, prelude::*, px,
 };
 use replay_core::config::{ClipTarget, Codec, Config, PcAudio};
 use replay_core::displays::{self, Display};
 use replay_core::hotkey::Hotkey;
+use replay_core::sound::{self, Devices, Kind};
 
 use crate::widgets::{button, choice, icon, key_cap, toggle};
 use crate::{format, link, theme};
@@ -33,7 +34,10 @@ const MIC_LEVEL_MOST: u32 = 100;
 const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
-const MONITOR_LIST_WIDTH: f32 = 280.;
+/// A list that drops down: how wide it and its button are, and how tall it gets before
+/// it scrolls.
+const LIST_WIDTH: f32 = 320.;
+const LIST_HEIGHT: f32 = 320.;
 /// Windows' icon for a list that drops down.
 const CHEVRON_DOWN: &str = "\u{e70d}";
 
@@ -43,6 +47,18 @@ enum Slider {
     Bitrate,
     Mic,
 }
+
+/// The settings that are picked from a list that drops down.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Monitor,
+    Output,
+    Input,
+}
+
+/// One line of such a list: how it reads, whether it is the one picked, and what picking
+/// it does to the settings.
+type Line = (SharedString, bool, Rc<dyn Fn(&mut Config)>);
 
 pub struct Settings {
     path: PathBuf,
@@ -62,12 +78,18 @@ pub struct Settings {
     sliding: Option<Slider>,
     /// The displays connected when the monitor list was last opened.
     displays: Vec<Display>,
-    choosing_monitor: bool,
-    /// Where the button that opens the monitor list is, so a click on it is not also taken
-    /// as a click away from the list.
-    monitor_button: Rc<Cell<Bounds<Pixels>>>,
+    /// The sound devices Windows had when the settings were last shown or a list of them
+    /// last opened: the ones that play, and the ones that record.
+    outputs: Devices,
+    inputs: Devices,
+    /// The list that is dropped down.
+    listing: Option<List>,
+    /// Where the button that opens each list is: its list hangs from it, and a click on it
+    /// is not also taken as a click away from the list.
+    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// Why the last change was not saved.
     problem: Option<SharedString>,
+    _devices: Task<()>,
 }
 
 /// The settings file was written.
@@ -82,7 +104,7 @@ impl Settings {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(e.to_string().into())),
         };
-        Self {
+        let mut settings = Self {
             path,
             draft: saved.clone(),
             saved,
@@ -92,10 +114,52 @@ impl Settings {
             sliders: Default::default(),
             sliding: None,
             displays: displays::connected(),
-            choosing_monitor: crate::shown("monitors"),
-            monitor_button: Rc::default(),
+            outputs: Devices::default(),
+            inputs: Devices::default(),
+            // `REPLAY_SHOW=monitors` opens with that list already down, for a look.
+            listing: [
+                ("monitors", List::Monitor),
+                ("outputs", List::Output),
+                ("inputs", List::Input),
+            ]
+            .into_iter()
+            .find_map(|(name, list)| crate::shown(name).then_some(list)),
+            list_buttons: Default::default(),
             problem: None,
+            _devices: Task::ready(()),
+        };
+        settings.read_devices(cx);
+        settings
+    }
+
+    /// Asks Windows what sound devices there are, off the window's thread. The page shows
+    /// what it knew until the answer comes.
+    pub fn read_devices(&mut self, cx: &mut Context<Self>) {
+        self._devices = cx.spawn(async move |this, cx| {
+            let (outputs, inputs) = cx
+                .background_spawn(async {
+                    (sound::devices(Kind::Output), sound::devices(Kind::Input))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if (&this.outputs, &this.inputs) != (&outputs, &inputs) {
+                    (this.outputs, this.inputs) = (outputs, inputs);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Drops a list down, or closes it if it is the one that is down.
+    fn toggle_list(&mut self, which: List, cx: &mut Context<Self>) {
+        self.listing = (self.listing != Some(which)).then_some(which);
+        // What is connected may have changed since the list was last down.
+        match self.listing {
+            Some(List::Monitor) => self.displays = displays::connected(),
+            Some(List::Output | List::Input) => self.read_devices(cx),
+            None => {}
         }
+        cx.notify();
     }
 
     /// The settings as the file has them.
@@ -433,115 +497,173 @@ impl Settings {
         )
     }
 
+    /// A setting picked from a list that drops down: a button saying what is picked and,
+    /// while the list is down, the lines to pick from. The list hangs from the button's
+    /// right end, over everything else, and is moved up where the window has no room
+    /// under the button.
+    fn list(
+        &self,
+        which: List,
+        label: String,
+        lines: Vec<Line>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.listing == Some(which);
+        let place = self.list_buttons[which as usize].clone();
+        let button = place.get();
+        let button_place = place.clone();
+        div()
+            .child(
+                div()
+                    .id(("list", which as usize))
+                    .relative()
+                    .h(px(30.))
+                    .w(px(LIST_WIDTH))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if open {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(theme::raised())
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_list(which, cx)))
+                    .child(
+                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(
+                        icon(CHEVRON_DOWN)
+                            .text_size(px(10.))
+                            .text_color(theme::muted()),
+                    ),
+            )
+            .when(open, |control| {
+                control.child(deferred(
+                    anchored()
+                        .anchor(Anchor::TopRight)
+                        .position(point(button.right(), button.bottom() + px(4.)))
+                        .snap_to_window()
+                        .child(
+                            div()
+                                .id(("choices", which as usize))
+                                .occlude()
+                                .w(px(LIST_WIDTH))
+                                .max_h(px(LIST_HEIGHT))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .flex()
+                                .flex_col()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::raised())
+                                .shadow_lg()
+                                .on_mouse_down_out(cx.listener(
+                                    move |this, event: &MouseDownEvent, _, cx| {
+                                        // A click on the button closes the list itself.
+                                        if !button_place.get().contains(&event.position) {
+                                            this.listing = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .children(lines.into_iter().enumerate().map(
+                                    |(line, (label, picked, set))| {
+                                        div()
+                                            .id(("choice", line))
+                                            .flex_none()
+                                            .h(px(30.))
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .text_sm()
+                                            .text_color(if picked {
+                                                theme::text()
+                                            } else {
+                                                theme::muted()
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(theme::hover()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.listing = None;
+                                                this.change(cx, |draft| set(draft));
+                                            }))
+                                            .child(div().min_w_0().truncate().child(label))
+                                    },
+                                )),
+                        ),
+                ))
+            })
+    }
+
     fn monitor_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let setting = self.draft.capture.monitor;
-        let chosen = displays::chosen(&self.displays, setting).map(|display| display.number);
-        let label = displays::chosen(&self.displays, setting)
-            .map_or_else(|| "No monitor found".to_owned(), Display::label);
-        let open = self.choosing_monitor;
-        let place = self.monitor_button.clone();
-        let button_place = self.monitor_button.clone();
+        let chosen = displays::chosen(&self.displays, self.draft.capture.monitor);
+        let label = chosen.map_or_else(|| "No monitor found".to_owned(), Display::label);
+        let chosen = chosen.map(|display| display.number);
+        let lines = self
+            .displays
+            .iter()
+            .map(|display| {
+                // The primary display is kept as "the primary one", so the setting
+                // follows it if Windows is told to use another.
+                let stored = if display.primary { 0 } else { display.number };
+                let set: Rc<dyn Fn(&mut Config)> =
+                    Rc::new(move |draft| draft.capture.monitor = stored);
+                (display.label().into(), chosen == Some(display.number), set)
+            })
+            .collect();
         row(
             "Monitor",
             "What screen to clip or record",
-            div()
-                .relative()
-                .child(
-                    div()
-                        .id("monitor")
-                        .relative()
-                        .h(px(30.))
-                        .w(px(MONITOR_LIST_WIDTH))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if open {
-                            theme::accent()
-                        } else {
-                            theme::border()
-                        })
-                        .bg(theme::raised())
-                        .text_sm()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.choosing_monitor = !this.choosing_monitor;
-                            if this.choosing_monitor {
-                                this.displays = displays::connected();
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
-                                .absolute()
-                                .size_full(),
-                        )
-                        .child(label)
-                        .child(
-                            icon(CHEVRON_DOWN)
-                                .text_size(px(10.))
-                                .text_color(theme::muted()),
-                        ),
-                )
-                .when(open, |control| {
-                    control.child(deferred(
-                        div()
-                            .id("monitors")
-                            .occlude()
-                            .absolute()
-                            .top(px(34.))
-                            .right_0()
-                            .w(px(MONITOR_LIST_WIDTH))
-                            .p_1()
-                            .flex()
-                            .flex_col()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::raised())
-                            .shadow_lg()
-                            .on_mouse_down_out(cx.listener(
-                                move |this, event: &MouseDownEvent, _, cx| {
-                                    // A click on the button closes the list itself.
-                                    if !button_place.get().contains(&event.position) {
-                                        this.choosing_monitor = false;
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .children(self.displays.iter().map(|display| {
-                                let number = display.number;
-                                // The primary display is kept as "the primary one", so
-                                // the setting follows it if Windows is told to use another.
-                                let setting = if display.primary { 0 } else { number };
-                                div()
-                                    .id(("monitor-choice", number as usize))
-                                    .flex_none()
-                                    .h(px(30.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .text_sm()
-                                    .text_color(if chosen == Some(number) {
-                                        theme::text()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(theme::hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.choosing_monitor = false;
-                                        this.change(cx, |draft| draft.capture.monitor = setting);
-                                    }))
-                                    .child(display.label())
-                            })),
-                    ))
-                }),
+            self.list(List::Monitor, label, lines, cx),
+        )
+    }
+
+    /// The playback device or the microphone that is recorded: Windows' default, named,
+    /// or one of the devices that can be used now.
+    fn device_row(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
+        let (name, which, devices, setting) = match kind {
+            Kind::Output => (
+                "Output device",
+                List::Output,
+                &self.outputs,
+                &self.draft.audio.output_device,
+            ),
+            Kind::Input => (
+                "Input device",
+                List::Input,
+                &self.inputs,
+                &self.draft.audio.input_device,
+            ),
+        };
+        let lines = devices
+            .choices(setting)
+            .into_iter()
+            .map(|(stored, label)| {
+                let picked = stored == *setting;
+                let set: Rc<dyn Fn(&mut Config)> = Rc::new(move |draft| match kind {
+                    Kind::Output => draft.audio.output_device.clone_from(&stored),
+                    Kind::Input => draft.audio.input_device.clone_from(&stored),
+                });
+                (label.into(), picked, set)
+            })
+            .collect();
+        row(
+            name,
+            "",
+            self.list(which, devices.label(setting), lines, cx),
         )
     }
 
@@ -597,8 +719,16 @@ impl Settings {
 }
 
 impl Render for Settings {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let audio = self.draft.audio;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mic = self.draft.audio.mic;
+        // A list that is down before its button has ever been drawn has nowhere to hang
+        // from yet: drawn again next frame, it has.
+        if self
+            .listing
+            .is_some_and(|list| self.list_buttons[list as usize].get().size.width <= px(0.))
+        {
+            window.request_animation_frame();
+        }
         div()
             .size_full()
             .flex()
@@ -628,6 +758,13 @@ impl Render for Settings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    // A list that is down hangs from where its button was: it is closed
+                    // when the page moves under it.
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if this.listing.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .mx_auto()
@@ -680,10 +817,11 @@ impl Render for Settings {
                             .child(
                                 section("Audio")
                                     .child(self.pc_audio_row(cx))
+                                    .child(self.device_row(Kind::Output, cx))
                                     .child(row(
                                         "Microphone",
                                         "",
-                                        toggle("mic", audio.mic).on_click(cx.listener(
+                                        toggle("mic", mic).on_click(cx.listener(
                                             |this, _, _, cx| {
                                                 this.change(cx, |draft| {
                                                     draft.audio.mic = !draft.audio.mic
@@ -691,6 +829,7 @@ impl Render for Settings {
                                             },
                                         )),
                                     ))
+                                    .child(self.device_row(Kind::Input, cx))
                                     .child(self.mic_level_row(cx)),
                             ),
                     ),

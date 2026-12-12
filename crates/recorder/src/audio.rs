@@ -7,7 +7,8 @@
 //! so a clip can be rebalanced later.
 //!
 //! A device that is missing, refused or unplugged never stops the recording. Its track
-//! carries silence and the device is tried again every few seconds.
+//! carries silence and the device is tried again every few seconds. A device chosen in the
+//! settings that cannot be used gives way to Windows' default until it is back.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +25,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, EDataFlow,
-    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE,
+    EDataFlow, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole,
@@ -33,7 +34,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::MediaFoundation::{IMFMediaType, IMFSample};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::core::{Interface, PWSTR, Ref, Result, implement};
+use windows::core::{HSTRING, Interface, PWSTR, Ref, Result, implement};
 
 use crate::aac::{Aac, FRAME, FRAME_TIME};
 use crate::buffer::{Frame, ReplayBuffer};
@@ -91,11 +92,15 @@ impl Audio {
         window: i64,
     ) -> Result<Option<Self>> {
         let game = game.filter(|_| settings.pc == PcAudio::Game);
+        // The playback device chosen is also where a game's sound is looked for when
+        // Windows will not single the game out.
         let pc = || match game {
-            Some(process) => Source::new("game audio", Tap::Process(process)),
-            None => Source::new("pc audio", Tap::Device(eRender)),
+            Some(process) => {
+                Source::new("game audio", Tap::Process(process), &settings.output_device)
+            }
+            None => Source::new("pc audio", Tap::Device(eRender), &settings.output_device),
         };
-        let mic = || Source::new("microphone", Tap::Device(eCapture));
+        let mic = || Source::new("microphone", Tap::Device(eCapture), &settings.input_device);
         let (summary, sources, plan) = match (settings.pc != PcAudio::Off, settings.mic) {
             (true, true) => (
                 if game.is_some() {
@@ -315,8 +320,8 @@ impl Engine {
 /// Where a source's sound comes from.
 #[derive(Clone, Copy, PartialEq)]
 enum Tap {
-    /// The default device of this kind: what a playback device plays, or what a
-    /// microphone hears.
+    /// A device of this kind: what a playback device plays, or what a microphone hears.
+    /// Which one is the source's `chosen`.
     Device(EDataFlow),
     /// What this process and the processes it started play, and nothing else.
     Process(u32),
@@ -326,9 +331,11 @@ enum Tap {
 struct Source {
     label: &'static str,
     from: Tap,
+    /// The device the settings name, by Windows' id for it. Empty for Windows' default.
+    chosen: String,
     timeline: Timeline,
     open: Option<Open>,
-    /// When to next try the device, or check it is still the default.
+    /// When to next try the device, or check it is still the one to record.
     recheck: Instant,
     /// The last thing said about this source, so it is said once.
     said: String,
@@ -343,10 +350,11 @@ struct Open {
 }
 
 impl Source {
-    fn new(label: &'static str, from: Tap) -> Self {
+    fn new(label: &'static str, from: Tap, chosen: &str) -> Self {
         Self {
             label,
             from,
+            chosen: chosen.to_owned(),
             timeline: Timeline::new(),
             open: None,
             recheck: Instant::now(),
@@ -359,7 +367,7 @@ impl Source {
     fn poll(&mut self, devices: &IMMDeviceEnumerator, origin: i64, now: i64) {
         if Instant::now() >= self.recheck {
             self.recheck = Instant::now() + RECHECK;
-            self.follow_default(devices);
+            self.follow_device(devices);
         }
         if self.open.is_some()
             && let Err(e) = unsafe { self.read(origin) }
@@ -370,9 +378,10 @@ impl Source {
         self.timeline.tick(now);
     }
 
-    /// Opens the default device if none is open, and moves to a new default if the user
-    /// switched, say from speakers to a headset.
-    fn follow_default(&mut self, devices: &IMMDeviceEnumerator) {
+    /// Opens the device to record if none is open, and moves to another when that
+    /// changes: the user switched Windows' default, say from speakers to a headset, or
+    /// the device chosen in the settings was unplugged or plugged back in.
+    fn follow_device(&mut self, devices: &IMMDeviceEnumerator) {
         let flow = match self.from {
             Tap::Device(flow) => flow,
             Tap::Process(process) => {
@@ -397,12 +406,7 @@ impl Source {
                 return;
             }
         };
-        let found = unsafe {
-            devices
-                .GetDefaultAudioEndpoint(flow, eConsole)
-                .and_then(|device| Ok((take_string(device.GetId()?), device)))
-        };
-        let (id, device) = match found {
+        let (id, device) = match unsafe { device_to_record(devices, flow, &self.chosen) } {
             Ok(found) => found,
             Err(e) => {
                 self.open = None;
@@ -415,11 +419,17 @@ impl Source {
         }
         // Dropped first: the old stream is stopped before a new one starts.
         self.open = None;
+        let stand_in = !self.chosen.is_empty() && id != self.chosen;
         match unsafe { open(&device, flow, id) } {
             Ok(open) => {
                 self.open = Some(open);
                 self.timeline.resync();
-                self.say(unsafe { name(&device) });
+                let name = unsafe { name(&device) };
+                self.say(if stand_in {
+                    format!("{name}, Windows' default, as the device chosen is not connected")
+                } else {
+                    name
+                });
             }
             Err(e) => self.say(format!(
                 "cannot record {}, recording silence ({e})",
@@ -477,6 +487,26 @@ impl Source {
             println!("{}: {text}", self.label);
             self.said = text;
         }
+    }
+}
+
+/// The device a source records, with Windows' id for it: the one chosen in the settings
+/// while it can be used, and Windows' default of that kind when none is chosen or the one
+/// chosen is unplugged, turned off or gone.
+unsafe fn device_to_record(
+    devices: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    chosen: &str,
+) -> Result<(String, IMMDevice)> {
+    unsafe {
+        if !chosen.is_empty()
+            && let Ok(device) = devices.GetDevice(&HSTRING::from(chosen))
+            && device.GetState() == Ok(DEVICE_STATE_ACTIVE)
+        {
+            return Ok((chosen.to_owned(), device));
+        }
+        let device = devices.GetDefaultAudioEndpoint(flow, eConsole)?;
+        Ok((take_string(device.GetId()?), device))
     }
 }
 

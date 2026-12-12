@@ -8,4 +8,5 @@ pub mod games;
 pub mod hotkey;
 pub mod library;
 pub mod mp4;
+pub mod sound;
 pub mod tracks;

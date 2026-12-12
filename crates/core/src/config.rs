@@ -18,13 +18,18 @@ pub struct Config {
     pub hotkeys: Hotkeys,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Audio {
     /// Which of the PC's sound is recorded: `"all"`, `"game"` or `"off"`.
     pub pc: PcAudio,
-    /// Record the default microphone.
+    /// The playback device whose sound is recorded: Windows' own id for it, or nothing for
+    /// whichever is Windows' default. See [`crate::sound`].
+    pub output_device: String,
+    /// Record the microphone.
     pub mic: bool,
+    /// The microphone recorded: Windows' own id for it, or nothing for Windows' default.
+    pub input_device: String,
     /// How loud the microphone is in the mixed track, in percent of what the device
     /// delivers. The microphone's own track is always at full level.
     pub mic_volume: u32,
@@ -125,7 +130,9 @@ impl Default for Audio {
     fn default() -> Self {
         Self {
             pc: PcAudio::All,
+            output_device: String::new(),
             mic: true,
+            input_device: String::new(),
             // Where Medal puts the microphone in its mix, measured from the user's clips.
             mic_volume: 32,
         }
@@ -329,6 +336,18 @@ mod tests {
         assert!(!config.audio.mic);
         assert_eq!(config.audio.pc, PcAudio::All);
         assert_eq!(config.audio.mic_volume, Audio::default().mic_volume);
+    }
+
+    #[test]
+    fn sound_devices_are_windows_default_until_one_is_named() {
+        assert_eq!(Audio::default().output_device, "");
+        assert_eq!(Audio::default().input_device, "");
+        let id = "{0.0.1.00000000}.{6f3c2b1a-0000-4000-8000-123456789abc}";
+        let config = Config::parse(&format!("[audio]\ninput_device = \"{id}\"\n")).unwrap();
+        assert_eq!(config.audio.input_device, id);
+        assert_eq!(config.audio.output_device, "");
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(Config::parse(&text).unwrap(), config);
     }
 
     #[test]
