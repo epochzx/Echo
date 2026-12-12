@@ -1,4 +1,4 @@
-//! The sounds the recorder plays to say what it has just done: a clip was saved, a
+//! The sounds the recorder plays to say what it has just done: a clip was taken, a
 //! recording started, a recording ended.
 //!
 //! Each is two brisk tones rising a fourth, made here from sine waves, so there is no

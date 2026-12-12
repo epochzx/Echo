@@ -182,6 +182,10 @@ fn record() -> Result<(), Box<dyn Error>> {
                 match recorder.clip() {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
+                        // Heard as soon as the clip is taken: writing it to a hard drive
+                        // takes most of a second. Its sound ends at its last picture,
+                        // before the key, so the sound played now is not in it.
+                        cues::play(Cue::ClipSaved);
                         // In a session being recorded whole, the clip is marked too.
                         recorder.bookmark(&clip);
                         let _ = clips.send((library.clip_path(&target.title, &local_time()), clip));
@@ -658,11 +662,7 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
             com::enter_apartment();
             for (path, clip) in receiver {
                 match save(&path, &clip) {
-                    Ok(line) => {
-                        println!("{line}");
-                        // Heard once the file is there, not when the key is pressed.
-                        cues::play(Cue::ClipSaved);
-                    }
+                    Ok(line) => println!("{line}"),
                     Err(e) => eprintln!("clip not saved to {}: {e}", path.display()),
                 }
             }
