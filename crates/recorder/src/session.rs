@@ -30,8 +30,9 @@ use crate::com::{Agile, enter_apartment};
 /// The picture's stream. The sound tracks are the streams after it, in their own order.
 pub const PICTURE: usize = 0;
 
-/// How long a file that has ended waits for the sound of its last moment. Sound reaches
-/// its buffer a moment after the picture it belongs to.
+/// How long a file that has ended, or a clip being saved, waits for the sound of its
+/// last moment. Sound is buffered in blocks and a silent source is only filled in after
+/// a pause, so it reaches its buffer a moment after the picture it belongs to.
 pub const SOUND_PATIENCE: Duration = Duration::from_millis(600);
 
 /// The most frames of sound kept while a file waits for its first picture: about ten
@@ -299,11 +300,7 @@ impl Writer {
                 self.frame(stream, frame)?;
             }
         }
-        let lasts = if stream == PICTURE {
-            self.frame_time
-        } else {
-            FRAME_TIME
-        };
+        let lasts = self.lasts(stream);
         let open = self.open.as_mut().expect("opened above");
         // The picture decides where the file starts and ends; sound is cut to fit.
         if frame.time < open.start {
@@ -321,6 +318,16 @@ impl Writer {
             open.mind_the_gaps(time)?;
         }
         Ok(())
+    }
+
+    /// How long one frame of a stream lasts: a picture by the frame rate, sound by its
+    /// encoder's block.
+    fn lasts(&self, stream: usize) -> i64 {
+        if stream == PICTURE {
+            self.frame_time
+        } else {
+            FRAME_TIME
+        }
     }
 
     /// Makes the file, with its first picture at `start`.
@@ -367,12 +374,7 @@ impl Writer {
         // The last frame of each stream lasts as long as any other: nothing follows it.
         for stream in 0..open.held.len() {
             if let Some(last) = open.held[stream].take() {
-                let lasts = if stream == PICTURE {
-                    self.frame_time
-                } else {
-                    FRAME_TIME
-                };
-                open.write(stream, &last, lasts)?;
+                open.write(stream, &last, self.lasts(stream))?;
             }
         }
         unsafe { open.writer.Finalize()? };

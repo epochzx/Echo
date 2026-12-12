@@ -140,6 +140,11 @@ fn record() -> Result<(), Box<dyn Error>> {
             }
             session.heard = !session.heard;
         }
+        // The events waited on, each known below by its place here. Stop is the second.
+        const CLIP: usize = 0;
+        const RELOAD: usize = 2;
+        const SWITCH: usize = 3;
+        const RECORD: usize = 4;
         let woken = wait(
             &[
                 control.clip,
@@ -150,7 +155,7 @@ fn record() -> Result<(), Box<dyn Error>> {
             ],
             LOOK.saturating_sub(last_look.elapsed()),
         );
-        if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(0)) {
+        if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(CLIP)) {
             last_look = Instant::now();
             // The note lists the open games too, so it is written again whenever they
             // change, whether or not what is recorded did.
@@ -164,7 +169,7 @@ fn record() -> Result<(), Box<dyn Error>> {
             }
         }
         match woken {
-            Wake::Event(0) => {
+            Wake::Event(CLIP) => {
                 if last_clip.is_some_and(|at| at.elapsed() < CLIP_COOLDOWN) {
                     continue;
                 }
@@ -184,11 +189,11 @@ fn record() -> Result<(), Box<dyn Error>> {
                 }
             }
             // The record key: the whole session to a file from now on, or no longer.
-            Wake::Event(4) => {
+            Wake::Event(RECORD) => {
                 session.record_or_stop(&library);
                 control.publish(&session.status(&watch, &config));
             }
-            Wake::Event(2) => {
+            Wake::Event(RELOAD) => {
                 let changed = match Config::load(&Config::path()) {
                     Ok(changed) if changed != config => changed,
                     Ok(_) => continue,
@@ -221,7 +226,7 @@ fn record() -> Result<(), Box<dyn Error>> {
                 control.publish(&session.status(&watch, &config));
             }
             // Another of the open games was picked in the viewer.
-            Wake::Event(3) => {
+            Wake::Event(SWITCH) => {
                 if watch.play(control.wanted()) {
                     if let Err(e) = session.follow(&watch, &config, &library, false) {
                         eprintln!("cannot record: {e}");

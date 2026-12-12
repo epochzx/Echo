@@ -534,10 +534,18 @@ unsafe fn device_to_record(
 unsafe fn open(device: &IMMDevice, flow: EDataFlow, id: String) -> Result<Open> {
     unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        start(client, flow == eRender, id)
+    }
+}
+
+/// Starts the stream Windows has given, in the one format every stream here is asked for.
+/// A `loopback` is of what is played, not of what a device hears.
+unsafe fn start(client: IAudioClient, loopback: bool, id: String) -> Result<Open> {
+    unsafe {
         let format = stream_format();
         let mut flags =
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if flow == eRender {
+        if loopback {
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
         client.Initialize(
@@ -619,24 +627,7 @@ unsafe fn open_process(process: u32) -> Result<Open> {
         let client: IAudioClient = made
             .ok_or_else(|| windows::core::Error::new(E_FAIL, "Windows gave no stream"))?
             .cast()?;
-        let format = stream_format();
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            DEVICE_BUFFER,
-            0,
-            &format,
-            None,
-        )?;
-        let capture: IAudioCaptureClient = client.GetService()?;
-        client.Start()?;
-        Ok(Open {
-            capture,
-            _client: client,
-            id: format!("process {process}"),
-        })
+        start(client, true, format!("process {process}"))
     }
 }
 
