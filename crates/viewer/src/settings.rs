@@ -12,10 +12,10 @@ use gpui::{
 };
 use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
 use replay_core::displays::{self, Display};
-use replay_core::games;
 use replay_core::hotkey::{self, Hotkey};
 use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
+use replay_core::{encoders, games};
 
 use crate::widgets::{button, choice, icon, key_cap, toggle};
 use crate::{format, link, system, theme};
@@ -189,8 +189,11 @@ pub struct Settings {
     startup: bool,
     /// Why the last change was not saved.
     problem: Option<SharedString>,
+    /// Whether the recorder's graphics card can make H.265. Until that is known, it can.
+    h265: bool,
     _devices: Task<()>,
     _games: Task<()>,
+    _codecs: Task<()>,
 }
 
 /// The settings file was written.
@@ -246,12 +249,33 @@ impl Settings {
             picked: None,
             startup: system::starts_with_windows(),
             problem: None,
+            h265: true,
             _devices: Task::ready(()),
             _games: Task::ready(()),
+            _codecs: Task::ready(()),
         };
         settings.read_devices(cx);
         settings.read_games(cx);
+        settings.read_codecs(cx);
         settings
+    }
+
+    /// Asks the graphics card's driver whether it makes H.265, off the window's thread.
+    /// A card that does not has H.264 picked for it: the recorder would fall back to it
+    /// anyway, and the settings then say what it records.
+    fn read_codecs(&mut self, cx: &mut Context<Self>) {
+        self._codecs = cx.spawn(async move |this, cx| {
+            let h265 = cx
+                .background_spawn(async { encoders::can_make(Codec::H265) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.h265 = h265;
+                if !h265 && this.draft.capture.codec == Codec::H265 {
+                    this.change(cx, |draft| draft.capture.codec = Codec::H264);
+                }
+                cx.notify();
+            });
+        });
     }
 
     /// Finds the games that can be excluded, off the window's thread: the clip folder's
@@ -1020,18 +1044,29 @@ impl Settings {
 
     fn codec_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.codec;
+        let about = if self.h265 {
+            "H.265 provides the best quality. Only use H.264 if you have compatibility issues"
+        } else {
+            "Your graphics card can't record H.265"
+        };
         row(
             "Codec",
-            "H.265 provides the best quality. Only use H.264 if you have compatibility issues",
+            about,
             div()
                 .flex()
                 .gap_2()
                 .children(CODECS.into_iter().enumerate().map(|(index, codec)| {
-                    choice(("codec", index), codec.to_string(), codec == current).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    let button = choice(("codec", index), codec.to_string(), codec == current);
+                    if codec == Codec::H265 && !self.h265 {
+                        button
+                            .opacity(0.4)
+                            .cursor_default()
+                            .hover(|style| style.bg(theme::raised()))
+                    } else {
+                        button.on_click(cx.listener(move |this, _, _, cx| {
                             this.change(cx, |draft| draft.capture.codec = codec);
-                        }),
-                    )
+                        }))
+                    }
                 })),
         )
     }

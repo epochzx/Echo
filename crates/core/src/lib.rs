@@ -4,6 +4,7 @@
 pub mod config;
 pub mod control;
 pub mod displays;
+pub mod encoders;
 pub mod games;
 pub mod hotkey;
 pub mod library;

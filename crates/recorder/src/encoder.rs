@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use replay_core::config::Codec;
+use replay_core::encoders;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
@@ -383,20 +384,13 @@ unsafe fn open(
         transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)?;
 
         // An encoder wants its output type before its input type.
-        let output = video_type(&subtype(settings.codec), settings)?;
+        let output = video_type(&encoders::subtype(settings.codec), settings)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
         output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile(settings.codec))?;
         transform.SetOutputType(0, &output, 0)?;
         let input = video_type(&MFVideoFormat_NV12, settings)?;
         transform.SetInputType(0, &input, 0)?;
         Ok((transform, name, input))
-    }
-}
-
-fn subtype(codec: Codec) -> GUID {
-    match codec {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::H265 => MFVideoFormat_HEVC,
     }
 }
 
@@ -473,45 +467,7 @@ unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
 /// codec, and its name. Another card's encoder cannot take this card's textures.
 unsafe fn find_hardware_encoder(codec: Codec, adapter: LUID) -> Result<(IMFTransform, String)> {
     unsafe {
-        let mut on = None;
-        MFCreateAttributes(&mut on, 1)?;
-        let on = on.expect("MFCreateAttributes succeeded without attributes");
-        on.SetBlob(
-            &MFT_ENUM_ADAPTER_LUID,
-            std::slice::from_raw_parts(
-                (&raw const adapter).cast::<u8>(),
-                std::mem::size_of::<LUID>(),
-            ),
-        )?;
-        let input = MFT_REGISTER_TYPE_INFO {
-            guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_NV12,
-        };
-        let output = MFT_REGISTER_TYPE_INFO {
-            guidMajorType: MFMediaType_Video,
-            guidSubtype: subtype(codec),
-        };
-        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count = 0;
-        MFTEnum2(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            Some(&input),
-            Some(&output),
-            &on,
-            &mut list,
-            &mut count,
-        )?;
-        let activates: Vec<IMFActivate> = if list.is_null() {
-            Vec::new()
-        } else {
-            let taken = std::slice::from_raw_parts_mut(list, count as usize)
-                .iter_mut()
-                .filter_map(Option::take)
-                .collect();
-            CoTaskMemFree(Some(list as _));
-            taken
-        };
+        let activates = encoders::hardware(codec, adapter)?;
         let Some(activate) = activates.first() else {
             return Err(windows::core::Error::new(
                 MF_E_TOPO_CODEC_NOT_FOUND,
