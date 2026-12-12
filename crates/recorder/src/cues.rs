@@ -60,10 +60,12 @@ struct Sound {
     level: f32,
 }
 
-/// The note all three sounds share, a D, and the notes a fourth above and below it.
+/// The four notes the sounds are made of, each a fourth above the last: three steps, one
+/// to a sound.
+const BELOW: f32 = 441.;
 const HOME: f32 = 588.;
 const ABOVE: f32 = 784.;
-const BELOW: f32 = 441.;
+const TOP: f32 = ABOVE * ABOVE / HOME;
 /// Seconds into a sound that its second tone starts.
 const SECOND: f32 = 0.1;
 
@@ -91,13 +93,13 @@ const fn pair(first: f32, second: f32) -> [Note; 2] {
 }
 
 impl Cue {
-    /// Each is two brisk tones, and the three are one phrase around one note. A clip
-    /// saved rises a fourth from that note. A recording ending is the same figure a
-    /// fourth lower, so it rises to that note. A recording starting stays on it: the
-    /// same note twice. The clip and the ending are the user's picks, as heard.
+    /// Each is two brisk tones rising a fourth, the same figure at three heights, each
+    /// starting on the note the one below it ends on: a recording ending lowest, a clip
+    /// saved in the middle, a recording starting highest. All three are the user's
+    /// picks, as heard.
     fn sound(self) -> Sound {
         const SAVED: &[Note] = &pair(HOME, ABOVE);
-        const STARTED: &[Note] = &pair(HOME, HOME);
+        const STARTED: &[Note] = &pair(ABOVE, TOP);
         const ENDED: &[Note] = &pair(BELOW, HOME);
         Sound {
             notes: match self {
@@ -357,16 +359,18 @@ mod tests {
     }
 
     #[test]
-    fn the_three_are_told_apart_by_where_they_go_from_one_note() {
-        // A clip saved rises from the shared note, a recording ending rises to it from
-        // below, and a recording starting stays on it.
-        let [from, above] = pitches(Cue::ClipSaved);
-        let [below, to] = pitches(Cue::RecordingEnded);
-        assert_eq!(pitches(Cue::RecordingStarted), [from, from]);
-        assert_eq!(from, to);
-        assert!(below < from && from < above);
-        // The ending is the clip's figure lower down: the same step, a fourth.
-        assert!((above / from - from / below).abs() < 0.001);
+    fn the_three_are_one_figure_at_three_heights() {
+        // A recording ending is lowest, a clip saved starts where it ends, and a
+        // recording starting starts where the clip ends.
+        let [lowest, ended] = pitches(Cue::RecordingEnded);
+        let [saved, above] = pitches(Cue::ClipSaved);
+        let [started, top] = pitches(Cue::RecordingStarted);
+        assert_eq!(ended, saved);
+        assert_eq!(above, started);
+        // Each rises the same step, a fourth.
+        for [from, to] in [[lowest, ended], [saved, above], [started, top]] {
+            assert!((to / from - 4. / 3.).abs() < 0.001, "{from} to {to}");
+        }
     }
 
     #[test]
@@ -380,13 +384,11 @@ mod tests {
             assert_eq!(first.at, 0.);
             assert!(second.at >= 0.08, "{cue:?}");
             // Each starts clearly and is 20 dB down within a fifth of a second: one that
-            // swelled in and held was "too soft and mushy" and "harsh on the ears".
+            // swelled in and held was "too soft and mushy" and "harsh on the ears". How
+            // high it goes is not what was harsh: the user picked one that tops 1000 Hz.
             for tone in sound.notes {
                 assert!(tone.attack <= 0.01, "{cue:?} swells in");
                 assert!(tone.ring * 2.3 < 0.2, "{cue:?} holds on");
-                // And none goes above where the harsh one started (784 Hz, with
-                // 1176 Hz over it).
-                assert!(tone.pitch < 800., "{cue:?}");
             }
         }
     }
@@ -397,8 +399,8 @@ mod tests {
             let sound = cue.sound();
             // How these differ from the first set ("too arcade-y, too bubbly"), which was
             // bare tones, a quick fifth up for a clip: a note with a clear start carries
-            // overtones, and no two notes are a fifth apart unless they swell in. That
-            // is a difference, not proof the ear hears one: only the user can say.
+            // overtones, and no two notes are a fifth apart unless they swell in. The
+            // user has heard these three and picked them.
             for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
                 let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
                 assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
@@ -462,25 +464,16 @@ mod tests {
         assert!(loudest(&samples_of(wav)) > before * 2);
     }
 
-    /// The sounds to choose between, written as WAV files for the user to listen to:
-    /// `cargo test -p replay-recorder the_sounds_to_choose_from -- --ignored`. Nothing is
+    /// The sounds written as WAV files, for the user to listen to and for measuring:
+    /// `cargo test -p replay-recorder the_sounds_as_files -- --ignored`. Nothing is
     /// played. They go to the folder `REPLAY_CUES` names, or `target\cues`.
     #[test]
     #[ignore = "writes WAV files for listening to"]
-    fn the_sounds_to_choose_from() {
-        // Other ways a recording starting could go, in the same two tones: the clip's
-        // figure turned round, coming down to the shared note, and the clip's figure a
-        // fourth higher, which goes up where a held tone was found harsh.
-        const FALLING: &[Note] = &pair(ABOVE, HOME);
-        const HIGHER: &[Note] = &pair(ABOVE, ABOVE * ABOVE / HOME);
-        let made = |notes: &'static [Note]| Sound { notes, level: 0.5 };
+    fn the_sounds_as_files() {
         let sounds = [
-            // The ones the recorder plays.
             ("clip-saved", Cue::ClipSaved.sound()),
             ("recording-started", Cue::RecordingStarted.sound()),
             ("recording-ended", Cue::RecordingEnded.sound()),
-            ("recording-started-falling", made(FALLING)),
-            ("recording-started-higher", made(HIGHER)),
         ];
         let folder = std::env::var_os("REPLAY_CUES").map_or_else(
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..\\..\\target\\cues"),
