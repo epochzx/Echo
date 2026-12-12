@@ -10,6 +10,7 @@ mod filmstrip;
 mod format;
 mod gallery;
 mod link;
+mod logo;
 mod player;
 mod settings;
 mod theme;

@@ -11,8 +11,18 @@ use std::path::{Path, PathBuf};
 /// The games Steam has installed, by the folder each lives in.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SteamGames {
-    /// Each game's folder, lower case with a trailing backslash, and its title.
-    games: Vec<(String, String)>,
+    games: Vec<SteamGame>,
+    /// Where Steam keeps its pictures of games, a folder for each by its number.
+    pictures: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteamGame {
+    /// The game's folder, lower case with a trailing backslash.
+    folder: String,
+    title: String,
+    /// The number Steam knows the game by.
+    number: String,
 }
 
 impl SteamGames {
@@ -30,9 +40,13 @@ impl SteamGames {
             for entry in fs::read_dir(&apps).into_iter().flatten().flatten() {
                 let file = entry.file_name();
                 let file = file.to_string_lossy();
-                if !(file.starts_with("appmanifest_") && file.ends_with(".acf")) {
+                // The record is named by the game's number.
+                let Some(number) = file
+                    .strip_prefix("appmanifest_")
+                    .and_then(|rest| rest.strip_suffix(".acf"))
+                else {
                     continue;
-                }
+                };
                 let Ok(record) = fs::read_to_string(entry.path()) else {
                     continue;
                 };
@@ -41,23 +55,66 @@ impl SteamGames {
                 if let (Some(name), Some(folder)) = (name, folder) {
                     let title = as_its_folder_spells_it(tidy(&name), &folder);
                     let folder = comparable(&apps.join("common").join(folder)) + "\\";
-                    if !games.iter().any(|(known, _)| *known == folder) {
-                        games.push((folder, title));
+                    if !games.iter().any(|known: &SteamGame| known.folder == folder) {
+                        games.push(SteamGame {
+                            folder,
+                            title,
+                            number: number.to_owned(),
+                        });
                     }
                 }
             }
         }
-        Self { games }
+        Self {
+            games,
+            // Steam writes its own folder with forward slashes; taken apart and put back
+            // together it is spelled as Windows spells a path.
+            pictures: steam
+                .components()
+                .collect::<PathBuf>()
+                .join("appcache")
+                .join("librarycache"),
+        }
     }
 
     /// The title of the Steam game `program` belongs to, if it belongs to one.
     pub fn title_of(&self, program: &Path) -> Option<&str> {
+        self.game_of(program).map(|game| game.title.as_str())
+    }
+
+    /// Steam's own small picture of the game `program` belongs to, the one beside the
+    /// game's name in Steam's list, if Steam has it on disk: a JPEG named by forty
+    /// hexadecimal digits in the game's folder of pictures. The newest, if there are several.
+    ///
+    /// ⚠️ Steam does not document where it keeps these. One that is not found is no
+    /// picture, never an error.
+    pub fn icon_of(&self, program: &Path) -> Option<PathBuf> {
+        let game = self.game_of(program)?;
+        fs::read_dir(self.pictures.join(&game.number))
+            .ok()?
+            .flatten()
+            .filter(|entry| named_as_an_icon(&entry.file_name().to_string_lossy()))
+            .max_by_key(|entry| entry.metadata().and_then(|file| file.modified()).ok())
+            .map(|entry| entry.path())
+    }
+
+    fn game_of(&self, program: &Path) -> Option<&SteamGame> {
         let program = comparable(program);
         self.games
             .iter()
-            .find(|(folder, _)| program.starts_with(folder.as_str()))
-            .map(|(_, title)| title.as_str())
+            .find(|game| program.starts_with(game.folder.as_str()))
     }
+}
+
+/// Whether a file in a game's folder of Steam's pictures is the game's small picture, which
+/// alone is named by forty hexadecimal digits: the others are `header.jpg`, `logo.png` and
+/// the like.
+fn named_as_an_icon(file: &str) -> bool {
+    file.rsplit_once('.').is_some_and(|(name, kind)| {
+        kind.eq_ignore_ascii_case("jpg")
+            && name.len() == 40
+            && name.chars().all(|digit| digit.is_ascii_hexdigit())
+    })
 }
 
 /// A shop title written all in capitals ("WARDOGS") as the game's own folder writes the
@@ -283,7 +340,44 @@ mod tests {
             None
         );
         assert_eq!(games.title_of(Path::new("C:\\Windows\\notepad.exe")), None);
+
+        // Steam's small picture of a game is the file named by forty digits in the folder
+        // of pictures named by the game's number, and no other file there.
+        let bf6 = common.join("Battlefield 6").join("bf6.exe");
+        assert_eq!(games.icon_of(&bf6), None);
+        let pictures = steam.join("appcache").join("librarycache").join("1");
+        fs::create_dir_all(pictures.join("5efba891507f611d94ef6685cc2af7cd0640f55d")).unwrap();
+        fs::write(pictures.join("header.jpg"), "").unwrap();
+        fs::write(pictures.join("logo.png"), "").unwrap();
+        assert_eq!(games.icon_of(&bf6), None);
+        let icon = pictures.join("3059e94fb89816fe1929a238ac2b55e8be348408.jpg");
+        fs::write(&icon, "").unwrap();
+        assert_eq!(games.icon_of(&bf6), Some(icon));
+        // A game with no folder of pictures has none, and neither has what is no game.
+        assert_eq!(games.icon_of(&deep), None);
+        assert_eq!(games.icon_of(Path::new("C:\\Windows\\notepad.exe")), None);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_a_file_named_by_forty_digits_is_a_games_small_picture() {
+        assert!(named_as_an_icon(
+            "3478031915eb3bbb2e8835a209aeafe066cb0d92.jpg"
+        ));
+        assert!(named_as_an_icon(
+            "3478031915EB3BBB2E8835A209AEAFE066CB0D92.JPG"
+        ));
+        for other in [
+            "header.jpg",
+            "library_600x900.jpg",
+            "logo.png",
+            "3478031915eb3bbb2e8835a209aeafe066cb0d92.png",
+            "3478031915eb3bbb2e8835a209aeafe066cb0d92",
+            "3478031915eb3bbb2e8835a209aeafe066cb0d9.jpg",
+            "3478031915eb3bbb2e8835a209aeafe066cb0d9z.jpg",
+        ] {
+            assert!(!named_as_an_icon(other), "{other}");
+        }
     }
 
     #[test]
@@ -312,7 +406,8 @@ mod tests {
     #[test]
     fn no_steam_is_no_games() {
         let games = SteamGames::read(Path::new("Q:\\no\\steam\\here"));
-        assert_eq!(games, SteamGames::default());
+        assert!(games.games.is_empty());
+        assert_eq!(games.icon_of(Path::new("C:\\Windows\\notepad.exe")), None);
     }
 
     #[test]

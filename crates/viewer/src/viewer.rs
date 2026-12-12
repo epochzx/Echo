@@ -3,11 +3,12 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Entity, MouseDownEvent, Pixels, SharedString, Subscription, Task, Window,
-    WindowControlArea, canvas, deferred, div, prelude::*, px,
+    Bounds, Context, Entity, MouseDownEvent, Pixels, RenderImage, SharedString, Subscription, Task,
+    Window, WindowControlArea, canvas, deferred, div, img, prelude::*, px,
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
@@ -16,7 +17,7 @@ use crate::gallery::{Gallery, Open};
 use crate::player::Player;
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
-use crate::{format, link, player, theme};
+use crate::{format, link, logo, player, theme};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
@@ -49,7 +50,12 @@ pub struct Viewer {
     /// Where the button that drops it down is, so a press on it is not taken for a press
     /// outside the list.
     switch_button: Rc<Cell<Bounds<Pixels>>>,
+    /// The files the logo before the game's name was last looked for in, and the logo
+    /// once one of them has given it.
+    logo_from: Vec<String>,
+    logo: Option<Arc<RenderImage>>,
     problem: Option<SharedString>,
+    _logo: Task<()>,
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
@@ -100,13 +106,17 @@ impl Viewer {
             starting: None,
             switching: false,
             switch_button: Rc::default(),
+            logo_from: Vec::new(),
+            logo: None,
             problem: None,
+            _logo: Task::ready(()),
             _looking: looking,
             _switched: Task::ready(()),
             _saved: saved,
             _opened: opened,
             _player: None,
         };
+        viewer.find_logo(cx);
         if let Some(clip) = played {
             viewer.play(clip, window, cx);
         }
@@ -143,6 +153,7 @@ impl Viewer {
         }
         if seen != self.recorder {
             self.recorder = seen;
+            self.find_logo(cx);
             cx.notify();
         }
         // The list of open games goes when there is no longer a choice to make.
@@ -153,6 +164,34 @@ impl Viewer {
         if refresh && self.page == Page::Clips {
             self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
         }
+    }
+
+    /// Has the logo before the game's name be that of the game the recorder now names. It
+    /// is read off the window's thread, and only when the game is another.
+    fn find_logo(&mut self, cx: &mut Context<Self>) {
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let from = format::logo(status);
+        if from == self.logo_from {
+            return;
+        }
+        let from = from.to_vec();
+        self.logo_from.clone_from(&from);
+        // GPUI keeps a drawn picture until told to drop it.
+        if let Some(old) = self.logo.take() {
+            cx.drop_image(old, None);
+        }
+        // Whatever was being read is for a game that is no longer the one named.
+        self._logo = if from.is_empty() {
+            Task::ready(())
+        } else {
+            cx.spawn(async move |this, cx| {
+                let logo = cx.background_spawn(async move { logo::from(&from) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.logo = logo.map(Arc::new);
+                    cx.notify();
+                });
+            })
+        };
     }
 
     /// Drops the list of open games down from the top bar, or closes it.
@@ -388,7 +427,20 @@ impl Viewer {
                                     .child(state),
                             )
                             .when_some(game, |line, game| {
-                                line.child(
+                                line.when_some(self.logo.clone(), |line, logo| {
+                                    line.child(
+                                        img(logo)
+                                            .flex_none()
+                                            .size(px(LOGO))
+                                            .rounded(px(3.))
+                                            // Set a little off the name, and down with
+                                            // the letters as the icons beside words are.
+                                            .mr(px(2.))
+                                            .relative()
+                                            .top(px(1.)),
+                                    )
+                                })
+                                .child(
                                     div()
                                         .max_w(px(240.))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -494,6 +546,8 @@ impl Viewer {
 
 /// How far under the middle of the top bar the state's dot is drawn.
 const DOT_DROP: f32 = 2.;
+/// The side of the game's logo before its name.
+const LOGO: f32 = 16.;
 
 /// Windows' icons for a display, a loudspeaker, a video camera and a cog.
 const MONITOR: &str = "\u{e7f4}";

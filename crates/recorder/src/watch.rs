@@ -10,6 +10,7 @@
 //! played instead, whichever is in front, until another is picked or it ends.
 
 use std::cell::OnceCell;
+use std::path::PathBuf;
 
 use replay_core::control::is_ours;
 use replay_core::games;
@@ -48,6 +49,7 @@ struct Seen {
     /// The viewer or the recorder, which are never the game.
     ours: bool,
     game: bool,
+    logo: Vec<PathBuf>,
 }
 
 /// The game being played.
@@ -59,6 +61,8 @@ pub struct Game {
     /// and until the game shows another.
     pub window: Option<isize>,
     pub size: (i32, i32),
+    /// The files its logo can be taken from, the best first.
+    pub logo: Vec<PathBuf>,
     file: String,
 }
 
@@ -71,6 +75,7 @@ impl Game {
             title: title.to_owned(),
             window,
             size: (2560, 1440),
+            logo: Vec::new(),
             file: title.to_owned(),
         }
     }
@@ -164,6 +169,7 @@ impl Watch {
             title: titled.title,
             ours,
             game: (titled.game || also) && !ours,
+            logo: titled.logo,
             file,
         })
     }
@@ -223,6 +229,7 @@ impl Open {
                 title: seen.title.clone(),
                 window: Some(window),
                 size,
+                logo: seen.logo.clone(),
                 file: seen.file.clone(),
             }),
         }
@@ -285,6 +292,7 @@ mod tests {
             title: title.to_owned(),
             ours: false,
             game: true,
+            logo: Vec::new(),
         }
     }
 

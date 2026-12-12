@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use replay_core::config::{ClipTarget, Config, PcAudio};
-use replay_core::control::{GAMES_LISTED, OpenGame, RELOAD, Status};
+use replay_core::control::{GAMES_LISTED, LOGO_PATH, OpenGame, RELOAD, Status};
 use replay_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -353,6 +353,13 @@ impl Session {
             recording,
             whole_display,
             game: watch.game().map(|game| game.process),
+            logo: watch.game().map_or_else(Vec::new, |game| {
+                game.logo
+                    .iter()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .filter(|file| file.chars().count() <= LOGO_PATH)
+                    .collect()
+            }),
             config: config.clone(),
             games: watch
                 .listed(GAMES_LISTED)

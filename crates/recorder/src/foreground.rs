@@ -241,6 +241,9 @@ pub struct Titled {
     /// Steam installed it, or it lives where another shop installs games. A game from
     /// anywhere else is known only by its window filling the display.
     pub game: bool,
+    /// The files its logo can be taken from, the best first: Steam's small picture of it,
+    /// then its program file. None for a program whose path Windows will not give.
+    pub logo: Vec<PathBuf>,
 }
 
 impl Titles {
@@ -257,6 +260,7 @@ impl Titles {
             return Titled {
                 title: games::title(None, None, None, file),
                 game: false,
+                logo: Vec::new(),
             };
         };
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
@@ -278,6 +282,12 @@ impl Titles {
                 file,
             ),
             game: steam.is_some() || games::in_a_games_folder(&path),
+            logo: self
+                .steam
+                .icon_of(&path)
+                .into_iter()
+                .chain([path])
+                .collect(),
         }
     }
 }
@@ -407,13 +417,22 @@ mod tests {
         let mut lines = std::collections::BTreeSet::new();
         for (process, file) in running() {
             let titled = titles.of(process, &file);
+            // Its path is the last of the files its logo comes from.
+            let logo: Vec<String> = titled
+                .logo
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect();
             lines.insert(format!(
                 "{:5} {:34} {:34} {}",
                 if titled.game { "game" } else { "" },
                 file,
                 titled.title,
-                path_of(process)
-                    .map_or_else(|| "(no path)".to_owned(), |path| path.display().to_string()),
+                if logo.is_empty() {
+                    "(no path)".to_owned()
+                } else {
+                    logo.join(" | ")
+                },
             ));
         }
         for line in lines {

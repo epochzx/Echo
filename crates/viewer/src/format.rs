@@ -89,6 +89,15 @@ pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
     }
 }
 
+/// The files the logo before the game's name is taken from, the best first. None unless
+/// the top bar names a game.
+pub fn logo(status: Option<&Status>) -> &[String] {
+    match status {
+        Some(status) if clipping(Some(status)).1.is_some() => &status.logo,
+        _ => &[],
+    }
+}
+
 /// The open games the top bar offers to switch between, in order of title. None unless
 /// more than one is open, and none while the whole screen is clipped at all times: a clip
 /// is then of the screen whichever game is played.
@@ -210,19 +219,26 @@ mod tests {
                 recording: String::new(),
                 whole_display,
                 game: None,
+                logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 config,
                 games: Vec::new(),
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
+        assert!(logo(None).is_empty());
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
         let game = status("Battlefield 6", false, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
+        assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
+        // A logo goes with a game's name, and no name is shown for these.
+        assert!(logo(Some(&idle)).is_empty());
+        assert!(logo(Some(&desktop)).is_empty());
+        assert!(logo(Some(&screen)).is_empty());
         assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
     }
 
@@ -238,6 +254,7 @@ mod tests {
                 recording: String::new(),
                 whole_display: target == ClipTarget::Desktop,
                 game: Some(1),
+                logo: Vec::new(),
                 config,
                 games: titles
                     .iter()
