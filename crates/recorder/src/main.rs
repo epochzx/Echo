@@ -131,9 +131,12 @@ fn record() -> Result<(), Box<dyn Error>> {
     // Whether a session was being written to a file when that was last looked at.
     let mut whole = false;
     loop {
-        // A session's file starting or ending is heard, whatever started or ended it.
-        if let Some(cue) = cue_for(whole, session.recording()) {
-            cues::play(cue);
+        // A session's file ending is heard, whatever ended it, and one starting when it
+        // was the key that started it.
+        if session.recording() != whole {
+            if let Some(cue) = cue_for(whole, !whole, session.whole.keyed) {
+                cues::play(cue);
+            }
             whole = !whole;
         }
         let woken = wait(
@@ -241,10 +244,11 @@ fn record() -> Result<(), Box<dyn Error>> {
 
 /// The sound for a session's file having started or ended since it was last looked at:
 /// `was` then, `is` now. None for a file that ended with another started in its place, as
-/// when the recording starts over.
-fn cue_for(was: bool, is: bool) -> Option<Cue> {
+/// when the recording starts over, and none for one that started by itself (not `keyed`):
+/// a game opening is not something the user did to the recorder.
+fn cue_for(was: bool, is: bool, keyed: bool) -> Option<Cue> {
     match (was, is) {
-        (false, true) => Some(Cue::RecordingStarted),
+        (false, true) if keyed => Some(Cue::RecordingStarted),
         (true, false) => Some(Cue::RecordingEnded),
         _ => None,
     }
@@ -339,6 +343,9 @@ impl Target {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Whole {
     wanted: bool,
+    /// It is wanted because the record key was pressed, not because every game is
+    /// recorded: a file the key starts is heard starting.
+    keyed: bool,
     game: Option<u32>,
 }
 
@@ -356,6 +363,8 @@ impl Whole {
         let carried = self.wanted && self.game.is_some() && left_open;
         self.game = game;
         self.wanted = game.is_some() && (auto || carried);
+        // One that goes over to this game is still the key's, if it was.
+        self.keyed = self.wanted && carried && self.keyed;
         true
     }
 
@@ -363,6 +372,7 @@ impl Whole {
     /// ends the one there is.
     fn pressed(&mut self, recording: bool) {
         self.wanted = !recording;
+        self.keyed = self.wanted;
     }
 }
 
@@ -649,12 +659,36 @@ mod tests {
 
     #[test]
     fn a_session_file_starting_or_ending_has_a_sound() {
-        assert_eq!(cue_for(false, true), Some(Cue::RecordingStarted));
-        assert_eq!(cue_for(true, false), Some(Cue::RecordingEnded));
+        assert_eq!(cue_for(false, true, true), Some(Cue::RecordingStarted));
+        assert_eq!(cue_for(true, false, true), Some(Cue::RecordingEnded));
         // Nothing while none is written, and nothing while one goes on being written,
         // which is also how one ending with another started in its place looks.
-        assert_eq!(cue_for(false, false), None);
-        assert_eq!(cue_for(true, true), None);
+        assert_eq!(cue_for(false, false, true), None);
+        assert_eq!(cue_for(true, true, true), None);
+        // One that started by itself is not heard starting, and is heard ending.
+        assert_eq!(cue_for(false, true, false), None);
+        assert_eq!(cue_for(true, false, false), Some(Cue::RecordingEnded));
+    }
+
+    #[test]
+    fn only_the_record_key_makes_a_file_the_keys() {
+        let mut whole = Whole::default();
+        // Every game recorded: the game's file is the setting's.
+        whole.played(Some(7), true, false);
+        assert!(whole.wanted && !whole.keyed);
+        // Ended with the key and started again with it, it is the key's.
+        whole.pressed(true);
+        assert!(!whole.wanted && !whole.keyed);
+        whole.pressed(false);
+        assert!(whole.wanted && whole.keyed);
+        // It stays the key's when it goes over to a game that takes over, and the next
+        // game's, started by the setting once this one has closed, is not.
+        whole.played(Some(8), true, true);
+        assert!(whole.wanted && whole.keyed);
+        whole.played(Some(9), true, false);
+        assert!(whole.wanted && !whole.keyed);
+        whole.played(None, true, false);
+        assert!(!whole.wanted && !whole.keyed);
     }
 
     #[test]
