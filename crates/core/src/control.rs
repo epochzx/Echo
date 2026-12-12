@@ -44,52 +44,6 @@ pub const VIEWER: &str = "Local\\Replay.Viewer";
 /// to close.
 pub const VIEWER_SHOW: &str = "Local\\Replay.Viewer.Show";
 pub const VIEWER_CLOSE: &str = "Local\\Replay.Viewer.Close";
-/// Set in the environment of a viewer the tray icon starts: an [`AskedAt`], which the
-/// viewer writes into its note of how long opening took.
-pub const VIEWER_ASKED: &str = "REPLAY_ASKED";
-
-/// When a viewer the tray icon starts was asked for, each time in microseconds since 1970.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AskedAt {
-    /// When the mouse came over the icon, before it was clicked. None when it was not
-    /// seen to: the keyboard.
-    pub hovered: Option<u64>,
-    /// When the recorder heard the mouse button go down on the icon, which Explorer
-    /// tells it only as the button comes up. None for a choice from its menu, or with
-    /// the keyboard.
-    pub pressed: Option<u64>,
-    /// When the recorder heard that the viewer is wanted.
-    pub chosen: u64,
-    /// When the recorder asked Windows to start the viewer.
-    pub started: u64,
-}
-
-impl AskedAt {
-    /// As it is written in the viewer's environment: the four times with commas between,
-    /// 0 for one there was none of.
-    pub fn written(&self) -> String {
-        format!(
-            "{},{},{},{}",
-            self.hovered.unwrap_or(0),
-            self.pressed.unwrap_or(0),
-            self.chosen,
-            self.started
-        )
-    }
-
-    /// Reads what [`AskedAt::written`] wrote. `None` for anything else.
-    pub fn read(text: &str) -> Option<Self> {
-        let mut times = text.split(',').map(|time| time.parse::<u64>().ok());
-        let mut next = || times.next().flatten();
-        let (hovered, pressed, chosen, started) = (next()?, next()?, next()?, next()?);
-        times.next().is_none().then_some(Self {
-            hovered: (hovered != 0).then_some(hovered),
-            pressed: (pressed != 0).then_some(pressed),
-            chosen,
-            started,
-        })
-    }
-}
 
 /// The file name, without `.exe`, of each program that is part of this app.
 pub const RECORDER_EXE: &str = "replay-recorder";
@@ -231,34 +185,6 @@ mod tests {
             ],
         };
         assert!(status.encode().is_some());
-    }
-
-    #[test]
-    fn when_a_viewer_was_asked_for_reads_back_as_written() {
-        let clicked = AskedAt {
-            hovered: Some(1_780_999_999_400_000),
-            pressed: Some(1_781_000_000_000_000),
-            chosen: 1_781_000_000_090_000,
-            started: 1_781_000_000_091_000,
-        };
-        assert_eq!(AskedAt::read(&clicked.written()), Some(clicked));
-        let from_the_menu = AskedAt {
-            pressed: None,
-            ..clicked
-        };
-        assert_eq!(from_the_menu.written().split(',').nth(1), Some("0"));
-        assert_eq!(AskedAt::read(&from_the_menu.written()), Some(from_the_menu));
-        let with_the_keyboard = AskedAt {
-            hovered: None,
-            ..from_the_menu
-        };
-        assert_eq!(
-            AskedAt::read(&with_the_keyboard.written()),
-            Some(with_the_keyboard)
-        );
-        for rubbish in ["", "1,2,3", "1,2,3,4,5", "1,two,3,4", "-1,2,3,4"] {
-            assert_eq!(AskedAt::read(rubbish), None, "{rubbish}");
-        }
     }
 
     #[test]

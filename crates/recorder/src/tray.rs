@@ -7,12 +7,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use replay_core::control::{AskedAt, VIEWER_ASKED, VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW};
+use replay_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
@@ -29,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EndMenu, GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DESTROY, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -58,13 +57,6 @@ static STOP: AtomicIsize = AtomicIsize::new(0);
 static ICON: AtomicIsize = AtomicIsize::new(0);
 /// The message Explorer sends every window when it has started again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// When the mouse button last went down on the icon ([`now`]), until the click it began
-/// is heard: 0 with no press waiting.
-static PRESSED: AtomicU64 = AtomicU64::new(0);
-/// When the mouse came over the icon in its present visit there, and when it last moved
-/// over it ([`now`]): 0 before either.
-static HOVERED: AtomicU64 = AtomicU64::new(0);
-static MOVED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -236,23 +228,8 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         FROM_ICON => {
-            if pressed(lparam.0) {
-                PRESSED.store(now(), Ordering::Release);
-            }
-            if moved(lparam.0) {
-                let now = now();
-                if came_over(MOVED.swap(now, Ordering::AcqRel), now) {
-                    HOVERED.store(now, Ordering::Release);
-                }
-            }
             match asked(lparam.0) {
-                Some(Asked::Open) => {
-                    let chosen = now();
-                    open_viewer(
-                        press_before(PRESSED.swap(0, Ordering::AcqRel), chosen),
-                        chosen,
-                    );
-                }
+                Some(Asked::Open) => open_viewer(),
                 Some(Asked::Menu) => menu(window, anchor(wparam.0)),
                 None => {}
             }
@@ -289,47 +266,6 @@ fn asked(lparam: isize) -> Option<Asked> {
         WM_CONTEXTMENU => Some(Asked::Menu),
         _ => None,
     }
-}
-
-/// Whether a message from the icon says the mouse button went down on it, which comes
-/// before the click it starts is heard as one.
-fn pressed(lparam: isize) -> bool {
-    lparam as u32 & 0xFFFF == WM_LBUTTONDOWN
-}
-
-/// The press a click heard at `chosen` began with, if `pressed` is one: a press is not
-/// that click's when it is none (0), or came longer before than a click lasts.
-fn press_before(pressed: u64, chosen: u64) -> Option<u64> {
-    const A_CLICK: u64 = 5_000_000;
-    (pressed != 0 && pressed <= chosen && chosen - pressed <= A_CLICK).then_some(pressed)
-}
-
-/// Whether a message from the icon says the mouse moved over it. Explorer sends one for
-/// each move there, and none while the mouse rests.
-fn moved(lparam: isize) -> bool {
-    lparam as u32 & 0xFFFF == WM_MOUSEMOVE
-}
-
-/// Whether a move over the icon at `now` is the mouse coming over it, the move before
-/// having been at `moved` (0 for none): it is when the mouse has not moved there for
-/// longer than it rests on an icon it is about to click.
-fn came_over(moved: u64, now: u64) -> bool {
-    const A_REST: u64 = 3_000_000;
-    moved == 0 || now.saturating_sub(moved) > A_REST
-}
-
-/// When the mouse came over the icon for what was asked of it at `chosen`, if `hovered`
-/// is that: not when it is none (0), or from a visit to the icon long before.
-fn hover_before(hovered: u64, chosen: u64) -> Option<u64> {
-    const A_VISIT: u64 = 60_000_000;
-    (hovered != 0 && hovered <= chosen && chosen - hovered <= A_VISIT).then_some(hovered)
-}
-
-/// Now, in microseconds since 1970: the clock the viewer counts its opening by.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_micros() as u64)
 }
 
 /// Where on the screen the icon was clicked, from the message's `wparam`: across in the
@@ -372,17 +308,14 @@ fn menu(window: HWND, (x, y): (i32, i32)) {
         answer.0
     };
     match chosen(answer) {
-        Some(Choice::Open) => open_viewer(None, now()),
+        Some(Choice::Open) => open_viewer(),
         Some(Choice::Exit) => exit(),
         None => {}
     }
 }
 
-/// Brings the viewer to the front if it is open, and opens it if it is not. `pressed` is
-/// when the mouse button went down on the icon, for a click, and `chosen` when the
-/// viewer was asked for: a viewer started here is told both, and writes them into its
-/// note of how long opening took.
-fn open_viewer(pressed: Option<u64>, chosen: u64) {
+/// Brings the viewer to the front if it is open, and opens it if it is not.
+fn open_viewer() {
     // The click on the icon lets this process put a window in front. This hands that on
     // to the viewer, whether open already or about to be.
     unsafe {
@@ -391,28 +324,15 @@ fn open_viewer(pressed: Option<u64>, chosen: u64) {
     if matches!(control::signal(VIEWER_SHOW), Ok(true)) {
         return;
     }
-    let asked = AskedAt {
-        hovered: hover_before(HOVERED.load(Ordering::Acquire), chosen),
-        pressed,
-        chosen,
-        started: now(),
-    };
     let opened = std::env::current_exe().and_then(|recorder| {
         Command::new(viewer_program(&recorder))
-            .env(VIEWER_ASKED, asked.written())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
     });
-    match opened {
-        // Windows hands the new program back only once it has let it start, which is
-        // where a wait to have it judged shows.
-        Ok(_) => println!(
-            "the viewer was started in {} ms",
-            now().saturating_sub(asked.started) / 1000
-        ),
-        Err(e) => eprintln!("the viewer could not be opened: {e}"),
+    if let Err(e) = opened {
+        eprintln!("the viewer could not be opened: {e}");
     }
 }
 
@@ -581,40 +501,6 @@ mod tests {
         assert_eq!(asked(message(WM_CONTEXTMENU)), Some(Asked::Menu));
         // The mouse passing over the icon.
         assert_eq!(asked(message(0x0200)), None);
-        // The button going down is no click yet, and is the one message that is a press.
-        assert_eq!(asked(message(WM_LBUTTONDOWN)), None);
-        assert!(pressed(message(WM_LBUTTONDOWN)));
-        assert!(!pressed(message(NIN_SELECT)));
-        assert!(moved(message(WM_MOUSEMOVE)));
-        assert!(!moved(message(WM_LBUTTONDOWN)));
-    }
-
-    #[test]
-    fn the_mouse_comes_over_the_icon_once_a_visit() {
-        let now = 1_781_000_000_000_000;
-        // The first move there is, and one after the mouse has long been elsewhere.
-        assert!(came_over(0, now));
-        assert!(came_over(now - 10_000_000, now));
-        // A move on the way across the icon, and one after a rest on it.
-        assert!(!came_over(now - 8_000, now));
-        assert!(!came_over(now - 2_000_000, now));
-
-        assert_eq!(hover_before(now - 600_000, now), Some(now - 600_000));
-        assert_eq!(hover_before(0, now), None);
-        // A visit from minutes before, which another ended.
-        assert_eq!(hover_before(now - 300_000_000, now), None);
-    }
-
-    #[test]
-    fn a_click_is_timed_from_its_own_press() {
-        let chosen = 1_781_000_000_000_000;
-        assert_eq!(press_before(chosen - 90_000, chosen), Some(chosen - 90_000));
-        // No press was heard, as with the keyboard.
-        assert_eq!(press_before(0, chosen), None);
-        // A press from long before, whose click never came.
-        assert_eq!(press_before(chosen - 60_000_000, chosen), None);
-        // The clock was set back between the two.
-        assert_eq!(press_before(chosen + 1, chosen), None);
     }
 
     #[test]
