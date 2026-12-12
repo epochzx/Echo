@@ -61,10 +61,13 @@ pub const MICROPHONE_OFF: &str = "\u{ec54}";
 /// was reading the clip may take a moment to have let go of it.
 const WRITE_TRIES: u32 = 10;
 const WRITE_WAIT: Duration = Duration::from_millis(50);
-/// How many more times, and how far apart, a clip that was open here is sent to the
-/// Recycle Bin: a thread making a picture of it finishes that one before it lets go.
-const RECYCLE_TRIES: u32 = 10;
-const RECYCLE_WAIT: Duration = Duration::from_millis(100);
+/// How many times, and how far apart, a clip that was open here is looked at for whether
+/// it has been let go of, before it is sent to the Recycle Bin: a thread making a
+/// picture of it finishes that one first.
+const FREE_TRIES: u32 = 10;
+const FREE_WAIT: Duration = Duration::from_millis(100);
+/// Windows' error for a file something else holds open.
+const SHARING_VIOLATION: i32 = 32;
 
 /// The two things a clip's sound is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1292,19 +1295,29 @@ pub fn write_muted(clip: &Path, muted: Muted) {
     }
 }
 
-/// Sends a clip that was open in the player to the Recycle Bin, trying again for a second
-/// while whatever was reading it has yet to let go.
+/// Sends a clip that was open in the player to the Recycle Bin, once whatever was
+/// reading it has let go, which is waited for up to a second. ⚠️ Windows is asked once
+/// only: where it asks the user itself before deleting (a clip too big for the bin), a
+/// "no" is an error like any other, and trying again would put the question again.
 fn recycle(clip: &Path) -> std::io::Result<()> {
-    let mut binned = files::recycle(clip);
-    for _ in 0..RECYCLE_TRIES {
-        // A clip that is gone was not held open: more tries would not find it.
-        if binned.is_ok() || !clip.exists() {
-            break;
+    free(clip, FREE_TRIES, FREE_WAIT);
+    files::recycle(clip)
+}
+
+/// Waits until nothing holds `file` open, looking `tries` times, `wait` apart. Whether
+/// it came free: not if it is still held at the last look, or cannot be opened at all.
+fn free(file: &Path, tries: u32, wait: Duration) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    for attempt in 1..=tries {
+        // Opened sharing nothing, which Windows refuses while any other has it open.
+        match std::fs::File::options().read(true).share_mode(0).open(file) {
+            Ok(_) => return true,
+            Err(e) if e.raw_os_error() != Some(SHARING_VIOLATION) => return false,
+            Err(_) if attempt < tries => std::thread::sleep(wait),
+            Err(_) => {}
         }
-        std::thread::sleep(RECYCLE_WAIT);
-        binned = files::recycle(clip);
     }
-    binned
+    false
 }
 
 /// Whether the window was opened to be looked at (`REPLAY_SHOW`), not to be used.
@@ -1492,6 +1505,20 @@ mod tests {
         assert_eq!(heard(true, false), Heard::Track(1));
         assert_eq!(heard(false, true), Heard::Track(2));
         assert_eq!(heard(false, false), Heard::Nothing);
+    }
+
+    #[test]
+    fn a_file_is_free_once_nothing_holds_it_open() {
+        let file = std::env::temp_dir().join("replay-free-test.txt");
+        std::fs::write(&file, "a test file from Replay, safe to delete").unwrap();
+        let wait = Duration::from_millis(1);
+        let held = std::fs::File::open(&file).unwrap();
+        assert!(!free(&file, 3, wait));
+        drop(held);
+        assert!(free(&file, 3, wait));
+        std::fs::remove_file(&file).unwrap();
+        // One that is not there is not waited for.
+        assert!(!free(&file, 1000, Duration::from_secs(1)));
     }
 
     #[test]
