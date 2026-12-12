@@ -914,17 +914,22 @@ impl Gallery {
         // Windows runs the window's messages itself until the mouse is let go, and GPUI
         // draws the window from them: that can only be from a task of its own, where
         // nothing of GPUI's is in hand.
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             // Let go before this was got to, the press was a click, and with no button
             // held Windows would take the files as dropped at once.
             if !cx.update(|_, cx| cx.has_active_drag()).unwrap_or(false) {
                 return;
             }
-            if let Err(e) = files::drag_out(&files) {
-                eprintln!("a clip could not be dragged out: {e}");
-            }
+            // Letting go over nothing and Escape are no error.
+            let carried = files::drag_out(&files);
             // Windows took the mouse and kept its letting go to itself.
             let _ = cx.update(|window, cx| cx.stop_active_drag(window));
+            if let Err(e) = carried {
+                let _ = this.update(cx, |this, cx| {
+                    this.problem = Some(format!("The clip could not be dragged out: {e}").into());
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
