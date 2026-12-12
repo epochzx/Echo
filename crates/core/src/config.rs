@@ -167,7 +167,11 @@ pub enum Codec {
 pub struct Sounds {
     /// A clip was written to its file.
     pub clip_saved: bool,
+    /// The record key started writing the session to a file.
     pub recording_started: bool,
+    /// A session's file started by itself, as every game's does with automatic
+    /// recording: the same sound, off unless asked for.
+    pub auto_recording_started: bool,
     pub recording_ended: bool,
     /// How loud they are, in percent. At 0 none is played.
     pub volume: u32,
@@ -229,6 +233,7 @@ impl Default for Sounds {
         Self {
             clip_saved: true,
             recording_started: true,
+            auto_recording_started: false,
             recording_ended: true,
             volume: 50,
         }
@@ -537,6 +542,10 @@ mod tests {
         let sounds = Config::default().sounds;
         assert!(sounds.clip_saved && sounds.recording_started && sounds.recording_ended);
         assert_eq!(sounds.volume, 50);
+        // All but the one for a recording that starts by itself, which is asked for.
+        assert!(!sounds.auto_recording_started);
+        let heard = Config::parse("[sounds]\nauto_recording_started = true\n").unwrap();
+        assert!(heard.sounds.auto_recording_started && heard.sounds.recording_started);
         // A file written before there were any still reads.
         assert_eq!(
             Config::parse("[audio]\nmic = false\n").unwrap().sounds,

@@ -131,10 +131,12 @@ fn record() -> Result<(), Box<dyn Error>> {
     // Whether a session was being written to a file when that was last looked at.
     let mut whole = false;
     loop {
-        // A session's file ending is heard, whatever ended it, and one starting when it
-        // was the key that started it.
-        if session.recording() != whole {
-            if let Some(cue) = cue_for(whole, !whole, session.whole.keyed) {
+        // A session's file starting or ending is heard, whatever started or ended it. One
+        // that started by itself has a switch of its own in the settings.
+        if let Some((cue, alone)) = cue_for(whole, session.recording(), session.whole.keyed) {
+            if alone {
+                cues::play_started_alone();
+            } else {
                 cues::play(cue);
             }
             whole = !whole;
@@ -244,12 +246,13 @@ fn record() -> Result<(), Box<dyn Error>> {
 
 /// The sound for a session's file having started or ended since it was last looked at:
 /// `was` then, `is` now. None for a file that ended with another started in its place, as
-/// when the recording starts over, and none for one that started by itself (not `keyed`):
-/// a game opening is not something the user did to the recorder.
-fn cue_for(was: bool, is: bool, keyed: bool) -> Option<Cue> {
+/// when the recording starts over. With the sound, whether the file started by itself
+/// (not `keyed`): that one is switched apart from one the record key starts, as a game
+/// opening is not something the user did to the recorder.
+fn cue_for(was: bool, is: bool, keyed: bool) -> Option<(Cue, bool)> {
     match (was, is) {
-        (false, true) if keyed => Some(Cue::RecordingStarted),
-        (true, false) => Some(Cue::RecordingEnded),
+        (false, true) => Some((Cue::RecordingStarted, !keyed)),
+        (true, false) => Some((Cue::RecordingEnded, false)),
         _ => None,
     }
 }
@@ -659,15 +662,28 @@ mod tests {
 
     #[test]
     fn a_session_file_starting_or_ending_has_a_sound() {
-        assert_eq!(cue_for(false, true, true), Some(Cue::RecordingStarted));
-        assert_eq!(cue_for(true, false, true), Some(Cue::RecordingEnded));
+        assert_eq!(
+            cue_for(false, true, true),
+            Some((Cue::RecordingStarted, false))
+        );
+        assert_eq!(
+            cue_for(true, false, true),
+            Some((Cue::RecordingEnded, false))
+        );
         // Nothing while none is written, and nothing while one goes on being written,
         // which is also how one ending with another started in its place looks.
         assert_eq!(cue_for(false, false, true), None);
         assert_eq!(cue_for(true, true, true), None);
-        // One that started by itself is not heard starting, and is heard ending.
-        assert_eq!(cue_for(false, true, false), None);
-        assert_eq!(cue_for(true, false, false), Some(Cue::RecordingEnded));
+        // One that started by itself says so, for the switch of its own, and ends as
+        // any does.
+        assert_eq!(
+            cue_for(false, true, false),
+            Some((Cue::RecordingStarted, true))
+        );
+        assert_eq!(
+            cue_for(true, false, false),
+            Some((Cue::RecordingEnded, false))
+        );
     }
 
     #[test]

@@ -1034,6 +1034,15 @@ impl Render for Settings {
                                         cx,
                                     ))
                                     .child(self.sound_row(
+                                        "Automatic recording started",
+                                        sounds.auto_recording_started,
+                                        |sounds| {
+                                            sounds.auto_recording_started =
+                                                !sounds.auto_recording_started;
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.sound_row(
                                         "Recording ended",
                                         sounds.recording_ended,
                                         |sounds| sounds.recording_ended = !sounds.recording_ended,

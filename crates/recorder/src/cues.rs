@@ -247,8 +247,23 @@ pub fn sample() {
 /// Plays a sound, if the settings have it on, and returns at once. A sound still playing
 /// gives way to it. From any thread.
 pub fn play(cue: Cue) {
+    play_if(cue, |sounds| cue.wanted(sounds));
+}
+
+/// Plays the recording started sound for a session's file that started by itself, which
+/// the settings switch apart from one the record key starts.
+pub fn play_started_alone() {
+    play_if(Cue::RecordingStarted, started_alone_wanted);
+}
+
+/// Whether the settings have the sound for a file that started by itself on.
+fn started_alone_wanted(sounds: &Sounds) -> bool {
+    sounds.volume > 0 && sounds.auto_recording_started
+}
+
+fn play_if(cue: Cue, wanted: impl FnOnce(&Sounds) -> bool) {
     let made = MADE.lock().unwrap();
-    let Some(made) = made.as_ref().filter(|made| cue.wanted(&made.sounds)) else {
+    let Some(made) = made.as_ref().filter(|made| wanted(&made.sounds)) else {
         return;
     };
     let wav = &made.wavs[cue as usize];
@@ -414,6 +429,16 @@ mod tests {
         // Turned all the way down, none is.
         let silent = Sounds { volume: 0, ..on };
         assert!(CUES.iter().all(|cue| !cue.wanted(&silent)));
+        // A recording that started by itself is heard only when that is switched on,
+        // whatever the switch for one the key starts says.
+        assert!(!started_alone_wanted(&on));
+        let alone = Sounds {
+            auto_recording_started: true,
+            recording_started: false,
+            ..on
+        };
+        assert!(started_alone_wanted(&alone) && !Cue::RecordingStarted.wanted(&alone));
+        assert!(!started_alone_wanted(&Sounds { volume: 0, ..alone }));
     }
 
     #[test]
