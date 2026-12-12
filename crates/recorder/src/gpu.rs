@@ -2,7 +2,7 @@
 //! for the converter, a device manager for Media Foundation, a WinRT wrapper for capture.
 
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D9::IDirect3DDevice9;
 use windows::Win32::Graphics::Direct3D11::{
@@ -19,6 +19,9 @@ pub struct Gpu {
     pub context: ID3D11DeviceContext,
     pub manager: IMFDXGIDeviceManager,
     pub winrt: IDirect3DDevice,
+    /// The graphics card the device is on. The encoder has to be that card's: on a PC
+    /// with two, Windows lists both cards' encoders.
+    pub adapter: LUID,
 }
 
 impl Gpu {
@@ -59,12 +62,14 @@ impl Gpu {
 
             let dxgi: IDXGIDevice = device.cast()?;
             let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let adapter = dxgi.GetAdapter()?.GetDesc()?.AdapterLuid;
 
             Ok(Self {
                 device,
                 context,
                 manager,
                 winrt,
+                adapter,
             })
         }
     }

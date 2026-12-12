@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use replay_core::config::Codec;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
 };
@@ -70,6 +71,8 @@ pub struct Encoder {
     /// The driver has refused a request for a keyframe, and is not asked again.
     refused: AtomicBool,
     name: String,
+    /// The codec it makes: the one asked for, or the one tried after it.
+    kind: Codec,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -79,21 +82,19 @@ impl Encoder {
         settings: EncoderSettings,
         sink: impl FnMut(Encoded) + Send + 'static,
     ) -> Result<Arc<Self>> {
+        let mut tried = codecs_for(settings.codec).iter().peekable();
+        let (transform, name, input, settings) = loop {
+            let codec = *tried.next().expect("every codec is tried as itself first");
+            let settings = EncoderSettings { codec, ..settings };
+            match unsafe { open(gpu, &settings) } {
+                Ok((transform, name, input)) => break (transform, name, input, settings),
+                Err(e) => match tried.peek() {
+                    Some(next) => eprintln!("encoder: no {codec} ({e}), trying {next}"),
+                    None => return Err(e),
+                },
+            }
+        };
         unsafe {
-            let (transform, name) = find_hardware_encoder(settings.codec)?;
-
-            let attributes = transform.GetAttributes()?;
-            attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-            transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)?;
-
-            // An encoder wants its output type before its input type.
-            let output = video_type(&subtype(settings.codec), &settings)?;
-            output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile(settings.codec))?;
-            transform.SetOutputType(0, &output, 0)?;
-            let input = video_type(&MFVideoFormat_NV12, &settings)?;
-            transform.SetInputType(0, &input, 0)?;
-
             let codec = transform.cast::<ICodecAPI>().ok();
             tune(codec.as_ref(), &settings);
 
@@ -125,6 +126,7 @@ impl Encoder {
                 wanted: AtomicI64::new(i64::MAX),
                 refused: AtomicBool::new(false),
                 name,
+                kind: settings.codec,
                 thread: Mutex::new(None),
             });
             let worker = Arc::clone(&encoder);
@@ -140,6 +142,11 @@ impl Encoder {
     /// The encoder's own name, as the driver registers it.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The codec it makes, which is not the one asked for where that one could not be had.
+    pub fn codec(&self) -> Codec {
+        self.kind
     }
 
     /// Whether a frame submitted now would be taken.
@@ -353,6 +360,39 @@ fn keyframe_due(last: i64, time: i64, duration: i64, fps: u32) -> bool {
     (time + duration).saturating_sub(last) >= duration * i64::from(fps * KEYFRAME_SECONDS)
 }
 
+/// The codecs tried for the one asked for, in order. A card too old for H.265 still
+/// records in H.264, as does one whose H.265 encoder will not take the picture asked of it.
+fn codecs_for(asked: Codec) -> &'static [Codec] {
+    match asked {
+        Codec::H265 => &[Codec::H265, Codec::H264],
+        Codec::H264 => &[Codec::H264],
+    }
+}
+
+/// The card's encoder for the settings' codec, set to take its frames, with its name and
+/// the type of frame it takes.
+unsafe fn open(
+    gpu: &Gpu,
+    settings: &EncoderSettings,
+) -> Result<(IMFTransform, String, IMFMediaType)> {
+    unsafe {
+        let (transform, name) = find_hardware_encoder(settings.codec, gpu.adapter)?;
+
+        let attributes = transform.GetAttributes()?;
+        attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+        transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)?;
+
+        // An encoder wants its output type before its input type.
+        let output = video_type(&subtype(settings.codec), settings)?;
+        output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile(settings.codec))?;
+        transform.SetOutputType(0, &output, 0)?;
+        let input = video_type(&MFVideoFormat_NV12, settings)?;
+        transform.SetInputType(0, &input, 0)?;
+        Ok((transform, name, input))
+    }
+}
+
 fn subtype(codec: Codec) -> GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
@@ -429,9 +469,20 @@ unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
     }
 }
 
-/// The first hardware encoder that turns NV12 into the codec, and its name.
-unsafe fn find_hardware_encoder(codec: Codec) -> Result<(IMFTransform, String)> {
+/// The first hardware encoder on the graphics card `adapter` that turns NV12 into the
+/// codec, and its name. Another card's encoder cannot take this card's textures.
+unsafe fn find_hardware_encoder(codec: Codec, adapter: LUID) -> Result<(IMFTransform, String)> {
     unsafe {
+        let mut on = None;
+        MFCreateAttributes(&mut on, 1)?;
+        let on = on.expect("MFCreateAttributes succeeded without attributes");
+        on.SetBlob(
+            &MFT_ENUM_ADAPTER_LUID,
+            std::slice::from_raw_parts(
+                (&raw const adapter).cast::<u8>(),
+                std::mem::size_of::<LUID>(),
+            ),
+        )?;
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
@@ -442,11 +493,12 @@ unsafe fn find_hardware_encoder(codec: Codec) -> Result<(IMFTransform, String)> 
         };
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0;
-        MFTEnumEx(
+        MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
             Some(&input),
             Some(&output),
+            &on,
             &mut list,
             &mut count,
         )?;
@@ -463,7 +515,7 @@ unsafe fn find_hardware_encoder(codec: Codec) -> Result<(IMFTransform, String)> 
         let Some(activate) = activates.first() else {
             return Err(windows::core::Error::new(
                 MF_E_TOPO_CODEC_NOT_FOUND,
-                format!("no hardware {codec} encoder on this machine"),
+                format!("no hardware {codec} encoder on the graphics card"),
             ));
         };
 
@@ -548,9 +600,32 @@ mod tests {
         assert_eq!(due(&slots), [0, 70, 129, 188]);
     }
 
+    #[test]
+    fn h265_falls_back_to_h264_and_h264_to_nothing() {
+        assert_eq!(codecs_for(Codec::H265), [Codec::H265, Codec::H264]);
+        assert_eq!(codecs_for(Codec::H264), [Codec::H264]);
+    }
+
+    /// The card's own encoder is found, and none for a card that is not there: a list
+    /// that ignored the card would give this one's for any.
+    #[test]
+    fn only_the_cards_own_encoder_is_found() {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let gpu = Gpu::new().unwrap();
+        let none = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        unsafe {
+            assert!(find_hardware_encoder(Codec::H264, gpu.adapter).is_ok());
+            assert!(find_hardware_encoder(Codec::H264, none).is_err());
+        }
+    }
+
     /// Gives the GPU's encoder a blank frame for each of `slots` and says which came out
     /// as keyframes, and how many frames came out.
-    fn encoded(slots: &[i64]) -> (Vec<i64>, usize) {
+    fn encoded(slots: &[i64], codec: Codec) -> (Vec<i64>, usize) {
         enter_apartment();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
         let settings = EncoderSettings {
@@ -558,7 +633,7 @@ mod tests {
             height: 720,
             fps: FPS,
             bitrate: 20_000_000,
-            codec: Codec::H265,
+            codec,
         };
         let gpu = Gpu::new().unwrap();
         let out = Arc::new(Mutex::new(Vec::new()));
@@ -569,6 +644,12 @@ mod tests {
             })
             .unwrap()
         };
+        assert_eq!(
+            encoder.codec(),
+            codec,
+            "{} is not the one asked for",
+            encoder.name()
+        );
         assert!(
             encoder.codec.is_some(),
             "{} has no settings",
@@ -615,10 +696,13 @@ mod tests {
         let mut fewer = three_in_four(0..600);
         // A hitch over a mark, and one clear of any.
         fewer.retain(|slot| !(176..185).contains(slot) && !(400..410).contains(slot));
-        for slots in [every, fewer] {
-            let (keyframes, frames) = encoded(&slots);
+        for (codec, slots) in [Codec::H265, Codec::H264]
+            .into_iter()
+            .flat_map(|codec| [(codec, every.clone()), (codec, fewer.clone())])
+        {
+            let (keyframes, frames) = encoded(&slots, codec);
             println!(
-                "{} frames in, {frames} out, keyframes at slots {keyframes:?}, {} apart at most",
+                "{codec}: {} frames in, {frames} out, keyframes at slots {keyframes:?}, {} apart at most",
                 slots.len(),
                 widest(&keyframes)
             );

@@ -134,6 +134,11 @@ impl Recorder {
             })?
         };
         starting.encoder = Some(Arc::clone(&encoder));
+        // H.264 where the card has no H.265 to give.
+        let settings = EncoderSettings {
+            codec: encoder.codec(),
+            ..settings
+        };
 
         let feed = Arc::new(Mutex::new(Agile(Feed {
             encoder: Arc::clone(&encoder),
