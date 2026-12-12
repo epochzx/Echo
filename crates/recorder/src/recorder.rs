@@ -625,8 +625,9 @@ mod tests {
     /// `ECHO_TEST_KEEP` is set, for `ffprobe` to measure it; it shows the screen, so it
     /// is never looked at.
     #[test]
-    #[ignore = "records the main display and the PC's sound, not the microphone, to a file \
-                in ECHO_TEST_FOLDER, or the temporary folder, for a quarter of a minute"]
+    #[ignore = "records the main display and the PC's sound, and the microphone only with \
+                ECHO_TEST_MIC, to a file in ECHO_TEST_FOLDER, or the temporary folder, for a \
+                quarter of a minute"]
     fn a_session_is_written_to_a_file_while_clips_are_still_kept() {
         start_media_foundation();
         let capture = Capture {
@@ -635,9 +636,12 @@ mod tests {
             clip_seconds: 5,
             ..Capture::default()
         };
+        // `ECHO_TEST_MIC` records the microphone too, for the seven tracks of the settings
+        // as they ship.
+        let mic = std::env::var_os("ECHO_TEST_MIC").is_some();
         let audio = Audio {
             pc: PcAudio::All,
-            mic: false,
+            mic,
             ..Audio::default()
         };
         let path = std::env::var_os("ECHO_TEST_FOLDER")
@@ -686,8 +690,13 @@ mod tests {
         );
         // The PC's sound with Discord kept apart, as the settings have it by default: the
         // two mixed, then each alone.
-        use echo_core::tracks::{DISCORD, GAME};
-        assert_eq!(sounds, Some(vec![GAME | DISCORD, GAME, DISCORD]));
+        use echo_core::tracks::{DISCORD, GAME, MIC, layout};
+        let wanted = if mic {
+            layout(GAME | MIC | DISCORD)
+        } else {
+            vec![GAME | DISCORD, GAME, DISCORD]
+        };
+        assert_eq!(sounds, Some(wanted));
         // The first clip starts before the file does, so its mark is at the file's start.
         assert_eq!(bookmarks.len(), 2);
         assert_eq!(bookmarks[0].start, Duration::ZERO);

@@ -478,7 +478,7 @@ mod tests {
 
     /// Changes which sound track plays while a clip plays, and prints what the engine
     /// does about it: where play is, what it reports and which tracks are on.
-    /// `ECHO_TEST_CLIP=<silent clip with three sound tracks> cargo test -p echo-viewer
+    /// `ECHO_TEST_CLIP=<silent clip with three or seven sound tracks> cargo test -p echo-viewer
     /// changing_the_sound_track -- --ignored --nocapture`. Nothing shows and nothing is
     /// heard: the picture's window hangs off no window on screen, and the engine is muted.
     #[test]
@@ -494,12 +494,16 @@ mod tests {
         let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
         assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
         println!("as loaded: {:?}", sound_on(&video));
+        // Three sound tracks, or seven with Discord's: only `track` of them on.
+        let sounds = sound_on(&video).len();
+        assert!(sounds >= 3, "{sounds} sound tracks");
+        let only = |track: usize| (0..sounds).map(|n| n == track).collect::<Vec<_>>();
         // Whether the clip's file can be written to while it is open here, as a mute
         // being remembered needs.
         let written = std::fs::OpenOptions::new().write(true).open(&clip);
         println!("opened to write while playing: {:?}", written.map(|_| ()));
         video.play_sound_track(0);
-        assert_eq!(sound_on(&video), [true, false, false]);
+        assert_eq!(sound_on(&video), only(0));
         // Whether the first move after the change made on loading is kept.
         video.seek(2.0);
         let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
@@ -514,7 +518,7 @@ mod tests {
         wait(None, Duration::from_millis(1500));
         println!("left alone: {:.3} s", video.position() - before);
 
-        for track in [1, 2, 0] {
+        for track in (1..sounds).chain([0]) {
             let before = video.position();
             let asked = Instant::now();
             video.play_sound_track(track);
@@ -527,9 +531,7 @@ mod tests {
                  {after:.3} s after 1.5 s more; reported {reported:?}; on {:?}",
                 sound_on(&video)
             );
-            let mut wanted = [false; 3];
-            wanted[track] = true;
-            assert_eq!(sound_on(&video), wanted);
+            assert_eq!(sound_on(&video), only(track));
             // Still playing from where it was, neither started again nor stood still.
             assert!(after - before > 1.0 && after - before < 2.0);
             assert!(!reported.contains(&Happened::Loaded));
@@ -561,7 +563,7 @@ mod tests {
         wait(None, a_while);
         let at = video.position();
         println!("paused, moved to 3.0 s, played, then changed: at {at:.3} s after 1.5 s");
-        assert_eq!(sound_on(&video), [false, false, true]);
+        assert_eq!(sound_on(&video), only(2));
         assert!(at > 4.0 && at < 4.8);
         video.pause();
         wait(None, settle);
@@ -585,7 +587,7 @@ mod tests {
         wait(None, a_while);
         let at = video.position();
         println!("played out, moved to 1.0 s, played, then changed: at {at:.3} s after 1.5 s");
-        assert_eq!(sound_on(&video), [true, false, false]);
+        assert_eq!(sound_on(&video), only(0));
         assert!(at > 2.0 && at < 2.8);
 
         // A pause and a move made straight after a change, before it has settled, as
@@ -616,7 +618,7 @@ mod tests {
         let reported = wait(None, settle);
         let after = video.position();
         println!("paused: {before:.3} s, then {after:.3} s; reported {reported:?}");
-        assert_eq!(sound_on(&video), [false, true, false]);
+        assert_eq!(sound_on(&video), only(1));
         assert!((after - before).abs() < 0.05);
         assert!(!reported.contains(&Happened::Loaded));
         video.seek(8.0);
