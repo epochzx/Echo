@@ -15,6 +15,7 @@ mod logo;
 mod opening;
 mod player;
 mod settings;
+mod system;
 mod theme;
 mod thumbnails;
 mod trim;
@@ -27,12 +28,15 @@ mod widgets;
 use futures::StreamExt;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
+use replay_core::config::Config;
 
 use crate::link::Asked;
 use crate::viewer::{Page, Viewer};
 
-const USAGE: &str = "usage: replay-viewer [settings]
-       settings   open on the settings";
+const USAGE: &str = "usage: replay-viewer [settings|startup]
+       settings   open on the settings
+       startup    as Windows starts it at sign-in: start the recorder, and open the
+                  window only if Start Minimized is off";
 
 /// Whether the window was asked to open with `what` already showing: `REPLAY_SHOW=monitors`
 /// drops the monitor list down, `REPLAY_SHOW=menu` opens the first clip's menu, and
@@ -46,14 +50,26 @@ fn shown(what: &str) -> bool {
 fn main() {
     opening::began();
     let mut page = Page::Clips;
+    let mut at_sign_in = false;
     for argument in std::env::args().skip(1) {
         match argument.as_str() {
             "settings" => page = Page::Settings,
+            system::AT_SIGN_IN => at_sign_in = true,
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
+    }
+    // Started by Windows as the user signed in, and set to start unseen: the recorder is
+    // started and the viewer ends here, before there is a window or anything to draw one.
+    if at_sign_in && system::starts_unseen(&Config::load(&Config::path())) {
+        if link::look().is_none()
+            && let Err(e) = link::start()
+        {
+            eprintln!("the recorder could not be started: {e}");
+        }
+        return;
     }
 
     // A window opened to be looked at by a test does not take the keyboard from whatever
@@ -135,9 +151,13 @@ fn main() {
         })
         .detach();
         // Closing the window ends the viewer and leaves the recorder, and its tray icon,
-        // running.
-        cx.on_window_closed(|cx, _| {
+        // running, unless the settings say the recorder goes too (Quit on Close). A
+        // window opened to be looked at never stops the user's recorder.
+        cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                if !looked_at && system::quits_on_close(&Config::load(&Config::path())) {
+                    link::stop();
+                }
                 cx.quit();
             }
         })

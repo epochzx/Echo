@@ -10,13 +10,13 @@ use gpui::{
     MouseMoveEvent, PathPromptOptions, Pixels, SharedString, Task, Window, anchored, canvas,
     deferred, div, point, prelude::*, px,
 };
-use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds};
+use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
 use replay_core::displays::{self, Display};
 use replay_core::hotkey::Hotkey;
 use replay_core::sound::{self, Devices, Kind};
 
 use crate::widgets::{button, choice, icon, key_cap, toggle};
-use crate::{format, link, theme};
+use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
 /// Lines in the picture.
@@ -121,6 +121,9 @@ pub struct Settings {
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
     list_buttons: [Rc<Cell<Bounds<Pixels>>>; 3],
+    /// Whether Windows starts the viewer as the user signs in, as Windows' own list of
+    /// what it starts had it when the settings were last shown. Not in the settings file.
+    startup: bool,
     /// Why the last change was not saved.
     problem: Option<SharedString>,
     _devices: Task<()>,
@@ -159,6 +162,7 @@ impl Settings {
             .into_iter()
             .find_map(|(name, list)| crate::shown(name).then_some(list)),
             list_buttons: Default::default(),
+            startup: system::starts_with_windows(),
             problem: None,
             _devices: Task::ready(()),
         };
@@ -166,9 +170,27 @@ impl Settings {
         settings
     }
 
+    /// The page is about to be shown: what it says of Windows may be out of date. The
+    /// default sound device may be another by now, and starting with Windows may have
+    /// been switched off in Windows' own settings.
+    pub fn look_again(&mut self, cx: &mut Context<Self>) {
+        self.startup = system::starts_with_windows();
+        self.read_devices(cx);
+    }
+
+    /// Has Windows start the viewer as the user signs in, or no longer. The switch then
+    /// shows what Windows' list says, whether or not the change was made.
+    fn start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.problem = system::start_with_windows(on)
+            .err()
+            .map(|e| format!("Automatic startup was not changed: {e}").into());
+        self.startup = system::starts_with_windows();
+        cx.notify();
+    }
+
     /// Asks Windows what sound devices there are, off the window's thread. The page shows
     /// what it knew until the answer comes.
-    pub fn read_devices(&mut self, cx: &mut Context<Self>) {
+    fn read_devices(&mut self, cx: &mut Context<Self>) {
         self._devices = cx.spawn(async move |this, cx| {
             let (outputs, inputs) = cx
                 .background_spawn(async {
@@ -800,6 +822,36 @@ impl Settings {
         )
     }
 
+    fn startup_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.startup;
+        row(
+            "Automatic Startup",
+            "Start Replay when your computer starts",
+            toggle("startup", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.start_with_windows(!on, cx);
+            })),
+        )
+    }
+
+    /// One of the System settings the file holds, and whether it is on. `flip` turns it
+    /// on or off in the settings.
+    fn system_row(
+        &self,
+        name: &'static str,
+        about: &'static str,
+        on: bool,
+        flip: fn(&mut System),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        row(
+            name,
+            about,
+            toggle(name, on).on_click(cx.listener(move |this, _, _, cx| {
+                this.change(cx, |draft| flip(&mut draft.system));
+            })),
+        )
+    }
+
     fn sound_volume_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let volume = self.draft.sounds.volume;
         row(
@@ -821,6 +873,7 @@ impl Render for Settings {
         let auto = self.draft.recording.auto;
         let switch = self.draft.recording.switch;
         let sounds = self.draft.sounds;
+        let system = self.draft.system;
         // A list that is down before its button has ever been drawn has nowhere to hang
         // from yet: drawn again next frame, it has.
         if self
@@ -987,6 +1040,26 @@ impl Render for Settings {
                                         cx,
                                     ))
                                     .child(self.sound_volume_row(cx)),
+                            )
+                            .child(
+                                section("System")
+                                    .child(self.startup_row(cx))
+                                    .child(self.system_row(
+                                        "Start Minimized",
+                                        "Start in the background without opening the window \
+                                         when your computer starts",
+                                        system.start_minimized,
+                                        |system| system.start_minimized = !system.start_minimized,
+                                        cx,
+                                    ))
+                                    .child(self.system_row(
+                                        "Quit on Close",
+                                        "Quit Replay when you close the window instead of \
+                                         keeping it running in the system tray",
+                                        system.quit_on_close,
+                                        |system| system.quit_on_close = !system.quit_on_close,
+                                        cx,
+                                    )),
                             ),
                     ),
             )

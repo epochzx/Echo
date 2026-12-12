@@ -440,10 +440,11 @@ impl Viewer {
             self.page = page;
             match page {
                 Page::Clips => self.gallery.update(cx, |gallery, cx| gallery.refresh(cx)),
-                // Windows' default sound device may be another by now, and the page names it.
+                // What the page says of Windows (the default sound device, starting with
+                // it) may be out of date by now.
                 Page::Settings => self
                     .settings
-                    .update(cx, |settings, cx| settings.read_devices(cx)),
+                    .update(cx, |settings, cx| settings.look_again(cx)),
             }
             cx.notify();
         }

@@ -18,6 +18,27 @@ pub struct Config {
     pub recording: Recording,
     pub hotkeys: Hotkeys,
     pub sounds: Sounds,
+    pub system: System,
+}
+
+/// How the app starts and ends. Whether Windows starts it as the user signs in is not
+/// here: that is Windows' own list of what it starts, which the viewer reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct System {
+    /// Started by Windows as the user signs in, only the recorder starts: no window opens.
+    pub start_minimized: bool,
+    /// Closing the viewer's window stops the recorder too.
+    pub quit_on_close: bool,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        Self {
+            start_minimized: true,
+            quit_on_close: false,
+        }
+    }
 }
 
 /// Recording a whole session to one file, beside the clips cut from it.
@@ -161,6 +182,7 @@ impl Default for Config {
             recording: Recording::default(),
             hotkeys: Hotkeys::default(),
             sounds: Sounds::default(),
+            system: System::default(),
         }
     }
 }
@@ -530,6 +552,25 @@ mod tests {
             "sounds.volume is 101; it must be from 0 to 100"
         );
         assert!(Config::parse("[sounds]\nclip = true\n").is_err());
+    }
+
+    #[test]
+    fn it_starts_unseen_and_outlives_its_window_until_told_otherwise() {
+        let system = Config::default().system;
+        assert!(system.start_minimized && !system.quit_on_close);
+        // A file written before there were such settings still reads.
+        assert_eq!(
+            Config::parse("[audio]\nmic = false\n").unwrap().system,
+            system
+        );
+        let set = Config::parse("[system]\nstart_minimized = false\nquit_on_close = true\n")
+            .unwrap()
+            .system;
+        assert!(!set.start_minimized && set.quit_on_close);
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(text.contains("[system]"), "{text}");
+        // Starting with Windows is not the file's to say.
+        assert!(Config::parse("[system]\nstartup = true\n").is_err());
     }
 
     #[test]
