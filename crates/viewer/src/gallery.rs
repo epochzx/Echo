@@ -28,8 +28,8 @@ use replay_core::mp4::About;
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
-    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_mark, button, clip_menu,
-    danger_button, dots, icon, icon_by_words,
+    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, autoscroll_ending, button,
+    clip_menu, danger_button, dots, icon, icon_by_words,
 };
 use crate::{files, format, theme};
 
@@ -1353,10 +1353,7 @@ impl Gallery {
         };
         let offset = -self.list.scroll_px_offset_for_scrollbar().y;
         let most = self.list.max_offset_for_scrollbar().y;
-        let to = held
-            .step(window.mouse_position().y, offset, most, Instant::now())
-            .filter(|_| window.is_window_active());
-        let Some(to) = to else {
+        let Some(to) = held.frame(window, offset, most) else {
             self.autoscroll = None;
             return;
         };
@@ -1543,14 +1540,11 @@ impl Render for Gallery {
             .menu
             .clone()
             .map(|(clip, at)| self.clip_menu(&clip, at, cx));
-        let held = self.autoscroll.map(|held| {
-            autoscroll_mark(
-                held.anchor,
-                cx.listener(|this, _, _, cx| {
-                    this.autoscroll = None;
-                    cx.notify();
-                }),
-            )
+        let held = self.autoscroll.map(|_| {
+            autoscroll_ending(cx.listener(|this, _, _, cx| {
+                this.autoscroll = None;
+                cx.notify();
+            }))
         });
         div()
             .image_cache(self.cache.clone())

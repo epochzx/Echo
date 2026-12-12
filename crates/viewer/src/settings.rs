@@ -19,8 +19,8 @@ use replay_core::sound::{self, Devices, Kind};
 use replay_core::{encoders, games};
 
 use crate::widgets::{
-    Autoscroll, ScrollDrag, Scrollbar, autoscroll_mark, button, choice, choice_off, icon, key_cap,
-    toggle,
+    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, choice, choice_off, icon,
+    key_cap, toggle,
 };
 use crate::{format, link, system, theme};
 
@@ -430,10 +430,7 @@ impl Settings {
         };
         let offset = -self.scroll.offset().y;
         let most = self.scroll.max_offset().y;
-        let to = held
-            .step(window.mouse_position().y, offset, most, Instant::now())
-            .filter(|_| window.is_window_active());
-        let Some(to) = to else {
+        let Some(to) = held.frame(window, offset, most) else {
             self.autoscroll = None;
             return;
         };
@@ -1305,14 +1302,11 @@ impl Render for Settings {
         // then, a resize): `moved` sees it and has the page drawn again. The middle button
         // held moves it first.
         self.autoscroll(window);
-        let held = self.autoscroll.map(|held| {
-            autoscroll_mark(
-                held.anchor,
-                cx.listener(|this, _, _, cx| {
-                    this.autoscroll = None;
-                    cx.notify();
-                }),
-            )
+        let held = self.autoscroll.map(|_| {
+            autoscroll_ending(cx.listener(|this, _, _, cx| {
+                this.autoscroll = None;
+                cx.notify();
+            }))
         });
         let bar = self.scrollbar();
         let drawn = page_place(&self.scroll);

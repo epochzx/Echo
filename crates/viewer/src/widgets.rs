@@ -5,11 +5,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, CursorStyle, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, anchored,
-    canvas, deferred, div, point, prelude::*, px, relative,
+    App, ClickEvent, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, canvas, div, prelude::*, px,
+    relative,
 };
 
+use crate::cursor::{self, Heading};
 use crate::theme;
 
 /// A button. `strong` is the one the screen wants pressed.
@@ -379,7 +380,8 @@ impl Scrollbar {
 
 /// The middle button held over a page, as a browser has it: the page moves toward the
 /// mouse, faster the further the mouse is from where the button went down, until the
-/// button is let go. The clips and the settings have the same one.
+/// button is let go, with the cursor a round mark pointing the way it moves. The clips
+/// and the settings have the same one.
 #[derive(Clone, Copy, Debug)]
 pub struct Autoscroll {
     /// Where the button went down, in the window.
@@ -399,15 +401,35 @@ const AUTOSCROLL_LONGEST_STEP: Duration = Duration::from_millis(50);
 /// A page not drawn for this long was out of sight, and the button may have been let go
 /// unseen: the scroll is over.
 const AUTOSCROLL_FORGOTTEN: Duration = Duration::from_millis(250);
-/// How wide the mark left where the button went down is.
-const AUTOSCROLL_MARK: f32 = 26.;
-/// Windows' icons for small arrows up and down.
-const CHEVRON_UP: &str = "\u{e70e}";
-const CHEVRON_DOWN: &str = "\u{e70d}";
 
 impl Autoscroll {
     pub fn new(anchor: Point<Pixels>, now: Instant) -> Self {
         Self { anchor, last: now }
+    }
+
+    /// Where the page goes this frame, from `offset` of the `most` it can be, with the
+    /// cursor made the mark of the way it moves. `None` when the scroll is over: the
+    /// window is not the active one, or the page went undrawn a while. Called from the
+    /// page's `render`, which asks for the next frame while it goes on.
+    pub fn frame(&mut self, window: &Window, offset: Pixels, most: Pixels) -> Option<Pixels> {
+        let y = window.mouse_position().y;
+        let to = self
+            .step(y, offset, most, Instant::now())
+            .filter(|_| window.is_window_active());
+        match to {
+            Some(_) => cursor::show(self.heading(y), window.scale_factor()),
+            None => cursor::restore(),
+        }
+        to
+    }
+
+    /// Which way the page moves with the mouse at `y`.
+    fn heading(&self, y: Pixels) -> Heading {
+        match autoscroll_speed(y - self.anchor.y) {
+            speed if speed < 0. => Heading::Up,
+            speed if speed > 0. => Heading::Down,
+            _ => Heading::Still,
+        }
     }
 
     /// How far down the page goes this frame, from `offset` of the `most` it can be, with
@@ -438,22 +460,18 @@ fn autoscroll_speed(distance: Pixels) -> f32 {
     (past * AUTOSCROLL_PACE + past * past / AUTOSCROLL_RUSH).copysign(distance)
 }
 
-/// The mark left where the middle button went down while the page moves, drawn over
-/// everything, with the window's cursor the up-and-down arrow. `ended` is called when the
-/// button is let go, anywhere: a page's own mouse listeners hear only what is over it.
-pub fn autoscroll_mark(
-    anchor: Point<Pixels>,
-    ended: impl Fn(&(), &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+/// Hears the middle button let go while the page moves, anywhere: a page's own mouse
+/// listeners hear only what is over it. `ended` is called then, with the arrow put back.
+/// Draws nothing: the mark is the cursor (`crate::cursor`).
+pub fn autoscroll_ending(ended: impl Fn(&(), &mut Window, &mut App) + 'static) -> impl IntoElement {
     let ended = Rc::new(ended);
-    let half = px(AUTOSCROLL_MARK / 2.);
-    let listen = canvas(
+    canvas(
         |_, _, _| {},
         move |_, _, window, _| {
-            window.set_window_cursor_style(CursorStyle::ResizeUpDown);
             let up = ended.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && event.button == MouseButton::Middle {
+                    cursor::restore();
                     up(&(), window, cx);
                 }
             });
@@ -462,32 +480,14 @@ pub fn autoscroll_mark(
                 if phase == DispatchPhase::Bubble
                     && event.pressed_button != Some(MouseButton::Middle)
                 {
+                    cursor::restore();
                     ended(&(), window, cx);
                 }
             });
         },
     )
     .absolute()
-    .size_0();
-    deferred(
-        anchored().position(anchor - point(half, half)).child(
-            div()
-                .size(px(AUTOSCROLL_MARK))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::raised())
-                .text_color(theme::muted())
-                .text_size(px(8.))
-                .child(icon(CHEVRON_UP))
-                .child(icon(CHEVRON_DOWN))
-                .child(listen),
-        ),
-    )
+    .size_0()
 }
 
 /// A small label in a box, like a key cap.
@@ -509,6 +509,8 @@ pub fn key_cap(label: impl Into<SharedString>) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use gpui::point;
+
     use super::*;
 
     #[test]
@@ -561,6 +563,14 @@ mod tests {
         // No further than the page's ends.
         assert_eq!(step(4000., 1990., 50), px(2000.));
         assert_eq!(step(-4000., 10., 50), px(0.));
+    }
+
+    #[test]
+    fn the_cursor_points_the_way_the_page_moves() {
+        let held = Autoscroll::new(point(px(300.), px(400.)), Instant::now());
+        assert_eq!(held.heading(px(405.)), Heading::Still);
+        assert_eq!(held.heading(px(300.)), Heading::Up);
+        assert_eq!(held.heading(px(500.)), Heading::Down);
     }
 
     #[test]
