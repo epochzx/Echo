@@ -24,7 +24,8 @@ use crate::widgets::{
 };
 use crate::{format, link, system, theme};
 
-const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
+/// Seconds. Over 30 s, the older part of the buffer is kept on the capture folder's drive.
+const CLIP_LENGTHS: [u32; 9] = [15, 30, 60, 120, 300, 600, 900, 1200, 1800];
 /// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
 /// with it (`Capture::set_quality`).
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
@@ -98,6 +99,8 @@ impl Key {
 /// The settings that are picked from a list that drops down.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum List {
+    Length,
+    Quality,
     Monitor,
     Output,
     Input,
@@ -185,7 +188,7 @@ pub struct Settings {
     listing: Option<List>,
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
-    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 4],
+    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 6],
     /// How far down the page is, and where each of its boxes lies in it.
     scroll: ScrollHandle,
     /// The scrollbar's handle being dragged.
@@ -249,6 +252,8 @@ impl Settings {
             games: Default::default(),
             // `ECHO_SHOW=monitors` opens with that list already down, for a look.
             listing: [
+                ("lengths", List::Length),
+                ("qualities", List::Quality),
                 ("monitors", List::Monitor),
                 ("outputs", List::Output),
                 ("inputs", List::Input),
@@ -356,7 +361,7 @@ impl Settings {
             Some(List::Monitor) => self.displays = displays::connected(),
             Some(List::Output | List::Input) => self.read_devices(cx),
             Some(List::Exclude) => self.read_games(cx),
-            None => {}
+            Some(List::Length | List::Quality) | None => {}
         }
         cx.notify();
     }
@@ -814,23 +819,18 @@ impl Settings {
 
     fn length_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.clip_seconds;
-        let lengths = offered(&CLIP_LENGTHS, current);
+        let lines = offered(&CLIP_LENGTHS, current)
+            .into_iter()
+            .map(|seconds| {
+                let set: Rc<dyn Fn(&mut Config)> =
+                    Rc::new(move |draft| draft.capture.clip_seconds = seconds);
+                (format::clip_length(seconds).into(), seconds == current, set)
+            })
+            .collect();
         row(
             "Clip length",
-            "",
-            div()
-                .flex()
-                .gap_2()
-                .children(lengths.into_iter().map(|seconds| {
-                    choice(
-                        ("length", seconds as usize),
-                        format::clip_length(seconds),
-                        seconds == current,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |draft| draft.capture.clip_seconds = seconds);
-                    }))
-                })),
+            "Over 30s, the older part is kept on the capture folder's drive until it is clipped",
+            self.list(List::Length, format::clip_length(current), lines, cx),
         )
     }
 
@@ -881,23 +881,18 @@ impl Settings {
 
     fn resolution_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.height;
+        let lines = qualities(current)
+            .into_iter()
+            .map(|height| {
+                let set: Rc<dyn Fn(&mut Config)> =
+                    Rc::new(move |draft| draft.capture.set_quality(height));
+                (height.to_string().into(), height == current, set)
+            })
+            .collect();
         row(
             "Quality",
             "",
-            div()
-                .flex()
-                .gap_2()
-                .children(qualities(current).into_iter().map(|height| {
-                    let id = match height {
-                        Height::Lines(lines) => lines as usize,
-                        Height::Source => 0,
-                    };
-                    choice(("height", id), height.to_string(), height == current).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.change(cx, |draft| draft.capture.set_quality(height));
-                        }),
-                    )
-                })),
+            self.list(List::Quality, current.to_string(), lines, cx),
         )
     }
 

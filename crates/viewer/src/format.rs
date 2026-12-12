@@ -61,10 +61,10 @@ pub fn age(elapsed: Duration) -> String {
     format!("{count} {unit}{plural} ago")
 }
 
-/// The clip length setting as the top bar says it: `30s`, `2 min`.
+/// The clip length setting as the top bar and the settings say it: `30s`, `2m`.
 pub fn clip_length(seconds: u32) -> String {
     if seconds >= 60 && seconds.is_multiple_of(60) {
-        format!("{} min", seconds / 60)
+        format!("{}m", seconds / 60)
     } else {
         format!("{seconds}s")
     }
@@ -491,7 +491,8 @@ mod tests {
         };
         assert_eq!(video(&capture), "1080p 30 fps");
         assert_eq!(clip_length(30), "30s");
-        assert_eq!(clip_length(120), "2 min");
+        assert_eq!(clip_length(120), "2m");
+        assert_eq!(clip_length(1800), "30m");
         assert_eq!(clip_length(90), "90s");
         assert_eq!(pc_audio(PcAudio::Game), "Game Only");
         assert_eq!(pc_audio_short(PcAudio::Game), "Game only");
