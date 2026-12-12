@@ -127,7 +127,14 @@ fn record() -> Result<(), Box<dyn Error>> {
     let (clips, saver) = start_saver();
     let mut last_clip: Option<Instant> = None;
     let mut last_look = Instant::now();
+    // Whether a session was being written to a file when that was last looked at.
+    let mut whole = false;
     loop {
+        // A session's file starting or ending is heard, whatever started or ended it.
+        if let Some(cue) = cue_for(whole, session.recording()) {
+            cues::play(cue);
+            whole = !whole;
+        }
         let woken = wait(
             &[
                 control.clip,
@@ -228,6 +235,17 @@ fn record() -> Result<(), Box<dyn Error>> {
     session::finish();
     unsafe { MFShutdown()? };
     Ok(())
+}
+
+/// The sound for a session's file having started or ended since it was last looked at:
+/// `was` then, `is` now. None for a file that ended with another started in its place, as
+/// when the recording starts over.
+fn cue_for(was: bool, is: bool) -> Option<Cue> {
+    match (was, is) {
+        (false, true) => Some(Cue::RecordingStarted),
+        (true, false) => Some(Cue::RecordingEnded),
+        _ => None,
+    }
 }
 
 /// The keys listened for: the clip key, then the record key. The record key is not
@@ -400,6 +418,13 @@ impl Session {
         };
         self.whole.pressed(recorder.recording().is_some());
         self.keep_file(library);
+    }
+
+    /// Whether the session is being written to a file.
+    fn recording(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|(recorder, _)| recorder.recording().is_some())
     }
 
     /// Whether the session's file has stopped being written by itself, which its thread
@@ -611,6 +636,16 @@ fn local_time() -> ClipTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_file_starting_or_ending_has_a_sound() {
+        assert_eq!(cue_for(false, true), Some(Cue::RecordingStarted));
+        assert_eq!(cue_for(true, false), Some(Cue::RecordingEnded));
+        // Nothing while none is written, and nothing while one goes on being written,
+        // which is also how one ending with another started in its place looks.
+        assert_eq!(cue_for(false, false), None);
+        assert_eq!(cue_for(true, true), None);
+    }
 
     #[test]
     fn the_clip_target_decides_what_is_recorded() {
