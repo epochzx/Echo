@@ -49,7 +49,6 @@ pub struct Encoded {
     /// Presentation time in 100 ns units, on the clock the frames were submitted with.
     pub time: i64,
     pub keyframe: bool,
-    pub bytes: u32,
 }
 
 pub struct Encoder {
@@ -345,7 +344,6 @@ impl Encoder {
             Ok(Some(Encoded {
                 time,
                 keyframe,
-                bytes: sample.GetTotalLength()?,
                 sample: Agile(sample),
             }))
         }

@@ -28,10 +28,6 @@ use crate::encoder::{Encoder, EncoderSettings};
 use crate::gpu::Gpu;
 use crate::session::{self, SessionFile};
 
-/// How long a clip being saved waits for its last moment of sound. Sound is buffered in
-/// blocks and a silent source is only filled in after a pause, so it trails the picture.
-const SOUND_PATIENCE: Duration = Duration::from_millis(600);
-
 /// How early a frame may be and still count as on time. Frames arrive on the display's
 /// refresh, which never lines up exactly with the capture rate.
 const EARLY: i64 = SECOND / 500;
@@ -46,9 +42,8 @@ const STILL_SLOTS: i64 = 4;
 
 #[derive(Default)]
 pub struct Stats {
-    /// Frames handed to the encoder.
-    pub submitted: AtomicU64,
-    /// Of those, frames that were the previous picture again because the screen stood still.
+    /// Frames handed to the encoder that were the previous picture again because the
+    /// screen stood still.
     pub repeated: AtomicU64,
     /// Frames that were due but skipped because the encoder was not ready.
     pub skipped: AtomicU64,
@@ -56,7 +51,6 @@ pub struct Stats {
     pub failed: AtomicU64,
     /// Compressed frames that came back.
     pub encoded: AtomicU64,
-    pub bytes: AtomicU64,
 }
 
 pub struct Recorder {
@@ -124,9 +118,6 @@ impl Recorder {
             let stats = Arc::clone(&stats);
             Encoder::start(&gpu, settings, move |frame| {
                 stats.encoded.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .bytes
-                    .fetch_add(u64::from(frame.bytes), Ordering::Relaxed);
                 buffer
                     .lock()
                     .unwrap()
@@ -360,7 +351,7 @@ impl Clip {
         let start = first.time;
         let end = last.time + self.last_duration;
         let sound = self.sound.as_ref().map_or_else(Vec::new, |tracks| {
-            tracks.between(start, end, SOUND_PATIENCE)
+            tracks.between(start, end, session::SOUND_PATIENCE)
         });
 
         let mut streams = vec![Stream {
@@ -430,7 +421,6 @@ impl Feed {
             };
             match self.encode(&texture, self.next * self.interval) {
                 Ok(true) => {
-                    self.stats.submitted.fetch_add(1, Ordering::Relaxed);
                     self.stats.repeated.fetch_add(1, Ordering::Relaxed);
                     self.next += 1;
                 }
@@ -466,10 +456,7 @@ impl Feed {
         };
         // Stamping the slot, not the arrival, gives evenly spaced frames like Medal's.
         match self.encode(texture, slot * self.interval) {
-            Ok(true) => {
-                self.stats.submitted.fetch_add(1, Ordering::Relaxed);
-                self.next = slot + 1;
-            }
+            Ok(true) => self.next = slot + 1,
             Ok(false) => {
                 self.stats.skipped.fetch_add(1, Ordering::Relaxed);
             }
