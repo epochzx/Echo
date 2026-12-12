@@ -263,10 +263,10 @@ fn cue_for(was: bool, is: bool, keyed: bool) -> Option<(Cue, bool)> {
 }
 
 /// The keys listened for: the clip key, then the record key. The record key is not
-/// listened for while it is the clip key too, which then only clips.
+/// listened for while it is the clip key too, pressed or held, which then only clips.
 fn hotkeys(config: &Config) -> [Option<Hotkey>; 2] {
     let Hotkeys { clip, record } = config.hotkeys;
-    [Some(clip), (record != clip).then_some(record)]
+    [Some(clip), (!record.same_keys(clip)).then_some(record)]
 }
 
 fn announce(config: &Config, library: &Library) {
@@ -822,6 +822,12 @@ mod tests {
             [Some(config.hotkeys.clip), Some(config.hotkeys.record)]
         );
         config.hotkeys.record = config.hotkeys.clip;
+        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
+        // Nor while it is the clip key held: the press would clip before the hold ended.
+        config.hotkeys.record = config.hotkeys.clip.held();
+        assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
+        config.hotkeys.clip = config.hotkeys.record;
+        config.hotkeys.record = config.hotkeys.clip.keys();
         assert_eq!(hotkeys(&config), [Some(config.hotkeys.clip), None]);
     }
 

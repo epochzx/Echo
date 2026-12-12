@@ -1,8 +1,14 @@
 //! Hears the hotkeys (clip, and record) while a game has the keyboard. It registers for raw keyboard input
 //! on a hidden window, which Windows delivers to it alongside the foreground app: the key
 //! still reaches the game and any other program listening for it, and nothing is hooked.
+//!
+//! A hotkey that is held (`F7 (hold)`) is heard by a timer on the same window, started as
+//! its keys go down and stopped as they are let go: a key that is down sends nothing
+//! dependable in between, as its repeating stops when another key is pressed.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
 
 use replay_core::hotkey::{Hotkey, Tracker};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -13,8 +19,8 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_INPUT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, HWND_MESSAGE, KillTimer, RegisterClassW, SetTimer,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{Result, w};
 
@@ -27,16 +33,26 @@ const NOT_A_KEY: u16 = 0xFF;
 struct Listener {
     /// `None` while the hotkey is not listened for.
     tracker: Option<Tracker>,
-    /// The event to set when the hotkey is pressed, as a raw handle.
+    /// The event to set when the hotkey is pressed, or has been held, as a raw handle.
     event: isize,
+}
+
+impl Listener {
+    /// When the hotkey's keys, being held, will have been down long enough.
+    fn due(&self) -> Option<Instant> {
+        self.tracker.as_ref().and_then(Tracker::due)
+    }
 }
 
 /// The window procedure has no other way to reach its state.
 static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
+/// The hidden window, which the timers of hotkeys that are held belong to.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
 /// Starts listening on the calling thread, which must then run a message loop. Each
-/// event is set each time the hotkey given with it is pressed; an event given no hotkey
-/// is never set.
+/// event is set each time the hotkey given with it is pressed, or for one that is held,
+/// each time it has been held long enough; an event given no hotkey is never set.
 pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
     *LISTENERS.lock().unwrap() = hotkeys
         .iter()
@@ -69,6 +85,7 @@ pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
             Some(instance.into()),
             None,
         )?;
+        WINDOW.store(window.0 as isize, Ordering::Release);
         // Usage page 1, usage 6 is the keyboard. INPUTSINK delivers while unfocused.
         RegisterRawInputDevices(
             &[RAWINPUTDEVICE {
@@ -83,10 +100,40 @@ pub fn listen(hotkeys: &[(Option<Hotkey>, HANDLE)]) -> Result<()> {
 }
 
 /// Listens for different hotkeys from now on: one for each event `listen` was given, in
-/// that order.
+/// that order. Called on the thread that listens. A hold under way ends with the hotkey
+/// it was of, and the keys that are down stay known, so a key still down from being set
+/// in the viewer is not heard as pressed again.
 pub fn rebind(hotkeys: &[Option<Hotkey>]) {
-    for (listener, hotkey) in LISTENERS.lock().unwrap().iter_mut().zip(hotkeys) {
-        listener.tracker = hotkey.map(Tracker::new);
+    let mut listeners = LISTENERS.lock().unwrap();
+    for (index, (listener, hotkey)) in listeners.iter_mut().zip(hotkeys).enumerate() {
+        let was_due = listener.due();
+        match (&mut listener.tracker, *hotkey) {
+            (Some(tracker), Some(hotkey)) => tracker.rebind(hotkey),
+            (tracker, hotkey) => *tracker = hotkey.map(Tracker::new),
+        }
+        if listener.due() != was_due {
+            set_timer(index, listener.due());
+        }
+    }
+}
+
+/// Has the timer of the hotkey at `index` run out when its hold is `due`, and stops it
+/// when there is no hold to wait for.
+fn set_timer(index: usize, due: Option<Instant>) {
+    let window = Some(HWND(WINDOW.load(Ordering::Acquire) as _));
+    // A timer is named by a number that is not zero.
+    let timer = index + 1;
+    unsafe {
+        match due {
+            Some(due) => {
+                // Rounded up, and never nothing: the timer is not to run out early.
+                let wait = due.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
+                SetTimer(window, timer, wait, None);
+            }
+            None => {
+                let _ = KillTimer(window, timer);
+            }
+        }
     }
 }
 
@@ -96,11 +143,30 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_INPUT {
-        key_event(HRAWINPUT(lparam.0 as _));
+    match message {
+        WM_INPUT => key_event(HRAWINPUT(lparam.0 as _)),
+        WM_TIMER => timer_ran_out(wparam.0.wrapping_sub(1)),
+        _ => {}
     }
     // Windows frees the raw input data in its default handling.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The timer of the hotkey at `index` ran out: its keys have been down long enough,
+/// unless they were let go as it did. The tracker's own clock says which; a timer that
+/// ran out early is set again for what is left.
+fn timer_ran_out(index: usize) {
+    let mut listeners = LISTENERS.lock().unwrap();
+    let Some(listener) = listeners.get_mut(index) else {
+        return;
+    };
+    if let Some(tracker) = &mut listener.tracker
+        && tracker.held(Instant::now())
+    {
+        let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
+    }
+    // Stopped, or Windows would run it out again and again.
+    set_timer(index, listener.due());
 }
 
 fn key_event(input: HRAWINPUT) {
@@ -122,13 +188,99 @@ fn key_event(input: HRAWINPUT) {
     if keyboard.VKey == NOT_A_KEY {
         return;
     }
-    let pressed = keyboard.Flags & KEY_UP == 0;
+    heard(keyboard.VKey, keyboard.Flags & KEY_UP == 0);
+}
+
+/// One key went down, or up.
+fn heard(code: u16, pressed: bool) {
+    let now = Instant::now();
     // Every tracker is told of every key: each keeps its own count of what is held.
-    for listener in LISTENERS.lock().unwrap().iter_mut() {
+    for (index, listener) in LISTENERS.lock().unwrap().iter_mut().enumerate() {
+        let was_due = listener.due();
         if let Some(tracker) = &mut listener.tracker
-            && tracker.key(keyboard.VKey, pressed)
+            && tracker.key(code, pressed, now)
         {
             let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
         }
+        // A hold has begun, or ended early.
+        if listener.due() != was_due {
+            set_timer(index, listener.due());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use replay_core::hotkey::HOLD;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    };
+
+    use super::*;
+
+    /// A key no keyboard here has, so nothing typed while the test runs is taken for it.
+    const F24: u16 = 0x87;
+
+    /// Runs the window's messages for `time`, as the recorder's own loop does.
+    fn run_messages(time: Duration) {
+        let until = Instant::now() + time;
+        let mut message = MSG::default();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            unsafe {
+                MsgWaitForMultipleObjects(None, false, left.as_millis() as u32 + 1, QS_ALLINPUT);
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+
+    /// The timer itself, on the real window, with the key told to the listener by hand:
+    /// no key is sent. It listens to the keyboard for the ten seconds it takes, hears
+    /// nothing but F24 and keeps nothing.
+    /// `cargo test -p replay-recorder a_key_held_sets_its_event -- --ignored`
+    #[test]
+    #[ignore = "listens to the keyboard for ten seconds"]
+    fn a_key_held_sets_its_event_once_and_one_let_go_early_does_not() {
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let set = || unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+        let held = Hotkey::parse("F24 (hold)").unwrap();
+        listen(&[(Some(held), event)]).unwrap();
+        let short = HOLD - Duration::from_millis(300);
+        let over = Duration::from_millis(600);
+
+        // Let go early: nothing, however long is waited after.
+        heard(F24, true);
+        run_messages(short);
+        heard(F24, false);
+        run_messages(over);
+        assert!(!set(), "let go early");
+
+        // Kept down, with other keys going down and up meanwhile: once, at two seconds.
+        heard(F24, true);
+        run_messages(short);
+        heard(u16::from(b'W'), true);
+        heard(u16::from(b'W'), false);
+        assert!(!set(), "not yet");
+        run_messages(over);
+        assert!(set(), "held");
+        run_messages(HOLD + over);
+        assert!(!set(), "once for each hold");
+        heard(F24, false);
+
+        // Set as another key while it is down: the hold ends with the key it was of.
+        heard(F24, true);
+        rebind(&[Some(Hotkey::parse("F23 (hold)").unwrap())]);
+        run_messages(HOLD + over);
+        assert!(!set(), "no longer the key");
+        unsafe { CloseHandle(event) }.unwrap();
     }
 }
