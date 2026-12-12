@@ -267,7 +267,7 @@ impl Titles {
             };
         };
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
-        if steam.is_none() && in_a_steam_library(&path) {
+        if steam.is_none() && games::in_a_steam_library(&path) {
             // Installed since the records were read.
             self.steam = read_steam();
             steam = self.steam.title_of(&path).map(str::to_owned);
@@ -298,13 +298,6 @@ impl Titles {
 
 fn read_steam() -> SteamGames {
     steam_folder().map_or_else(SteamGames::default, |steam| SteamGames::read(&steam))
-}
-
-fn in_a_steam_library(program: &Path) -> bool {
-    program
-        .to_string_lossy()
-        .to_lowercase()
-        .contains("\\steamapps\\common\\")
 }
 
 /// A process's file name without `.exe`, or `None` if it has gone. This walks the whole

@@ -185,10 +185,16 @@ pub fn a_game_when_full_screen(file: &str) -> bool {
     !FULL_SCREEN_BUT_NOT_GAMES.contains(&file.as_str())
 }
 
+/// What is filed under and shown for the desktop itself, when no game is being recorded.
+pub const DESKTOP: &str = "Desktop";
+
+/// Where a Steam library keeps its games, as it appears in a program's path, lower case.
+const STEAM_GAMES: &str = "\\steamapps\\common\\";
+
 /// Folders the game shops install games into, as they appear in a program's path, lower
 /// case. A program under one of these is a game.
 const GAME_FOLDERS: [&str; 9] = [
-    "\\steamapps\\common\\",
+    STEAM_GAMES,
     "\\epic games\\",
     "\\xboxgames\\",
     "\\ea games\\",
@@ -208,6 +214,11 @@ pub fn in_a_games_folder(program: &Path) -> bool {
     let program = comparable(program);
     GAME_FOLDERS.iter().any(|folder| program.contains(folder))
         && !NOT_GAMES.iter().any(|folder| program.contains(folder))
+}
+
+/// Whether a program lives in a Steam library, whatever Steam's records say of it.
+pub fn in_a_steam_library(program: &Path) -> bool {
+    comparable(program).contains(STEAM_GAMES)
 }
 
 /// Whether the settings exclude a program: one of `excluded` names it, by its title or by
@@ -287,7 +298,7 @@ pub fn title(
         return steam;
     }
     if file.eq_ignore_ascii_case("explorer") {
-        return "Desktop".to_owned();
+        return DESKTOP.to_owned();
     }
     let product = product
         .map(tidy)

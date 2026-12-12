@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use echo_core::games;
 use echo_core::library::{ClipTime, Library};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
@@ -349,7 +350,7 @@ impl Target {
             target == ClipTarget::Desktop || (target == ClipTarget::Hybrid && game.is_none());
         if whole_display {
             return Some(Self {
-                title: game.map_or_else(|| "Desktop".to_owned(), |game| game.title.clone()),
+                title: game.map_or_else(|| games::DESKTOP.to_owned(), |game| game.title.clone()),
                 window: None,
                 size: (0, 0),
                 process: game.map(|game| game.process),

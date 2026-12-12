@@ -1611,7 +1611,7 @@ fn excludable(open: &[String], filed: &[String], excluded: &[String]) -> Vec<Str
             .iter()
             .chain(excluded)
             .any(|known| games::same(known, game));
-        if !known && !games::same(game, "Desktop") {
+        if !known && !games::same(game, games::DESKTOP) {
             offered.push(game.clone());
         }
     }
