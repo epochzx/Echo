@@ -13,9 +13,25 @@ use crate::hotkey::Hotkey;
 /// part on the drive of the capture folder.
 pub const MEMORY_SECONDS: u32 = 30;
 
+/// The layout of the settings file this build writes: 1, and one more for each step in
+/// [`UPGRADES`].
+pub const LAYOUT: u32 = 1 + UPGRADES.len() as u32;
+
+/// A step that brings a settings file of one layout up to the next, before it is read.
+type Upgrade = fn(&mut toml::Table);
+
+/// The steps that bring an older settings file up to [`LAYOUT`], the first from layout 1
+/// to 2. ⚠️ A key renamed, moved or taken away needs one, with a test: the file rejects
+/// keys it does not know, so without one a friend's settings stop loading on an update.
+const UPGRADES: &[Upgrade] = &[];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// The layout the file is written in ([`LAYOUT`]), so that a newer Echo can bring an
+    /// older file up to date. Not a setting. A file without it is layout 1.
+    #[serde(default = "first_layout")]
+    pub version: u32,
     /// Root of the clip library. See [`crate::library::Library`] for what goes under it.
     pub library_dir: PathBuf,
     pub capture: Capture,
@@ -246,6 +262,7 @@ pub struct Games {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            version: LAYOUT,
             library_dir: home_dir().join("Videos").join("Echo"),
             capture: Capture::default(),
             audio: Audio::default(),
@@ -391,7 +408,40 @@ impl Config {
     }
 
     fn parse(text: &str) -> Result<Self, Problem> {
-        let config: Self = toml::from_str(text).map_err(Problem::Syntax)?;
+        Self::parse_with(text, UPGRADES)
+    }
+
+    /// Reads a settings file of any layout up to the one `upgrades` bring a file to,
+    /// running the steps its own layout needs first.
+    fn parse_with(text: &str, upgrades: &[Upgrade]) -> Result<Self, Problem> {
+        let newest = 1 + upgrades.len() as u32;
+        let mut file: toml::Table = text.parse().map_err(Problem::Syntax)?;
+        let layout = match file.get("version") {
+            None => first_layout(),
+            Some(toml::Value::Integer(n)) if (1..=i64::from(u32::MAX)).contains(n) => *n as u32,
+            Some(_) => {
+                return Err(Problem::Value(
+                    "version must be a whole number from 1".into(),
+                ));
+            }
+        };
+        if layout > newest {
+            return Err(Problem::Value(format!(
+                "it was written by a newer Echo (version {layout}; this one reads up to {newest})"
+            )));
+        }
+        let config: Self = if layout == newest {
+            // From the text, so that a mistake in it is told with where it is.
+            toml::from_str(text).map_err(Problem::Syntax)?
+        } else {
+            for upgrade in &upgrades[layout as usize - 1..] {
+                upgrade(&mut file);
+            }
+            file.insert("version".into(), toml::Value::Integer(i64::from(newest)));
+            toml::Value::Table(file)
+                .try_into()
+                .map_err(Problem::Syntax)?
+        };
         config.check().map_err(Problem::Value)?;
         Ok(config)
     }
@@ -501,6 +551,12 @@ impl std::error::Error for ConfigError {
     }
 }
 
+/// The layout of a settings file that does not say: every file written before there was
+/// a version.
+fn first_layout() -> u32 {
+    1
+}
+
 fn home_dir() -> PathBuf {
     env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -510,6 +566,48 @@ fn home_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_file_says_its_layout() {
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(text.starts_with(&format!("version = {LAYOUT}\n")), "{text}");
+        assert_eq!(Config::parse("").unwrap().version, LAYOUT);
+    }
+
+    #[test]
+    fn an_older_file_is_brought_up_to_date() {
+        // A made-up step 1 to 2: `capture.framerate` became `capture.fps`.
+        fn renamed_framerate(file: &mut toml::Table) {
+            if let Some(toml::Value::Table(capture)) = file.get_mut("capture")
+                && let Some(fps) = capture.remove("framerate")
+            {
+                capture.insert("fps".into(), fps);
+            }
+        }
+        let upgrades: &[Upgrade] = &[renamed_framerate];
+        // Layout 1, said or not.
+        for old in [
+            "[capture]\nframerate = 30\n",
+            "version = 1\n[capture]\nframerate = 30\n",
+        ] {
+            let config = Config::parse_with(old, upgrades).unwrap();
+            assert_eq!((config.version, config.capture.fps), (2, 30), "{old}");
+        }
+        // A file of layout 2 runs no step, and the old name is unknown to it.
+        let new = Config::parse_with("version = 2\n[capture]\nfps = 30\n", upgrades).unwrap();
+        assert_eq!(new.capture.fps, 30);
+        assert!(Config::parse_with("version = 2\n[capture]\nframerate = 30\n", upgrades).is_err());
+        // What a step leaves is checked as any file is.
+        assert!(Config::parse_with("[capture]\nframerate = 0\n", upgrades).is_err());
+    }
+
+    #[test]
+    fn a_file_from_a_newer_echo_says_so() {
+        let newer = Config::parse(&format!("version = {}\n", LAYOUT + 1)).unwrap_err();
+        assert!(newer.to_string().contains("newer Echo"), "{newer}");
+        assert!(Config::parse("version = 0\n").is_err());
+        assert!(Config::parse("version = \"1\"\n").is_err());
+    }
 
     #[test]
     fn empty_file_gives_defaults() {
