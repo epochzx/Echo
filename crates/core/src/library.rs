@@ -239,11 +239,11 @@ mod tests {
     }
 
     /// Counts what is in a real clip folder, by game, so the listing can be checked
-    /// without a window: `REPLAY_TEST_FOLDER=<clip folder>`.
+    /// without a window: `REPLAY_TEST_LIBRARY=<clip folder>`.
     #[test]
     #[ignore = "reads a real clip folder"]
     fn counts_the_clips_in_a_folder() {
-        let folder = std::env::var("REPLAY_TEST_FOLDER").expect("REPLAY_TEST_FOLDER");
+        let folder = std::env::var("REPLAY_TEST_LIBRARY").expect("REPLAY_TEST_LIBRARY");
         let mut games = std::collections::BTreeMap::new();
         for clip in Library::new(folder).clips() {
             *games.entry(clip.game).or_insert(0) += 1;
