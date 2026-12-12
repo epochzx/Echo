@@ -198,21 +198,15 @@ impl Viewer {
                     // Or a press on it would drag the window.
                     .occlude()
                     .relative()
-                    .w(px(24.))
+                    .w(px(20.))
                     .h(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if open {
-                        theme::accent()
-                    } else {
-                        theme::border()
-                    })
-                    .bg(theme::raised())
+                    // The arrow alone, brighter under the mouse and while the list is open.
+                    .text_color(if open { theme::text() } else { theme::muted() })
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::hover()))
+                    .hover(|style| style.text_color(theme::text()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.switch_list(!this.switching, cx);
                     }))
@@ -221,11 +215,7 @@ impl Viewer {
                             .absolute()
                             .size_full(),
                     )
-                    .child(
-                        icon(CHEVRON_DOWN)
-                            .text_size(px(10.))
-                            .text_color(theme::muted()),
-                    ),
+                    .child(icon(CHEVRON_DOWN).text_size(px(10.))),
             )
             .when(open, |control| {
                 control.child(
