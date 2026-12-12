@@ -116,29 +116,7 @@ impl Compressing {
                 wrong: true,
             }
         };
-        // What each quality would bring the clip to is reckoned at once, all three
-        // together: a sample of the clip compressed, a few seconds' work each.
-        let reckoning: [Stop; 3] = Default::default();
-        let reckoned = if stage == Stage::Asking {
-            (0..QUALITIES.len())
-                .map(|at| {
-                    let (path, stop) = (clip.path.clone(), reckoning[at].clone());
-                    let guess = cx.background_spawn(async move {
-                        compress::estimate(&path, QUALITIES[at], &stop)
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let guess = guess.await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.guesses[at] = guess.map_or(Guess::Unknown, Guess::About);
-                            cx.notify();
-                        });
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Self {
+        let mut asked = Self {
             clip,
             library,
             quality: chosen.0,
@@ -147,17 +125,47 @@ impl Compressing {
             game,
             stage,
             stop: Stop::default(),
-            guesses: [Guess::Reckoning; 3],
-            reckoning,
+            guesses: [Guess::Unknown; 3],
+            reckoning: Default::default(),
             keys,
             _work: Task::ready(()),
-            _reckoned: reckoned,
+            _reckoned: Vec::new(),
             // The window closed with the work under way, or with a sample being made.
             _released: cx.on_release(|this: &mut Self, _| {
                 this.stop.stop();
                 this.stop_reckoning();
             }),
+        };
+        asked.reckon(cx);
+        asked
+    }
+
+    /// Reckons what each quality would bring the clip to, all three together: a sample
+    /// of the clip compressed, a few seconds' work each. Not while a game is being
+    /// played, which the graphics card is then left to: the box says no size to come
+    /// until the game is closed.
+    fn reckon(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Asking || self.game.is_some() {
+            return;
         }
+        self.guesses = [Guess::Reckoning; 3];
+        self.reckoning = Default::default();
+        self._reckoned = (0..QUALITIES.len())
+            .map(|at| {
+                let (path, stop) = (self.clip.path.clone(), self.reckoning[at].clone());
+                let guess =
+                    cx.background_spawn(
+                        async move { compress::estimate(&path, QUALITIES[at], &stop) },
+                    );
+                cx.spawn(async move |this, cx| {
+                    let guess = guess.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.guesses[at] = guess.map_or(Guess::Unknown, Guess::About);
+                        cx.notify();
+                    });
+                })
+            })
+            .collect();
     }
 
     /// What is picked: the next box opens on it.
@@ -208,8 +216,13 @@ impl Compressing {
             return;
         }
         self.game = game;
-        if self.stage == Stage::Waiting && self.game.is_none() {
-            self.start(cx);
+        if self.game.is_none() {
+            match self.stage {
+                Stage::Waiting => self.start(cx),
+                // The size to come can be reckoned now, if it was not before.
+                Stage::Asking if self.guesses == [Guess::Unknown; 3] => self.reckon(cx),
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -328,6 +341,9 @@ impl Compressing {
                 "Compressed",
                 Some(smaller(*was, *is)),
             )),
+            // Compress pressed before a size was reckoned: none is, and the size now
+            // stands alone until the clip is done.
+            (Stage::Waiting | Stage::Working(_), Guess::Reckoning | Guess::Unknown) => None,
             (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating", None)),
             (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate", None)),
             (_, Guess::About(is)) if compress::worth_it(now, is) => Some((
