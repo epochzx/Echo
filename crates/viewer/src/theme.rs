@@ -51,6 +51,12 @@ pub fn recording() -> Rgba {
     rgb(0xef4444)
 }
 
+/// The red glow behind "Clipping desktop" in the top bar at its left, where a game's art
+/// would be, fading into the bar's own colour: the dot's red, an eighth of it over the bar.
+pub fn desktop_glow() -> Rgba {
+    rgb(0x301c21)
+}
+
 /// What the card of a session being recorded fades down into, where a clip's card has its
 /// picture, from black at its top: the accent, dimmed.
 pub fn recording_glow() -> Rgba {

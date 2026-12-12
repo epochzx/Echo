@@ -153,6 +153,12 @@ pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
     Some((game, &status.art))
 }
 
+/// Whether a red glow goes behind what the top bar says is clipped, where a game's art
+/// would be: while a whole display is clipped or recorded, which has no game's art.
+pub fn glows(status: Option<&Status>) -> bool {
+    status.is_some_and(|status| !status.app.is_empty() && status.whole_display)
+}
+
 /// The open games the top bar offers to switch between, in order of title. None unless
 /// more than one is open, and none while the whole screen is clipped at all times: a clip
 /// is then of the screen whichever game is played.
@@ -317,6 +323,11 @@ mod tests {
             assert!(logo(Some(nameless)).is_empty());
             assert!(art(Some(nameless)).is_none());
         }
+        // A red glow stands in for the art while a whole display is clipped, and only
+        // then: not while nothing is, nor behind a game, which may yet have art.
+        assert!(glows(Some(&desktop)) && glows(Some(&screen)));
+        assert!(!glows(None) && !glows(Some(&idle)) && !glows(Some(&game)));
+        assert!(!glows(Some(&status("", true, ClipTarget::Hybrid))));
         assert_eq!(clip_target(ClipTarget::Desktop), "Entire screen");
     }
 
@@ -347,6 +358,7 @@ mod tests {
         assert_eq!(clipping(Some(&desktop)), ("Recording desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Recording entire screen", None));
+        assert!(glows(Some(&desktop)) && glows(Some(&screen)) && !glows(Some(&game)));
         // Nothing is recorded with nothing to record, whatever an old note says.
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));

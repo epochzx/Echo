@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
     SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
-    prelude::*, px,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
@@ -669,6 +669,7 @@ impl Viewer {
             None => ("Recorder not running", None),
         };
         let running = status.is_some_and(|status| !status.app.is_empty());
+        let glows = format::glows(status);
         // The games to switch between, when more than one is open: its process, its
         // title, and whether it is the one being clipped.
         let playing = status.and_then(|status| status.game);
@@ -716,6 +717,15 @@ impl Viewer {
                                 .h_full()
                                 .object_fit(ObjectFit::Cover),
                         )
+                    })
+                    // A display has no art: a faint red in its place, from under the dot
+                    // into the bar's colour at the box's right edge.
+                    .when(glows, |named| {
+                        named.bg(linear_gradient(
+                            90.,
+                            linear_color_stop(theme::desktop_glow(), 0.),
+                            linear_color_stop(theme::panel(), 1.),
+                        ))
                     })
                     // Moved down to sit on the words' baseline: letters are drawn under the
                     // middle of their line, so a dot in the middle of it looks high.
