@@ -1,9 +1,10 @@
 //! The sounds the recorder plays to say what it has just done: a clip was saved, a
 //! recording started, a recording ended.
 //!
-//! Each is two plucked notes, made here from sine waves, so there is no sound file to ship
-//! and how loud they are is decided when they are made. Windows plays them, on its default
-//! playback device, from memory this module keeps for as long as the recorder runs.
+//! Each is a soft tone or two that swells in and fades, made here from sine waves, so
+//! there is no sound file to ship and how loud they are is decided when they are made.
+//! Windows plays them, on its default playback device, from memory this module keeps for
+//! as long as the recorder runs.
 
 use std::f32::consts::TAU;
 use std::sync::Mutex;
@@ -26,8 +27,7 @@ pub enum Cue {
 const CUES: [Cue; 3] = [Cue::ClipSaved, Cue::RecordingStarted, Cue::RecordingEnded];
 
 /// What else sounds with a note: a multiple of its pitch, that one's level beside the
-/// note's own, and the seconds in which it falls to about a third of that. One that dies
-/// faster than its note is the brightness of the strike.
+/// note's own, and the seconds in which it falls to about a third of that.
 type With = (f32, f32, f32);
 
 /// One note: when it starts, its pitch, and how it comes and goes.
@@ -39,7 +39,8 @@ struct Note {
     pitch: f32,
     /// Seconds.
     length: f32,
-    /// Seconds it takes to reach full level: a few thousandths for a note that is struck.
+    /// Seconds it takes to reach full level: a few thousandths for a note that is struck,
+    /// many more for one that swells in.
     attack: f32,
     /// How fast it dies away: the seconds in which it falls to about a third of its level.
     ring: f32,
@@ -55,115 +56,71 @@ struct Note {
 #[derive(Debug, Clone, Copy)]
 struct Sound {
     notes: &'static [Note],
-    /// How loud it is beside the loudest of the sounds, which is as loud as the volume
-    /// says.
+    /// How loud its loudest sample is beside what the volume says. A tone that swells in
+    /// and holds carries far more sound than a struck one of the same height, so these
+    /// sit well under 1.
     level: f32,
 }
 
-/// The lower of the two notes a recording starting or ending is made of: plucked, and
-/// gone in a quarter of a second.
-const fn low(at: f32) -> Note {
-    Note {
-        at,
-        pitch: 231.,
-        length: 0.24,
-        attack: 0.004,
-        ring: 0.058,
-        fade: 0.18,
-        with: &[(2., 0.33, 0.04), (3., 0.08, 0.02), (4., 0.08, 0.02)],
-        level: 1.,
-    }
-}
+/// The note every sound here is built on, the G above middle C, and how far a fifth is
+/// from a note: each sound is one fifth, so the three belong together.
+const ROOT: f32 = 392.;
+const FIFTH: f32 = 1.5;
 
-/// The higher of the two, an octave up, which dies sooner.
-const fn high(at: f32, level: f32) -> Note {
+/// A soft tone that swells in and fades: nothing in it is struck, which is what sets
+/// these apart from a beep or a pluck.
+const fn bloom(at: f32, pitch: f32, length: f32, level: f32) -> Note {
     Note {
         at,
-        pitch: 462.,
-        length: 0.2,
-        attack: 0.004,
-        ring: 0.039,
-        fade: 0.1,
-        with: &[(2., 0.4, 0.023), (3., 0.12, 0.012)],
+        pitch,
+        length,
+        attack: 0.045,
+        ring: length * 0.45,
+        fade: length * 0.5,
+        // A little of the octave and the twelfth, for warmth, gone before the tone is.
+        with: &[(2., 0.12, 0.12), (3., 0.04, 0.08)],
         level,
     }
 }
 
 impl Cue {
-    /// Each is two plucked notes an octave apart. A recording starting is a low note and
-    /// then a high one, a quarter of a second on, and one ending is the same two the
-    /// other way round. A clip saved is two octaves above them, quicker and quieter, so
-    /// it is not taken for either. They follow the sounds Medal plays until told
-    /// otherwise, which the user asked for, by what was measured of them (`docs/capture.md`).
+    /// Each is one soft gesture, not a run of notes. A recording starting opens upward:
+    /// the root alone, and the fifth above joins it. One ending opens downward: the same
+    /// root alone, and the fifth below joins it, so it comes out lower and darker. A clip
+    /// saved is the fifth higher up, both notes at once. Started and ended are told
+    /// apart by which way they open, and a clip by being higher and one piece.
     fn sound(self) -> Sound {
-        /// Seconds between a recording's two notes.
-        const APART: f32 = 0.24;
-        /// Seconds between a clip's two.
-        const SECOND: f32 = 0.146;
+        /// Seconds into a recording's sound that its second note comes in.
+        const JOINS: f32 = 0.13;
+        /// Seconds a recording's sound lasts.
+        const LASTS: f32 = 0.46;
         const SAVED: &[Note] = &[
-            // The first strike, clean.
-            Note {
-                at: 0.,
-                pitch: 1046.5,
-                length: 0.1,
-                attack: 0.001,
-                ring: 0.044,
-                fade: 0.045,
-                with: &[],
-                level: 1.,
-            },
-            // A thin high tone left ringing until the second.
-            Note {
-                at: 0.,
-                pitch: 4186.,
-                length: SECOND,
-                attack: 0.01,
-                ring: 0.5,
-                fade: 0.02,
-                with: &[],
-                level: 0.056,
-            },
-            // The second strike, an octave up: bright for a few thousandths of a second,
-            // and softer than the first after that.
-            Note {
-                at: SECOND,
-                pitch: 2093.,
-                length: 0.062,
-                attack: 0.0005,
-                ring: 0.029,
-                fade: 0.035,
-                with: &[(2., 1., 0.003), (3., 1.6, 0.003), (3., 0.15, 0.03)],
-                level: 0.28,
-            },
-            // What is left of it, very quietly.
-            Note {
-                at: SECOND,
-                pitch: 2093.,
-                length: 0.2,
-                attack: 0.05,
-                ring: 0.3,
-                fade: 0.08,
-                with: &[(0.5, 0.4, 0.3), (4., 0.3, 0.3)],
-                level: 0.04,
-            },
+            bloom(0., ROOT * 2., 0.4, 1.),
+            bloom(0., ROOT * 2. * FIFTH, 0.4, 0.6),
         ];
-        const STARTED: &[Note] = &[low(0.), high(APART, 1.)];
-        // The note it ends on is the louder of the two.
-        const ENDED: &[Note] = &[high(0., 0.7), low(APART)];
+        const STARTED: &[Note] = &[
+            bloom(0., ROOT, LASTS, 1.),
+            bloom(JOINS, ROOT * FIFTH, LASTS - JOINS, 0.8),
+        ];
+        const ENDED: &[Note] = &[
+            bloom(0., ROOT, LASTS, 1.),
+            bloom(JOINS, ROOT / FIFTH, LASTS - JOINS, 0.9),
+        ];
         match self {
-            // About 10 dB under the other two, as Medal's is: it is far higher, where the
-            // ear is keener, and it is heard many times in a session.
+            // Under the other two: it is higher, where the ear is keener, and it is
+            // heard many times in a session.
             Cue::ClipSaved => Sound {
                 notes: SAVED,
-                level: 0.33,
+                level: 0.4,
             },
             Cue::RecordingStarted => Sound {
                 notes: STARTED,
-                level: 1.,
+                level: 0.6,
             },
+            // Lower, where the ear is duller, so a little louder to sound the same.
             Cue::RecordingEnded => Sound {
                 notes: ENDED,
-                level: 1.,
+                level: 0.75,
             },
         }
     }
@@ -217,8 +174,8 @@ impl Sound {
         samples
     }
 
-    /// The sound as a WAV file in memory, as loud as `volume` percent makes it: the
-    /// loudest sample of the loudest sound is at that.
+    /// The sound as a WAV file in memory, as loud as `volume` percent makes it: its
+    /// loudest sample is at that, taken down by the sound's own level.
     fn wav(&self, volume: u32) -> Vec<u8> {
         let gain = gain(volume) * self.level * f32::from(i16::MAX);
         let samples = self.samples();
@@ -378,74 +335,67 @@ mod tests {
     }
 
     #[test]
-    fn the_volume_sets_how_loud_the_loudest_sample_is() {
-        let sound = Cue::RecordingStarted.sound();
-        let at = |volume| loudest(&samples_of(&sound.wav(volume)));
-        assert_eq!(at(0), 0);
-        // Half way is a quarter of the level, 12 dB down.
-        assert!((at(50) - i32::from(i16::MAX) / 4).abs() <= 1, "{}", at(50));
-        assert_eq!(at(100), i32::from(i16::MAX));
-        assert_eq!(at(250), at(100));
+    fn the_volume_sets_how_loud_a_sound_is() {
+        for cue in CUES {
+            let sound = cue.sound();
+            assert!(sound.level > 0. && sound.level <= 1., "{cue:?}");
+            let full = sound.level * f32::from(i16::MAX);
+            let at = |volume| loudest(&samples_of(&sound.wav(volume))) as f32;
+            assert_eq!(at(0), 0.);
+            // Half way is a quarter of the level, 12 dB down.
+            assert!((at(50) - full / 4.).abs() <= 1., "{cue:?} {}", at(50));
+            assert!((at(100) - full).abs() <= 1., "{cue:?} {}", at(100));
+            assert_eq!(at(250), at(100));
+        }
+        // A clip saved, heard many times over, is the quietest of them.
+        assert!(Cue::ClipSaved.sound().level < Cue::RecordingStarted.sound().level);
+    }
+
+    /// When each note of a sound comes in, and its pitch.
+    fn notes(cue: Cue) -> Vec<(f32, f32)> {
+        let notes = cue.sound().notes;
+        notes.iter().map(|note| (note.at, note.pitch)).collect()
     }
 
     #[test]
-    fn a_clip_saved_is_quieter_than_a_recording_starting() {
-        // Nothing is louder than the volume says, and one sound is as loud as that.
-        let at = |cue: Cue| loudest(&samples_of(&cue.sound().wav(100)));
-        assert_eq!(at(Cue::RecordingStarted), i32::from(i16::MAX));
-        assert_eq!(at(Cue::RecordingEnded), i32::from(i16::MAX));
-        let clip = at(Cue::ClipSaved) as f32 / f32::from(i16::MAX);
-        assert!((0.25..0.4).contains(&clip), "a clip saved is at {clip}");
+    fn a_recording_starting_opens_upward_and_one_ending_downward() {
+        let started = notes(Cue::RecordingStarted);
+        let ended = notes(Cue::RecordingEnded);
+        // Both begin on the same note alone, so which it is shows in where it goes.
+        assert_eq!(started[0], ended[0]);
+        assert_eq!(started[0].0, 0.);
+        assert!(started[1].0 > 0.1 && started[1].1 > started[0].1);
+        assert!(ended[1].0 > 0.1 && ended[1].1 < ended[0].1);
+        // A clip saved is one piece, every note at once, and above both.
+        let saved = notes(Cue::ClipSaved);
+        assert!(saved.iter().all(|(at, _)| *at == 0.));
+        assert!(saved.iter().all(|(_, pitch)| *pitch > started[1].1));
     }
 
     #[test]
-    fn a_recording_ending_is_its_starting_turned_round() {
-        let pitches = |cue: Cue| -> Vec<f32> {
-            let notes = cue.sound().notes;
-            notes.iter().map(|note| note.pitch).collect()
-        };
-        let started = pitches(Cue::RecordingStarted);
-        assert_eq!(started[1], started[0] * 2., "it goes up an octave");
-        let mut ended = pitches(Cue::RecordingEnded);
-        ended.reverse();
-        assert_eq!(started, ended);
-        // The two fall at the same moments.
-        let moments = |cue: Cue| -> Vec<f32> {
-            let notes = cue.sound().notes;
-            notes.iter().map(|note| note.at).collect()
-        };
-        assert_eq!(moments(Cue::RecordingStarted), moments(Cue::RecordingEnded));
-        // And a clip saved is taken for neither: its lowest note is above their highest.
-        let lowest = pitches(Cue::ClipSaved).into_iter().fold(f32::MAX, f32::min);
-        assert!(lowest > started[1] * 2.);
-    }
-
-    #[test]
-    fn each_note_is_struck_and_gone_before_the_next() {
-        // What made the first sounds bubbly was notes that went on, sliding. These are
-        // plucked: loudest within a hundredth of a second of starting, and all but gone
-        // when the second one lands.
-        let level = |samples: &[f32], from: f32, to: f32| {
-            let from = (from * RATE as f32) as usize;
-            let to = ((to * RATE as f32) as usize).min(samples.len());
-            samples[from..to]
+    fn the_sounds_keep_clear_of_the_ones_turned_down() {
+        for cue in CUES {
+            let sound = cue.sound();
+            // Not the first set, runs of quick bright notes ("too arcade-y, too bubbly"):
+            // nothing here is struck, every note swells in.
+            assert!(
+                sound.notes.iter().all(|note| note.attack >= 0.03),
+                "{cue:?}"
+            );
+            // Not Medal's, two notes an octave apart: no two notes here are.
+            for (index, note) in sound.notes.iter().enumerate() {
+                for other in &sound.notes[index + 1..] {
+                    let apart = (note.pitch / other.pitch).log2().abs();
+                    assert!((apart - 1.).abs() > 0.05, "{cue:?} holds an octave");
+                }
+            }
+            // And the loudest of it is past its first hundredth of a second.
+            let samples = sound.samples();
+            let loudest = samples
                 .iter()
-                .fold(0f32, |most, sample| most.max(sample.abs()))
-        };
-        for (cue, second) in [
-            (Cue::ClipSaved, 0.146),
-            (Cue::RecordingStarted, 0.24),
-            (Cue::RecordingEnded, 0.24),
-        ] {
-            let samples = cue.sound().samples();
-            let first = level(&samples, 0., 0.01);
-            assert!(first > 0.5, "{cue:?} starts at {first}");
-            let between = level(&samples, second - 0.02, second);
-            assert!(between < 0.1, "{cue:?} is still at {between}");
-            let landed = level(&samples, second, second + 0.01);
-            assert!(landed > 0.7, "{cue:?} lands at {landed}");
-            let end = samples.len() as f32 / RATE as f32;
-            assert!(level(&samples, end - 0.02, end) < 0.02, "{cue:?}");
+                .position(|sample| sample.abs() == 1.)
+                .unwrap();
+            assert!(loudest > RATE as usize / 100, "{cue:?} is struck");
         }
     }
 
@@ -469,9 +419,9 @@ mod tests {
         // Nothing is played here: `set` only makes the sounds.
         let on = Sounds::default();
         assert!(!set(&on), "made for the first time, not changed");
-        // The second sound is the loudest of them.
-        let made = || MADE.lock().unwrap().as_ref().unwrap().wavs[1].as_ptr();
+        let made = || MADE.lock().unwrap().as_ref().unwrap().wavs[0].as_ptr();
         let first = made();
+        let before = loudest(&samples_of(&MADE.lock().unwrap().as_ref().unwrap().wavs[0]));
         let switched = set(&Sounds {
             clip_saved: false,
             ..on
@@ -481,20 +431,75 @@ mod tests {
         assert!(!MADE.lock().unwrap().as_ref().unwrap().sounds.clip_saved);
         assert!(set(&Sounds { volume: 80, ..on }));
         let louder = MADE.lock().unwrap();
-        let wav = &louder.as_ref().unwrap().wavs[1];
-        assert!(loudest(&samples_of(wav)) > i32::from(i16::MAX) / 2);
+        let wav = &louder.as_ref().unwrap().wavs[0];
+        assert!(loudest(&samples_of(wav)) > before * 2);
     }
 
-    /// The sounds written as WAV files, for the user to listen to and for measuring:
-    /// `cargo test -p replay-recorder the_sounds_as_files -- --ignored`. Nothing is
+    /// The sounds to choose between, written as WAV files for the user to listen to:
+    /// `cargo test -p replay-recorder the_sounds_to_choose_from -- --ignored`. Nothing is
     /// played. They go to the folder `REPLAY_CUES` names, or `target\cues`.
     #[test]
     #[ignore = "writes WAV files for listening to"]
-    fn the_sounds_as_files() {
+    fn the_sounds_to_choose_from() {
+        /// A small bell: struck once and left to ring, its overtones out of tune with it
+        /// as a bell's are.
+        const fn bell(pitch: f32, ring: f32, level: f32) -> Note {
+            Note {
+                at: 0.,
+                pitch,
+                length: 0.48,
+                attack: 0.002,
+                ring,
+                fade: 0.24,
+                with: &[(2.76, 0.35, 0.06), (5.4, 0.2, 0.03), (8.93, 0.08, 0.015)],
+                level,
+            }
+        }
+        /// A tine of a thumb piano: plucked, warm, with a tick at its start.
+        const fn tine(at: f32, pitch: f32, length: f32, level: f32) -> Note {
+            Note {
+                at,
+                pitch,
+                length,
+                attack: 0.003,
+                ring: length * 0.28,
+                fade: length * 0.55,
+                with: &[(2., 0.15, 0.05), (3., 0.05, 0.03), (5.4, 0.3, 0.006)],
+                level,
+            }
+        }
+        // Bell: one strike each. A clip is two bells at once, a recording starting one
+        // bell left to ring, a recording ending a lower one with a hand on it.
+        const BELL_SAVED: &[Note] = &[bell(880., 0.13, 1.), bell(1320., 0.11, 0.5)];
+        const BELL_STARTED: &[Note] = &[bell(660., 0.16, 1.)];
+        const BELL_ENDED: &[Note] = &[Note {
+            at: 0.,
+            pitch: 495.,
+            length: 0.2,
+            attack: 0.002,
+            ring: 0.045,
+            fade: 0.1,
+            with: &[(2.76, 0.2, 0.012)],
+            level: 1.,
+        }];
+        // Wood: a thumb piano. A clip is two tines strummed as one, a recording starting
+        // the same tine twice, a recording ending one low tine.
+        const WOOD_SAVED: &[Note] = &[tine(0., 523.25, 0.36, 1.), tine(0.015, 659.26, 0.345, 0.7)];
+        const WOOD_STARTED: &[Note] = &[tine(0., 392., 0.3, 1.), tine(0.12, 392., 0.3, 0.6)];
+        const WOOD_ENDED: &[Note] = &[tine(0., 293.66, 0.42, 1.)];
+        let made = |notes: &'static [Note], level: f32| Sound { notes, level };
         let sounds = [
-            ("clip-saved", Cue::ClipSaved.sound()),
-            ("recording-started", Cue::RecordingStarted.sound()),
-            ("recording-ended", Cue::RecordingEnded.sound()),
+            // Bloom: the ones the recorder plays.
+            ("bloom-clip-saved", Cue::ClipSaved.sound()),
+            ("bloom-recording-started", Cue::RecordingStarted.sound()),
+            ("bloom-recording-ended", Cue::RecordingEnded.sound()),
+            // Each at the level that makes it about as loud as the recorder's own.
+            ("bell-clip-saved", made(BELL_SAVED, 0.7)),
+            ("bell-recording-started", made(BELL_STARTED, 0.65)),
+            ("bell-recording-ended", made(BELL_ENDED, 0.85)),
+            ("wood-clip-saved", made(WOOD_SAVED, 0.65)),
+            ("wood-recording-started", made(WOOD_STARTED, 0.8)),
+            ("wood-recording-ended", made(WOOD_ENDED, 1.)),
         ];
         let folder = std::env::var_os("REPLAY_CUES").map_or_else(
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..\\..\\target\\cues"),
