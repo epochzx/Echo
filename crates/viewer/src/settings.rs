@@ -50,10 +50,11 @@ const BOXES_BEFORE: usize = 1;
 /// The air over the page's first card at its top, where the scrollbar starts: the box
 /// for what is wrong's `pt_2`, then the `pt_4` over a warning or a section (`placed`).
 const TOP_AIR: f32 = 24.;
-/// A list that drops down: how wide its button is, how wide the list is (wider, so a
-/// sound device's long name still reads), and how tall it gets before it scrolls.
+/// A list that drops down: how wide its button is, how wide the list may grow past the
+/// button for a long line (a sound device's name), and how tall it gets before it
+/// scrolls. The list is as wide as its button unless a line needs more.
 const LIST_BUTTON_WIDTH: f32 = 240.;
-const LIST_WIDTH: f32 = 320.;
+const LIST_WIDTH_MOST: f32 = 420.;
 const LIST_HEIGHT: f32 = 320.;
 /// Windows' icon for a list that drops down.
 const CHEVRON_DOWN: &str = "\u{e70d}";
@@ -991,7 +992,8 @@ impl Settings {
                         .snap_to_window()
                         .child(
                             list_box(("choices", which as usize))
-                                .w(px(LIST_WIDTH))
+                                .min_w(px(LIST_BUTTON_WIDTH))
+                                .max_w(px(LIST_WIDTH_MOST))
                                 .max_h(px(LIST_HEIGHT))
                                 .overflow_y_scroll()
                                 .on_mouse_down_out(cx.listener(
