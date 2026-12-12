@@ -37,6 +37,9 @@ const TOOLBAR: f32 = 46.;
 const NARROWEST_CARD: f32 = 280.;
 /// Height of a card below its picture.
 const CAPTION: f32 = 62.;
+/// How round the top of a card's picture is: the card's own corner (`rounded_lg`, 8) less
+/// its border, since the card's rounding does not clip what is inside it.
+const PICTURE_CORNER: f32 = 7.;
 const HEADING: f32 = 44.;
 /// Decoded pictures kept ready. Each is about half a megabyte.
 const PICTURES_KEPT: usize = 96;
@@ -709,6 +712,7 @@ impl Gallery {
                     .relative()
                     .w_full()
                     .aspect_ratio(16. / 9.)
+                    .rounded_t(px(PICTURE_CORNER))
                     .bg(gpui::black())
                     .when(no_picture, |frame| {
                         frame.child(
@@ -728,6 +732,7 @@ impl Gallery {
                             img(picture)
                                 .absolute()
                                 .size_full()
+                                .rounded_t(px(PICTURE_CORNER))
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
