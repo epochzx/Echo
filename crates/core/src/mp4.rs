@@ -820,6 +820,18 @@ mod tests {
         assert_eq!(dated, then);
     }
 
+    /// Prints what a real file says of itself, for setting beside `ffprobe`'s word on its
+    /// length: `ECHO_TEST_CLIP=<clip> cargo test -p echo-core says_of_a_real_clip --
+    /// --ignored --nocapture`. Nothing is written.
+    #[test]
+    #[ignore = "reads the clip named by ECHO_TEST_CLIP"]
+    fn says_of_a_real_clip() {
+        let clip = std::path::PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("a clip"));
+        let about = about(&clip);
+        println!("{about:?}, {} bookmarks", bookmarks(&clip).len());
+        assert!(about.duration.is_some());
+    }
+
     /// Mutes a real clip and reads it back, to see that a clip as the recorder writes it
     /// takes the box: `ECHO_TEST_CLIP=<a copy of a clip> cargo test -p echo-core
     /// mutes_a_real_clip -- --ignored`. ⚠️ The file is written to: give it a copy.
