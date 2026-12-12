@@ -459,7 +459,7 @@ impl Settings {
         row(
             "Clip target",
             "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-             only clips your game",
+             only clips your game. Affects recording",
             div()
                 .flex()
                 .gap_2()
