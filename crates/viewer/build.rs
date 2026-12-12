@@ -1,6 +1,6 @@
-//! Puts the app's icon into the viewer's program file, where Windows and the window both
-//! look for it. The icon is compiled already (`assets/icon.res`, see `docs/viewer.md`), so
-//! nothing but the linker runs.
+//! Puts the app's icon and its name ("Replay", what Task Manager shows) into the viewer's
+//! program file, where Windows and the window both look for them. Both are compiled
+//! already (`assets/icon.res`, see `docs/viewer.md`), so nothing but the linker runs.
 //!
 //! Also bakes the SteamGridDB key of whoever builds the viewer into it, so that the
 //! program works for someone it is given to who has no key of their own.

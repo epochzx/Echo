@@ -1,1 +1,21 @@
 1 ICON "icon.ico"
+
+// The name Task Manager and the taskbar show for the program, from FileDescription.
+// Numbers stand in for winver.h's names, so rc needs no include path.
+1 VERSIONINFO
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Replay"
+      VALUE "ProductName", "Replay"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
