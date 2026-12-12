@@ -406,7 +406,7 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
-    use replay_core::config::{Audio, Capture, ClipTarget, PcAudio};
+    use replay_core::config::{Audio, Capture, ClipTarget, Codec, PcAudio};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
@@ -466,6 +466,28 @@ mod tests {
                 handles,
             )
         }
+    }
+
+    #[test]
+    #[ignore = "starts the GPU's encoder and gives it nothing"]
+    fn an_encoder_given_nothing_stops() {
+        enter_apartment();
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap() };
+        let settings = EncoderSettings {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate: 20_000_000,
+            codec: Codec::H265,
+        };
+        // What a recording does when it fails to start after its encoder has. Were the
+        // encoder to wait for a frame before it stopped, this would never return.
+        let gpu = Gpu::new().unwrap();
+        drop(Starting {
+            audio: None,
+            encoder: Some(Encoder::start(&gpu, settings, |_| {}).unwrap()),
+        });
+        assert_eq!(threads_named("encoder events"), 0);
     }
 
     /// How many of this process's threads carry this name.
