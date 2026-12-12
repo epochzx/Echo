@@ -16,10 +16,12 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, EmptyView, Entity, EventEmitter,
     ImageCache, ImageCacheError, ImageCacheItem, ImageSource, ListAlignment, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Resource,
-    Rgba, SharedString, Stateful, Task, Window, anchored, canvas, deferred, div, hash, img, list,
-    point, prelude::*, px,
+    Rgba, SharedString, Stateful, Task, Window, anchored, canvas, deferred, div, hash, img,
+    linear_color_stop, linear_gradient, list, point, prelude::*, px,
 };
 use jiff::civil::Date;
+use replay_core::config::Hotkeys;
+use replay_core::hotkey::Hotkey;
 use replay_core::library::{ClipFile, Library};
 use replay_core::mp4::About;
 
@@ -84,8 +86,31 @@ pub struct Gallery {
     menu: Option<(PathBuf, Point<Pixels>)>,
     /// Why the last thing asked of a clip's menu did not happen.
     problem: Option<SharedString>,
+    /// The session being recorded whole, which has a card until its file is a clip.
+    recording: Option<Recording>,
+    /// Where that card goes among the clips shown, when it is shown with them.
+    live: Option<Live>,
     reading_lengths: Option<Task<()>>,
     _pictures_made: Task<()>,
+}
+
+/// A session being recorded whole, as its card says it.
+#[derive(Clone)]
+pub struct Recording {
+    /// What its file is filed under: the game's title, or "Desktop".
+    pub game: String,
+    /// The game's logo, when there is a game and it has given one.
+    pub logo: Option<Arc<RenderImage>>,
+    /// The key that ends the recording, if one does.
+    pub stop: Option<Hotkey>,
+}
+
+/// Where the card of the session being recorded goes: it is the newest thing there is, so
+/// before the clips, or after them when the oldest come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Live {
+    First,
+    Last,
 }
 
 /// A run of the clips shown that share a heading: a day's, or all of them when they are
@@ -145,6 +170,9 @@ enum Row {
     Day(usize),
     /// The clips at these indexes, side by side.
     Clips(Range<usize>),
+    /// The clips at these indexes, which may be none, and the card of the session being
+    /// recorded before or after them.
+    Live(Range<usize>, Live),
 }
 
 enum Picture {
@@ -211,6 +239,8 @@ impl Gallery {
             drag: None,
             menu: None,
             problem: None,
+            recording: None,
+            live: None,
             reading_lengths: None,
             _pictures_made: pictures,
         };
@@ -226,6 +256,25 @@ impl Gallery {
             self.listed = false;
             self.refresh(cx);
         }
+    }
+
+    /// Shows a card for the session being recorded whole, or none once it has ended. Its
+    /// file is a clip from then on, so the folders are read again.
+    pub fn set_recording(&mut self, recording: Option<Recording>, cx: &mut Context<Self>) {
+        // A card put there to be looked at stays.
+        if crate::shown("recording") {
+            return;
+        }
+        let game = |recording: &Option<Recording>| recording.as_ref().map(|it| it.game.clone());
+        let another = game(&recording) != game(&self.recording);
+        self.recording = recording;
+        if another {
+            self.apply();
+            if self.recording.is_none() {
+                self.refresh(cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Reads the library's folders again, off the main thread, and shows what changed.
@@ -284,6 +333,13 @@ impl Gallery {
             self.choosing = Some(Choosing::Sort);
             self.sort = Sort::Largest;
         }
+        if crate::shown("recording") {
+            self.recording = Some(Recording {
+                game: "Test Game".to_owned(),
+                logo: None,
+                stop: Some(Hotkeys::default().record),
+            });
+        }
     }
 
     /// Works out the clips to show from all of them, the game asked for and the order.
@@ -295,8 +351,12 @@ impl Gallery {
             self.game = None;
         }
         self.clips = arranged(&self.all, self.game.as_deref(), self.sort);
+        self.live = self
+            .recording
+            .as_ref()
+            .and_then(|recording| live(&recording.game, self.game.as_deref(), self.sort));
         self.days = if self.sort.by_day() {
-            days(&self.clips, self.today)
+            days(&self.clips, self.today, self.live)
         } else {
             vec![Day {
                 label: "All clips".into(),
@@ -371,7 +431,7 @@ impl Gallery {
     /// Lays the clips out in rows again, for a new list of clips or a new width.
     fn arrange(&mut self) {
         let counts: Vec<usize> = self.days.iter().map(|day| day.clips).collect();
-        self.rows = rows(&counts, self.columns);
+        self.rows = rows(&counts, self.columns, self.live);
         // A height to assume for rows not built yet, so the scrollbar is the right size
         // from the start without building every row.
         self.list
@@ -462,22 +522,147 @@ impl Gallery {
     fn row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         match self.rows.get(index).cloned() {
             Some(Row::Day(day)) => self.heading(day, cx),
-            Some(Row::Clips(clips)) => {
-                let spare = self.columns.saturating_sub(clips.len());
-                let cards: Vec<AnyElement> = clips.map(|clip| self.card(clip, cx)).collect();
-                div()
-                    .w_full()
-                    .px(px(EDGE))
-                    .pb(px(GAP))
-                    .flex()
-                    .gap(px(GAP))
-                    .children(cards)
-                    // Empty places keep the cards of a short last row the same width.
-                    .children((0..spare).map(|_| div().flex_1().min_w_0()))
-                    .into_any_element()
-            }
+            Some(Row::Clips(clips)) => self.cards(clips, None, cx),
+            Some(Row::Live(clips, live)) => self.cards(clips, Some(live), cx),
             None => div().into_any_element(),
         }
+    }
+
+    /// A row of cards: these clips', and the card of the session being recorded before or
+    /// after them if it is in the row.
+    fn cards(
+        &mut self,
+        clips: Range<usize>,
+        live: Option<Live>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut cards: Vec<AnyElement> = clips.map(|clip| self.card(clip, cx)).collect();
+        match live {
+            Some(Live::First) => cards.insert(0, self.recording_card()),
+            Some(Live::Last) => cards.push(self.recording_card()),
+            None => {}
+        }
+        let spare = self.columns.saturating_sub(cards.len());
+        div()
+            .w_full()
+            .px(px(EDGE))
+            .pb(px(GAP))
+            .flex()
+            .gap(px(GAP))
+            .children(cards)
+            // Empty places keep the cards of a short last row the same width.
+            .children((0..spare).map(|_| div().flex_1().min_w_0()))
+            .into_any_element()
+    }
+
+    /// The card of the session being recorded whole. Where a clip's has its picture it
+    /// has the game's logo and name, and under them that it is being recorded. It opens
+    /// nothing and has no menu: there is no clip yet.
+    fn recording_card(&self) -> AnyElement {
+        let Some(recording) = self.recording.clone() else {
+            return div().flex_1().min_w_0().into_any_element();
+        };
+        let name: SharedString = recording.game.into();
+        let how_to_stop: SharedString = match recording.stop {
+            Some(key) => format!("Press {key} to stop recording").into(),
+            None => "No recording hotkey is set".into(),
+        };
+        div()
+            .id("recording")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::panel())
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .aspect_ratio(16. / 9.)
+                    .rounded_t(px(PICTURE_CORNER))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(gpui::black(), 0.),
+                        linear_color_stop(theme::recording_glow(), 1.),
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .px_4()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(recording.logo, |line, logo| {
+                                        line.child(
+                                            img(logo)
+                                                .flex_none()
+                                                .size(px(LIVE_LOGO))
+                                                .rounded(px(4.)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .text_color(theme::muted())
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(8.))
+                                            .rounded_full()
+                                            .bg(theme::recording()),
+                                    )
+                                    .child("Recording in progress"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(CAPTION))
+                    .px_3()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .truncate()
+                            .child(how_to_stop),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn heading(&self, day: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1095,6 +1280,23 @@ const CHEVRON_DOWN: &str = "\u{e70d}";
 const SCISSORS: &str = "\u{e8c6}";
 const TICK: &str = "\u{e73e}";
 
+/// The side of the game's logo on the card of a session being recorded. The logo is made
+/// 32 pixels a side, so this is sharp on a display scaled up by a third.
+const LIVE_LOGO: f32 = 24.;
+
+/// Where the card of a session being recorded for `game` goes among the clips shown, if
+/// it is shown with them: not among another game's.
+fn live(game: &str, narrowed_to: Option<&str>, sort: Sort) -> Option<Live> {
+    if narrowed_to.is_some_and(|only| only != game) {
+        return None;
+    }
+    Some(if sort == Sort::Oldest {
+        Live::Last
+    } else {
+        Live::First
+    })
+}
+
 /// How wide the select circle is on a card, and the smaller one beside a heading.
 const CARD_CIRCLE: f32 = 22.;
 const DAY_CIRCLE: f32 = 16.;
@@ -1223,7 +1425,8 @@ impl Render for Gallery {
         if !self.listed {
             return self.message("Looking for clips", String::new());
         }
-        if self.all.is_empty() {
+        // With nothing but a session being recorded, its card is what there is to show.
+        if self.all.is_empty() && self.live.is_none() {
             return self.message(
                 "No clips yet",
                 format!(
@@ -1322,8 +1525,10 @@ fn card_width(width: f32, columns: usize) -> f32 {
     ((width - 2. * EDGE - GAP * (columns as f32 - 1.)) / columns as f32).max(0.)
 }
 
-/// Groups clips, already in order of time, by the local day they were saved.
-fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
+/// Groups clips, already in order of time, by the local day they were saved. The card of
+/// a session being recorded goes under today's heading, which is there for it even on a
+/// day with no clip yet.
+fn days(clips: &[ClipFile], today: Date, live: Option<Live>) -> Vec<Day> {
     let mut days: Vec<(Date, usize)> = Vec::new();
     for clip in clips {
         let day = format::day_of(clip.saved);
@@ -1331,6 +1536,15 @@ fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
             Some((last, count)) if *last == day => *count += 1,
             _ => days.push((day, 1)),
         }
+    }
+    match live {
+        Some(Live::First) if days.first().is_none_or(|(day, _)| *day != today) => {
+            days.insert(0, (today, 0));
+        }
+        Some(Live::Last) if days.last().is_none_or(|(day, _)| *day != today) => {
+            days.push((today, 0));
+        }
+        _ => {}
     }
     let mut first = 0;
     days.into_iter()
@@ -1347,19 +1561,37 @@ fn days(clips: &[ClipFile], today: Date) -> Vec<Day> {
 }
 
 /// The rows of the gallery for days holding this many clips each: a heading, then that
-/// day's clips `columns` to a row.
-fn rows(days: &[usize], columns: usize) -> Vec<Row> {
+/// day's clips `columns` to a row. The card of a session being recorded takes a place
+/// among them: the first of the first day's, or the one after the last day's last.
+fn rows(days: &[usize], columns: usize, live: Option<Live>) -> Vec<Row> {
     let columns = columns.max(1);
     let mut rows = Vec::new();
     let mut first = 0;
     for (day, &clips) in days.iter().enumerate() {
         rows.push(Row::Day(day));
-        let end = first + clips;
-        while first < end {
-            let next = (first + columns).min(end);
-            rows.push(Row::Clips(first..next));
-            first = next;
+        // Which of the day's places is the card's, if one is.
+        let card = match live {
+            Some(Live::First) if day == 0 => Some(0),
+            Some(Live::Last) if day + 1 == days.len() => Some(clips),
+            _ => None,
+        };
+        let places = clips + usize::from(card.is_some());
+        let mut place = 0;
+        while place < places {
+            let next = (place + columns).min(places);
+            // The clips in these places: every place but the card's, counted from the
+            // day's first clip, which the card pushes one place on when it is before it.
+            let here = card.filter(|card| (place..next).contains(card));
+            let pushed = usize::from(card.is_some_and(|card| card < place));
+            let from = first + place - pushed;
+            let shown = from..from + (next - place) - usize::from(here.is_some());
+            rows.push(match (here, live) {
+                (Some(_), Some(live)) => Row::Live(shown, live),
+                _ => Row::Clips(shown),
+            });
+            place = next;
         }
+        first += clips;
     }
     rows
 }
@@ -1523,7 +1755,7 @@ mod tests {
     #[test]
     fn each_day_gets_a_heading_and_full_rows() {
         assert_eq!(
-            rows(&[5, 1], 2),
+            rows(&[5, 1], 2, None),
             vec![
                 Row::Day(0),
                 Row::Clips(0..2),
@@ -1533,11 +1765,118 @@ mod tests {
                 Row::Clips(5..6),
             ]
         );
-        assert_eq!(rows(&[], 4), vec![]);
+        assert_eq!(rows(&[], 4, None), vec![]);
         assert_eq!(
-            rows(&[2], 0),
+            rows(&[2], 0, None),
             vec![Row::Day(0), Row::Clips(0..1), Row::Clips(1..2)]
         );
+    }
+
+    #[test]
+    fn the_card_of_a_session_being_recorded_takes_a_place_among_the_clips() {
+        // Before the first day's clips, each of which moves one place on.
+        assert_eq!(
+            rows(&[5, 1], 2, Some(Live::First)),
+            vec![
+                Row::Day(0),
+                Row::Live(0..1, Live::First),
+                Row::Clips(1..3),
+                Row::Clips(3..5),
+                Row::Day(1),
+                Row::Clips(5..6),
+            ]
+        );
+        // After the last day's: in its last row if there is room, in a row of its own if
+        // not.
+        assert_eq!(
+            rows(&[2, 3], 2, Some(Live::Last)),
+            vec![
+                Row::Day(0),
+                Row::Clips(0..2),
+                Row::Day(1),
+                Row::Clips(2..4),
+                Row::Live(4..5, Live::Last),
+            ]
+        );
+        assert_eq!(
+            rows(&[2], 2, Some(Live::Last)),
+            vec![Row::Day(0), Row::Clips(0..2), Row::Live(2..2, Live::Last)]
+        );
+        // Alone under a heading with no clips, and alone in every row of a narrow window.
+        assert_eq!(
+            rows(&[0, 3], 3, Some(Live::First)),
+            vec![
+                Row::Day(0),
+                Row::Live(0..0, Live::First),
+                Row::Day(1),
+                Row::Clips(0..3)
+            ]
+        );
+        assert_eq!(
+            rows(&[2], 1, Some(Live::First)),
+            vec![
+                Row::Day(0),
+                Row::Live(0..0, Live::First),
+                Row::Clips(0..1),
+                Row::Clips(1..2)
+            ]
+        );
+        // Every clip is still in exactly one row, whatever the width.
+        for columns in 1..6 {
+            for live in [None, Some(Live::First), Some(Live::Last)] {
+                let shown: Vec<usize> = rows(&[4, 0, 7], columns, live)
+                    .into_iter()
+                    .flat_map(|row| match row {
+                        Row::Clips(clips) | Row::Live(clips, _) => clips,
+                        Row::Day(_) => 0..0,
+                    })
+                    .collect();
+                assert_eq!(shown, (0..11).collect::<Vec<_>>(), "{columns} {live:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_card_goes_with_the_newest_clips_and_not_among_another_games() {
+        assert_eq!(live("Alpha", None, Sort::Newest), Some(Live::First));
+        assert_eq!(live("Alpha", None, Sort::Largest), Some(Live::First));
+        assert_eq!(live("Alpha", None, Sort::Oldest), Some(Live::Last));
+        assert_eq!(
+            live("Alpha", Some("Alpha"), Sort::Newest),
+            Some(Live::First)
+        );
+        assert_eq!(live("Alpha", Some("Beta"), Sort::Newest), None);
+    }
+
+    #[test]
+    fn todays_heading_is_there_for_a_session_being_recorded() {
+        let today = format::day_of(SystemTime::now());
+        let old = ClipFile {
+            path: PathBuf::from("old.mp4"),
+            game: "Alpha".to_owned(),
+            size: 1,
+            saved: SystemTime::now() - Duration::from_secs(40 * 86_400),
+        };
+        let named = |days: &[Day]| -> Vec<(String, usize, usize)> {
+            days.iter()
+                .map(|day| (day.label.to_string(), day.first, day.clips))
+                .collect()
+        };
+        // With no clip at all, and with none today: before the others, or after them.
+        assert_eq!(
+            named(&days(&[], today, Some(Live::First))),
+            [("Today".to_owned(), 0, 0)]
+        );
+        let clips = [old];
+        let first = named(&days(&clips, today, Some(Live::First)));
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], ("Today".to_owned(), 0, 0));
+        assert_eq!((first[1].1, first[1].2), (0, 1));
+        let last = named(&days(&clips, today, Some(Live::Last)));
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[1], ("Today".to_owned(), 1, 0));
+        // Nothing is added without one.
+        assert_eq!(days(&clips, today, None).len(), 1);
     }
 
     #[test]
@@ -1555,7 +1894,7 @@ mod tests {
             at(2, "Alpha"),
             at(40 * 86_400, "Gamma"),
         ];
-        let days = days(&clips, today);
+        let days = days(&clips, today, None);
         // The first three may straddle midnight; together they are still three clips.
         assert_eq!(days.iter().map(|day| day.clips).sum::<usize>(), 4);
         assert_eq!(days.last().unwrap().clips, 1);

@@ -15,7 +15,7 @@ use replay_core::control::Status;
 use replay_core::library::{ClipFile, Library};
 use replay_core::mp4::Muted;
 
-use crate::gallery::{Gallery, Open};
+use crate::gallery::{Gallery, Open, Recording};
 use crate::player::Player;
 use crate::settings::{Saved, Settings, hotkey_cap};
 use crate::widgets::{icon, icon_by_words};
@@ -128,6 +128,7 @@ impl Viewer {
         };
         viewer.find_logo(cx);
         viewer.find_art(cx);
+        viewer.show_recording(cx);
         if let Some(clip) = played {
             viewer.play(clip, window, cx);
         }
@@ -180,6 +181,7 @@ impl Viewer {
             self.recorder = seen;
             self.find_logo(cx);
             self.find_art(cx);
+            self.show_recording(cx);
             cx.notify();
         }
         // The list of open games goes when there is no longer a choice to make.
@@ -214,10 +216,25 @@ impl Viewer {
                 let logo = cx.background_spawn(async move { logo::from(&from) }).await;
                 let _ = this.update(cx, |this, cx| {
                     this.logo = logo.map(Arc::new);
+                    this.show_recording(cx);
                     cx.notify();
                 });
             })
         };
+    }
+
+    /// Has the gallery show a card for the session being recorded whole, with the logo as
+    /// it now is, or none. Called whenever the recorder says something else and whenever
+    /// the logo is another, so the gallery never draws one that was dropped here.
+    fn show_recording(&mut self, cx: &mut Context<Self>) {
+        let status = self.recorder.as_ref().and_then(Option::as_ref);
+        let recording = format::recorded(status).map(|(game, stop)| Recording {
+            game: game.to_owned(),
+            logo: self.logo.clone(),
+            stop,
+        });
+        self.gallery
+            .update(cx, |gallery, cx| gallery.set_recording(recording, cx));
     }
 
     /// Has the art behind the game's name be that of the game the recorder now names, made

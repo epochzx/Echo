@@ -4,8 +4,9 @@ use std::time::{Duration, SystemTime};
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use replay_core::config::{Capture, ClipTarget, PcAudio};
+use replay_core::config::{Capture, ClipTarget, Hotkeys, PcAudio};
 use replay_core::control::{OpenGame, Status};
+use replay_core::hotkey::Hotkey;
 
 /// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
 pub fn size(bytes: u64) -> String {
@@ -101,11 +102,23 @@ pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
     }
 }
 
-/// The files the logo before the game's name is taken from, the best first. None unless
-/// the top bar names a game.
+/// The session being recorded whole, as its card among the clips says it: what its file
+/// is filed under, which is the game's title or "Desktop", and the key that ends it. No
+/// key does while the record key is the clip key too.
+pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
+    let status = status.filter(|status| status.session && !status.app.is_empty())?;
+    let Hotkeys { clip, record } = status.config.hotkeys;
+    Some((&status.app, (record != clip).then_some(record)))
+}
+
+/// The files the game's logo is taken from, the best first. None unless the top bar
+/// names a game or the session is being recorded whole, which the card for it shows the
+/// logo on; and none then with no game open.
 pub fn logo(status: Option<&Status>) -> &[String] {
     match status {
-        Some(status) if clipping(Some(status)).1.is_some() => &status.logo,
+        Some(status) if clipping(Some(status)).1.is_some() || recorded(Some(status)).is_some() => {
+            &status.logo
+        }
         _ => &[],
     }
 }
@@ -302,6 +315,31 @@ mod tests {
         // Nothing is recorded with nothing to record, whatever an old note says.
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
+
+        // The card among the clips names what the file is filed under and the key that
+        // ends it, and has the game's logo even where the top bar names no game.
+        let key = Some(game.config.hotkeys.record);
+        assert_eq!(recorded(Some(&game)), Some(("Battlefield 6", key)));
+        assert_eq!(recorded(Some(&screen)), Some(("Battlefield 6", key)));
+        assert_eq!(logo(Some(&screen)), ["C:\\Games\\bf6.exe"]);
+        assert_eq!(recorded(Some(&desktop)), Some(("Desktop", key)));
+        // With no game open the recorder names no logo, and the card has none.
+        let no_game = Status {
+            logo: Vec::new(),
+            ..desktop.clone()
+        };
+        assert!(logo(Some(&no_game)).is_empty());
+        // No card with nothing recorded whole, and no key that is the clip key too.
+        assert_eq!(recorded(None), None);
+        assert_eq!(recorded(Some(&idle)), None);
+        let clipped = Status {
+            session: false,
+            ..game.clone()
+        };
+        assert_eq!(recorded(Some(&clipped)), None);
+        let mut one_key = game.clone();
+        one_key.config.hotkeys.record = one_key.config.hotkeys.clip;
+        assert_eq!(recorded(Some(&one_key)), Some(("Battlefield 6", None)));
     }
 
     #[test]
