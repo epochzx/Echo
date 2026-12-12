@@ -94,13 +94,32 @@ fn picture(named: [u8; 4]) -> Option<Picture> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Encoder {
     /// NVIDIA's encoder on the graphics card: quick, and no work for the processor.
-    Graphics,
+    Nvidia,
+    /// AMD's, the same for its cards. ⚠️ Never run: there is no AMD card here.
+    Amd,
+    /// Intel's, on its cards and on the graphics built into its processors. ⚠️ Never run:
+    /// there is no Intel graphics here.
+    Intel,
     /// The processor: slower, on any PC.
     Processor,
 }
 
-/// The encoders tried, in order: the next is tried when one fails.
-const ENCODERS: [Encoder; 2] = [Encoder::Graphics, Encoder::Processor];
+/// The encoders tried, in order: the next is tried when one fails. One for a card the PC
+/// does not have fails as ffmpeg starts.
+const ENCODERS: [Encoder; 4] = [
+    Encoder::Nvidia,
+    Encoder::Amd,
+    Encoder::Intel,
+    Encoder::Processor,
+];
+
+#[cfg(test)]
+impl Encoder {
+    /// Whether it is a graphics card's.
+    fn on_the_card(self) -> bool {
+        self != Encoder::Processor
+    }
+}
 
 /// What is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,7 +391,7 @@ fn rate(size: u64, length: Duration) -> u64 {
     (size as f64 * 8. / 1000. / length.as_secs_f64().max(0.001)) as u64
 }
 
-/// The most the graphics card's encoder may spend on a second, in kbit: what the level
+/// The most NVIDIA's encoder may spend on a second, in kbit: what the level
 /// the clip's own file names allows (`mp4::Level`), so the compressed clip is no higher a
 /// level and plays wherever the clip did. A clip that runs above its own level is given
 /// its own rate, and one that names no level its own rate twice over.
@@ -476,12 +495,19 @@ fn arguments(
             "-fps_mode",
             "passthrough",
             "-pix_fmt",
-            "yuv420p",
+            // The same picture, its colours laid out as Intel's encoder takes them.
+            match with {
+                Encoder::Intel => "nv12",
+                _ => "yuv420p",
+            },
             // A keyframe every second, as the recorder writes them: a cut starts on one,
             // and the pictures along the trim bar are each one frame's work.
             "-force_key_frames",
             "expr:gte(t,n_forced*1)",
-            "-forced-idr",
+            match with {
+                Encoder::Amd | Encoder::Intel => "-forced_idr",
+                Encoder::Nvidia | Encoder::Processor => "-forced-idr",
+            },
             "1",
             // No frame predicted from a later one, as the recorder writes none: a cut
             // copies frames in the order they are shown, and Windows' reader times a
@@ -491,14 +517,19 @@ fn arguments(
         ],
     );
     say(&mut all, &encoder(kind, with));
-    if with == Encoder::Graphics {
+    if with == Encoder::Nvidia {
         // ⚠️ With no ceiling named it keeps to one of its own, about 20 Mbit/s on a 1440p
         // clip, and the busy seconds of a clip come out crushed whatever the level. A
         // ceiling far above the clip's own level has the file say a higher level.
+        // AMD's and Intel's are not named one: it would take them off a fixed quality.
         let most = format!("{ceiling}k");
         say(&mut all, &["-maxrate", &most, "-bufsize", &most]);
     }
     say(&mut all, &[level_word(with), level]);
+    if with == Encoder::Amd {
+        // Its level is said for keyframes and for the frames between alike.
+        say(&mut all, &["-qp_p", level]);
+    }
     if kind == Picture::H265 {
         // The name Windows and Apple's players know H.265 in an MP4 by.
         say(&mut all, &["-tag:v", "hvc1"]);
@@ -521,7 +552,33 @@ fn encoder(kind: Picture, with: Encoder) -> Vec<&'static str> {
             "log-level=error",
         ],
         (Encoder::Processor, Picture::H264) => vec!["-c:v", "libx264", "-preset", "medium"],
-        (Encoder::Graphics, _) => vec![
+        (Encoder::Amd, _) => vec![
+            "-c:v",
+            match kind {
+                Picture::H265 => "hevc_amf",
+                Picture::H264 => "h264_amf",
+            },
+            // Its most careful setting, at a fixed level of quality for every frame: the
+            // way its own quality-led rate control counts its level is not known here.
+            "-usage",
+            "transcoding",
+            "-quality",
+            "quality",
+            "-rc",
+            "cqp",
+        ],
+        (Encoder::Intel, _) => vec![
+            "-c:v",
+            match kind {
+                Picture::H265 => "hevc_qsv",
+                Picture::H264 => "h264_qsv",
+            },
+            // Its slowest, most careful setting. A level with no rate named aims at a
+            // quality, not a size.
+            "-preset",
+            "veryslow",
+        ],
+        (Encoder::Nvidia, _) => vec![
             "-c:v",
             match kind {
                 Picture::H265 => "hevc_nvenc",
@@ -551,7 +608,9 @@ fn encoder(kind: Picture, with: Encoder) -> Vec<&'static str> {
 /// The word an encoder takes its level of quality by.
 fn level_word(with: Encoder) -> &'static str {
     match with {
-        Encoder::Graphics => "-cq",
+        Encoder::Nvidia => "-cq",
+        Encoder::Amd => "-qp_i",
+        Encoder::Intel => "-global_quality",
         Encoder::Processor => "-crf",
     }
 }
@@ -561,12 +620,13 @@ fn level_word(with: Encoder) -> &'static str {
 /// are in `docs/viewer.md`, Compressing): Same is the highest level whose worst frames
 /// still score within a few points of the clip's own, and each step after it is about
 /// half the size again. ⚠️ The H.264 ones are not measured: no clip here is H.264, and
-/// they are the H.265 ones, or x264's usual equals of them.
+/// they are the H.265 ones, or x264's usual equals of them. ⚠️ Nor are AMD's and Intel's:
+/// they are NVIDIA's, on scales that run the same way.
 fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     match (with, kind, quality) {
-        (Encoder::Graphics, _, Quality::Same) => "24",
-        (Encoder::Graphics, _, Quality::Smaller) => "28",
-        (Encoder::Graphics, _, Quality::Smallest) => "33",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "24",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smaller) => "28",
+        (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Smallest) => "33",
         (Encoder::Processor, Picture::H265, Quality::Same) => "20",
         (Encoder::Processor, Picture::H265, Quality::Smaller) => "24",
         (Encoder::Processor, Picture::H265, Quality::Smallest) => "29",
@@ -799,9 +859,31 @@ mod tests {
                         "{told:?}"
                     );
                     let encoder = after(&told, "-c:v").unwrap();
-                    assert_eq!(encoder.contains("nvenc"), with == Encoder::Graphics);
-                    // The graphics card's encoder is named a ceiling, or keeps a low one.
-                    let most = (with == Encoder::Graphics).then_some("100000k");
+                    let maker = match with {
+                        Encoder::Nvidia => "nvenc",
+                        Encoder::Amd => "amf",
+                        Encoder::Intel => "qsv",
+                        Encoder::Processor => "lib",
+                    };
+                    assert!(encoder.contains(maker), "{encoder} for {with:?}");
+                    // Each takes its keyframes whole by its own name for it, and the
+                    // picture laid out as it can take it.
+                    let whole = match with {
+                        Encoder::Amd | Encoder::Intel => "-forced_idr",
+                        _ => "-forced-idr",
+                    };
+                    assert_eq!(after(&told, whole), Some("1"));
+                    let layout = if with == Encoder::Intel {
+                        "nv12"
+                    } else {
+                        "yuv420p"
+                    };
+                    assert_eq!(after(&told, "-pix_fmt"), Some(layout));
+                    // AMD's is told its level for the frames between keyframes too.
+                    let between = (with == Encoder::Amd).then(|| after(&told, "-qp_i").unwrap());
+                    assert_eq!(after(&told, "-qp_p"), between);
+                    // NVIDIA's encoder is named a ceiling, or keeps a low one.
+                    let most = (with == Encoder::Nvidia).then_some("100000k");
                     assert_eq!(after(&told, "-maxrate"), most);
                     assert_eq!(after(&told, "-bufsize"), most);
                     assert_eq!(
@@ -861,7 +943,7 @@ mod tests {
             &[2, 7],
             Path::new(r"C:\Temp\sample.mp4"),
             Picture::H265,
-            Encoder::Graphics,
+            Encoder::Nvidia,
             "24",
             100_000,
         )
@@ -1075,13 +1157,17 @@ mod tests {
             assert_eq!(holds.sounds, 3);
             assert_eq!(holds.picture.and_then(picture), Some(kind));
 
-            // Each encoder by itself, at each quality: smaller the lower the quality.
-            for with in ENCODERS {
+            // Each encoder by itself, at each quality: smaller the lower the quality. One
+            // for a card this PC does not have fails at once, writing nothing, which is
+            // what hands over to the next; the processor's and one card's have to work.
+            let mut cards = 0;
+            'encoders: for with in ENCODERS {
                 let mut sizes = Vec::new();
                 for quality in QUALITIES {
                     let into = folder.join(format!("{kind:?}-{with:?}-{quality:?}.mp4"));
                     let mut heard = Vec::new();
-                    run(
+                    let began = std::time::Instant::now();
+                    let ran = run(
                         &program,
                         &arguments(
                             &clip,
@@ -1095,8 +1181,23 @@ mod tests {
                         length,
                         &Stop::default(),
                         &mut |done| heard.push(done),
-                    )
-                    .unwrap_or_else(|e| panic!("{kind:?} {with:?} {quality:?}: {e}"));
+                    );
+                    match ran {
+                        Err(Failed::Problem(problem)) if with.on_the_card() => {
+                            println!(
+                                "{kind:?} {with:?}: not on this PC, failed in {:.2} s: {problem}",
+                                began.elapsed().as_secs_f64()
+                            );
+                            assert!(began.elapsed() < Duration::from_secs(10));
+                            // ffmpeg leaves the file it opened empty; the next encoder
+                            // writes over it.
+                            let left = fs::metadata(&into).map_or(0, |file| file.len());
+                            assert_eq!(left, 0, "{with:?} wrote into {}", into.display());
+                            let _ = fs::remove_file(&into);
+                            continue 'encoders;
+                        }
+                        ran => ran.unwrap_or_else(|e| panic!("{kind:?} {with:?} {quality:?}: {e}")),
+                    }
                     let is = checked(&into, holds, length, was).unwrap();
                     assert!(heard.is_sorted(), "{heard:?}");
                     assert!(heard.last().is_some_and(|&last| last > 0.9), "{heard:?}");
@@ -1104,7 +1205,9 @@ mod tests {
                 }
                 println!("{kind:?} {with:?}: {was} bytes to {sizes:?}");
                 assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
+                cards += usize::from(with.on_the_card());
             }
+            assert!(cards > 0, "no graphics card's encoder worked");
 
             // As a new clip: the pattern stays, and the copy carries what it carried.
             let asked = Asked {
@@ -1291,7 +1394,7 @@ mod tests {
         // The top of the scale: a picture is not given 100 even against itself.
         println!("the clip against itself: {}", score(&clip));
         let sweeps: [(Encoder, &[&str]); 2] = [
-            (Encoder::Graphics, &["22", "24", "26", "28", "30", "33"]),
+            (Encoder::Nvidia, &["22", "24", "26", "28", "30", "33"]),
             (Encoder::Processor, &["18", "20", "22", "24", "26", "29"]),
         ];
         for (with, levels) in sweeps {
