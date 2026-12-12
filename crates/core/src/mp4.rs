@@ -96,8 +96,23 @@ pub struct Streams {
     /// The four letters the file names its picture's compression by (`hvc1`, `avc1`).
     /// `None` for a file with no picture.
     pub picture: Option<[u8; 4]>,
+    /// What the file says its picture asks of a player, where it says.
+    pub level: Option<Level>,
     /// How many sound tracks it has.
     pub sounds: usize,
+    /// How many bytes of the file its sound tracks' frames are, all told.
+    pub sound_bytes: u64,
+}
+
+/// How much a file says its picture asks of whatever plays it. A player that cannot
+/// manage a level may refuse the file by this alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    /// The level as the file writes it: thirty to a whole level in H.265 (150 is 5.0),
+    /// ten in H.264 (51 is 5.1).
+    pub number: u8,
+    /// H.265's high tier, which lets a level carry several times the rate.
+    pub high_tier: bool,
 }
 
 /// What the file at `path` holds. `None` if it is not an MP4 that says so.
@@ -253,9 +268,15 @@ fn streams_of(moov: &[u8]) -> Streams {
                 .next()
                 .and_then(|handler| media[handler].get(8..12));
             match holds {
-                Some(b"soun") => streams.sounds += 1,
+                Some(b"soun") => {
+                    streams.sounds += 1;
+                    streams.sound_bytes += frames_bytes(media).unwrap_or(0);
+                }
                 Some(b"vide") if streams.picture.is_none() => {
-                    streams.picture = compression(media);
+                    if let Some((named, level)) = compression(media) {
+                        streams.picture = Some(named);
+                        streams.level = level;
+                    }
                 }
                 _ => {}
             }
@@ -264,13 +285,60 @@ fn streams_of(moov: &[u8]) -> Streams {
     streams
 }
 
-/// The name a track's frames are described under, from the contents of its `mdia` box.
-fn compression(media: &[u8]) -> Option<[u8; 4]> {
+/// The name a track's frames are described under and the level they are said to be,
+/// from the contents of its `mdia` box.
+fn compression(media: &[u8]) -> Option<([u8; 4], Option<Level>)> {
     let information = &media[boxes(media, b"minf").next()?];
     let table = &information[boxes(information, b"stbl").next()?];
     let described = &table[boxes(table, b"stsd").next()?];
     // Version and flags, how many descriptions, then the first one's size and its name.
-    described.get(12..16)?.try_into().ok()
+    let named = described.get(12..16)?.try_into().ok()?;
+    // A picture's description goes on for 78 bytes (its size on screen and the like),
+    // and the decoder's own settings follow in a box of their own.
+    let level = described.get(16 + 78..).and_then(level_in);
+    Some((named, level))
+}
+
+/// How many bytes a track's frames are, all told, from the contents of its `mdia` box:
+/// the table of their sizes (`stsz`), added up.
+fn frames_bytes(media: &[u8]) -> Option<u64> {
+    let information = &media[boxes(media, b"minf").next()?];
+    let table = &information[boxes(information, b"stbl").next()?];
+    let sizes = &table[boxes(table, b"stsz").next()?];
+    let number = |at: usize| {
+        let bytes = sizes.get(at..at + 4)?.try_into().ok()?;
+        Some(u64::from(u32::from_be_bytes(bytes)))
+    };
+    // Version and flags, one size for every frame or none, then how many frames.
+    let (each, count) = (number(4)?, number(8)?);
+    if each != 0 {
+        return Some(each * count);
+    }
+    let (listed, _) = sizes.get(12..)?.as_chunks::<4>();
+    Some(
+        listed
+            .iter()
+            .take(count as usize)
+            .map(|size| u64::from(u32::from_be_bytes(*size)))
+            .sum(),
+    )
+}
+
+/// The level among a decoder's settings: H.265's are in `hvcC`, H.264's in `avcC`.
+fn level_in(settings: &[u8]) -> Option<Level> {
+    if let Some(h265) = boxes(settings, b"hvcC").next() {
+        let h265 = &settings[h265];
+        // The tier is one bit of the second byte; the level is the thirteenth.
+        return Some(Level {
+            number: *h265.get(12)?,
+            high_tier: h265.get(1)? & 0x20 != 0,
+        });
+    }
+    let h264 = &settings[boxes(settings, b"avcC").next()?];
+    Some(Level {
+        number: *h264.get(3)?,
+        high_tier: false,
+    })
 }
 
 fn mute_in(file: &mut (impl Read + Write + Seek), length: u64, muted: Muted) -> io::Result<()> {
@@ -495,16 +563,81 @@ mod tests {
         assert!(both.compressed && both.trimmed);
     }
 
-    /// A track holding `holds` (`vide`, `soun`) whose frames are described as `named`.
-    fn track(holds: &[u8; 4], named: &[u8; 4]) -> Vec<u8> {
+    /// A track holding `holds` (`vide`, `soun`) whose frames are described as `named`,
+    /// with `settings` after a picture's description: the decoder's own box.
+    fn track_with(holds: &[u8; 4], named: &[u8; 4], settings: &[u8]) -> Vec<u8> {
         let mut handler = vec![0; 8];
         handler.extend_from_slice(holds);
         let mut described = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16];
         described.extend_from_slice(named);
-        described.extend_from_slice(&[0; 8]);
-        let table = boxed(b"stbl", &boxed(b"stsd", &described));
+        described.extend_from_slice(&[0; 78]);
+        described.extend_from_slice(settings);
+        // Three frames, of 100, 200 and 300 bytes.
+        let sizes = [
+            [0u8; 8].as_slice(),
+            &3u32.to_be_bytes(),
+            &100u32.to_be_bytes(),
+            &200u32.to_be_bytes(),
+            &300u32.to_be_bytes(),
+        ]
+        .concat();
+        let table = boxed(
+            b"stbl",
+            &[boxed(b"stsd", &described), boxed(b"stsz", &sizes)].concat(),
+        );
         let media = [boxed(b"hdlr", &handler), boxed(b"minf", &table)].concat();
         boxed(b"trak", &boxed(b"mdia", &media))
+    }
+
+    fn track(holds: &[u8; 4], named: &[u8; 4]) -> Vec<u8> {
+        track_with(holds, named, &[])
+    }
+
+    /// A clip whose one track is a picture described as `named`, with these settings.
+    fn level_of(named: &[u8; 4], settings: &[u8]) -> Option<Level> {
+        let mut file = boxed(b"ftyp", b"isom");
+        let moov = [old_header(600), track_with(b"vide", named, settings)].concat();
+        file.extend(boxed(b"moov", &moov));
+        let length = file.len() as u64;
+        let streams = streams_in(&mut Cursor::new(file), length).unwrap();
+        assert_eq!(streams.picture, Some(*named));
+        streams.level
+    }
+
+    #[test]
+    fn a_clip_says_what_level_its_picture_is() {
+        // H.265: the tier is a bit of the second byte, the level the thirteenth.
+        let mut h265 = [0u8; 23];
+        (h265[0], h265[1], h265[12]) = (1, 0x21, 150);
+        assert_eq!(
+            level_of(b"hvc1", &boxed(b"hvcC", &h265)),
+            Some(Level {
+                number: 150,
+                high_tier: true,
+            })
+        );
+        h265[1] = 0x01;
+        // Other boxes may come before the decoder's.
+        let after = [boxed(b"colr", &[0; 11]), boxed(b"hvcC", &h265)].concat();
+        assert_eq!(
+            level_of(b"hvc1", &after),
+            Some(Level {
+                number: 150,
+                high_tier: false,
+            })
+        );
+        // H.264: the fourth byte, and it has no tiers.
+        assert_eq!(
+            level_of(b"avc1", &boxed(b"avcC", &[1, 100, 0, 51, 0xff])),
+            Some(Level {
+                number: 51,
+                high_tier: false,
+            })
+        );
+        // No settings, or settings cut short, say nothing.
+        assert_eq!(level_of(b"hvc1", &[]), None);
+        assert_eq!(level_of(b"hvc1", &boxed(b"hvcC", &[1, 0x21])), None);
+        assert_eq!(level_of(b"avc1", &boxed(b"avcC", &[1, 100])), None);
     }
 
     #[test]
@@ -523,9 +656,12 @@ mod tests {
         let length = file.len() as u64;
         assert_eq!(
             streams_in(&mut Cursor::new(file), length),
+            // The sound's frames are counted, the picture's are not.
             Some(Streams {
                 picture: Some(*b"hvc1"),
+                level: None,
                 sounds: 3,
+                sound_bytes: 1800,
             })
         );
         // A file with no tracks holds nothing; one that is no MP4 does not say.
