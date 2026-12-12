@@ -226,12 +226,16 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
         seek(&reader, from)?;
 
         let writer = writer(into)?;
-        let mut outputs = Vec::with_capacity(tracks.len());
-        for kind in &tracks {
+        // The reader lists a file's tracks last first, and the writer lays the sound tracks
+        // down in the order they are added. Added as listed, a cut's sound came out the
+        // other way round: the microphone first, which is then the one that plays. So
+        // they are added in the file's order.
+        let mut outputs = vec![0; tracks.len()];
+        for (track, kind) in tracks.iter().enumerate().rev() {
             let output = writer.AddStream(kind)?;
             // Input type equal to the stream type means "already encoded, copy it".
             writer.SetInputMediaType(output, kind, None)?;
-            outputs.push(output);
+            outputs[track] = output;
         }
         writer.BeginWriting()?;
 
