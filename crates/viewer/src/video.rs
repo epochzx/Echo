@@ -236,30 +236,39 @@ impl Video {
         }
     }
 
-    /// Switches on the first sound track alone, once the clip is loaded. ⚠️ Left to itself
-    /// the engine does not go by which track the file marks to play: of three alike it
-    /// took the last, which in a clip of ours is the microphone by itself.
-    pub fn play_first_sound_track(&self) {
+    /// Switches on one sound track alone, counted among the sound tracks from 0, once the
+    /// clip is loaded. ⚠️ Left to itself the engine does not go by which track the file
+    /// marks to play: of three alike it took the last, which in a clip of ours is the
+    /// microphone by itself.
+    pub fn play_sound_track(&self, wanted: usize) {
         let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() else {
             return;
         };
-        let (mut first, mut changed) = (true, false);
+        let (mut seen, mut changed) = (0, false);
         for (track, (sound, on)) in self.tracks().into_iter().enumerate() {
             if !sound {
                 continue;
             }
-            if on != first {
+            let this = seen == wanted;
+            seen += 1;
+            if on != this {
                 unsafe {
-                    let _ = engine.SetStreamSelection(track as u32, first);
+                    let _ = engine.SetStreamSelection(track as u32, this);
                 }
                 changed = true;
             }
-            first = false;
         }
         if changed {
             unsafe {
                 let _ = engine.ApplyStreamSelections();
             }
+        }
+    }
+
+    /// Plays with no sound, or with it again.
+    pub fn mute(&self, muted: bool) {
+        unsafe {
+            let _ = self.engine.SetMuted(muted);
         }
     }
 
@@ -329,5 +338,101 @@ unsafe fn picture_window(parent: HWND) -> Result<HWND> {
             Some(program.into()),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use futures::channel::mpsc;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+    use super::*;
+
+    /// Changes which sound track plays while a clip plays, and prints what the engine
+    /// does about it: where play is, what it reports and which tracks are on.
+    /// `REPLAY_TEST_CLIP=<silent clip with three sound tracks> cargo test -p replay-viewer
+    /// changing_the_sound_track -- --ignored --nocapture`. Nothing shows and nothing is
+    /// heard: the picture's window hangs off no window on screen, and the engine is muted.
+    #[test]
+    #[ignore = "needs a silent clip named by REPLAY_TEST_CLIP"]
+    fn changing_the_sound_track_leaves_play_where_it_was() {
+        let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("REPLAY_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (events, mut happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, events).unwrap();
+        // Everything the engine reports in the next while, and whether `wanted` was in it.
+        let mut wait = |wanted: Option<Happened>, at_most: Duration| {
+            let (since, mut seen) = (Instant::now(), Vec::new());
+            while since.elapsed() < at_most {
+                match happened.try_recv() {
+                    Ok(event) => {
+                        seen.push(event);
+                        if Some(event) == wanted {
+                            break;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            seen
+        };
+        let sound_on = |video: &Video| -> Vec<bool> {
+            let sound = video.tracks().into_iter().filter(|(sound, _)| *sound);
+            sound.map(|(_, on)| on).collect()
+        };
+
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        println!("as loaded: {:?}", sound_on(&video));
+        video.play_sound_track(0);
+        assert_eq!(sound_on(&video), [true, false, false]);
+        video.play();
+        wait(None, Duration::from_secs(1));
+        // What 1.5 s of play left alone moves by, to hold the changes against.
+        let before = video.position();
+        wait(None, Duration::from_millis(1500));
+        println!("left alone: {:.3} s", video.position() - before);
+
+        for track in [1, 2, 0] {
+            let before = video.position();
+            let asked = Instant::now();
+            video.play_sound_track(track);
+            let took = asked.elapsed();
+            let just_after = video.position();
+            let reported = wait(None, Duration::from_millis(1500));
+            let after = video.position();
+            println!(
+                "track {track}: asked at {before:.3} s, took {took:?}, then {just_after:.3} s, \
+                 {after:.3} s after 1.5 s more; reported {reported:?}; on {:?}",
+                sound_on(&video)
+            );
+            let mut wanted = [false; 3];
+            wanted[track] = true;
+            assert_eq!(sound_on(&video), wanted);
+            // Still playing from where it was, neither started again nor stood still.
+            assert!(after - before > 1.0 && after - before < 2.0);
+            assert!(!reported.contains(&Happened::Loaded));
+            assert!(!reported.contains(&Happened::Failed));
+        }
+
+        // Paused, a change moves nothing.
+        video.pause();
+        wait(None, Duration::from_millis(500));
+        let before = video.position();
+        video.play_sound_track(1);
+        let reported = wait(None, Duration::from_millis(500));
+        let after = video.position();
+        println!("paused: {before:.3} s, then {after:.3} s; reported {reported:?}");
+        assert_eq!(sound_on(&video), [false, true, false]);
+        assert!((after - before).abs() < 0.05);
+        assert!(!reported.contains(&Happened::Loaded));
+        assert!(!reported.contains(&Happened::Playing));
+        video.close();
     }
 }

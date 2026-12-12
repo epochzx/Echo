@@ -49,6 +49,45 @@ const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 const PLAY: &str = "\u{e768}";
 const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
+/// A speaker and a microphone, and each crossed out.
+const SPEAKER: &str = "\u{e767}";
+const SPEAKER_OFF: &str = "\u{e74f}";
+const MICROPHONE: &str = "\u{e720}";
+const MICROPHONE_OFF: &str = "\u{ec54}";
+
+/// The two things a clip's sound is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Game,
+    Mic,
+}
+
+/// What of a clip's sound plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    /// One of its sound tracks, counted from 0.
+    Track(usize),
+    Nothing,
+}
+
+/// What plays with the game's sound and the microphone each on or off. A clip holds every
+/// choice ready made, as the recorder writes it: both together, then the game alone, then
+/// the microphone alone. Nothing is mixed here.
+fn heard(game: bool, mic: bool) -> Heard {
+    match (game, mic) {
+        (true, true) => Heard::Track(0),
+        (true, false) => Heard::Track(1),
+        (false, true) => Heard::Track(2),
+        (false, false) => Heard::Nothing,
+    }
+}
+
+/// Whether a clip with these tracks (each: is it sound, as `Video::tracks` gives them)
+/// holds the game's sound and the microphone apart: three sound tracks. A clip recorded
+/// with either one off has one track, of whichever was on.
+fn holds_both_apart(tracks: &[(bool, bool)]) -> bool {
+    tracks.iter().filter(|(sound, _)| *sound).count() == 3
+}
 
 /// What the player tells the window.
 pub enum Event {
@@ -80,6 +119,12 @@ pub struct Player {
     /// Where play is, or is on its way to.
     at: f64,
     playing: bool,
+    /// Whether the clip holds the game's sound and the microphone apart, so that either
+    /// can be muted; not known until the engine has read it.
+    apart: bool,
+    /// Whether each is heard. Both are, until one is muted.
+    game: bool,
+    mic: bool,
     /// When the seek still in flight was asked for. The engine takes one at a time.
     seeking: Option<Instant>,
     /// The place to seek to once the one in flight lands.
@@ -111,18 +156,20 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // A window opened to be looked at plays only if asked to.
-        let looked_at = std::env::var_os("REPLAY_SHOW").is_some();
         let mut player = Self {
             clip,
             library,
             video: None,
-            plays_when_ready: !looked_at || crate::shown("playing"),
+            // A window opened to be looked at plays only if asked to.
+            plays_when_ready: !looked_at() || crate::shown("playing"),
             length: 0.,
             start: 0.,
             end: 0.,
             at: 0.,
             playing: false,
+            apart: false,
+            game: true,
+            mic: true,
             seeking: None,
             wanted: None,
             holding: None,
@@ -183,8 +230,9 @@ impl Player {
                 }
             }
         });
-        // A window opened to be looked at makes no sound.
-        let muted = std::env::var_os("REPLAY_SHOW").is_some();
+        // Without sound from before the clip is given: a window opened to be looked at
+        // makes none, nor does a clip opened again after a save with both sounds muted.
+        let muted = looked_at() || self.heard() == Heard::Nothing;
         let opened = own_window(window)
             .ok_or_else(|| "the window has no handle".to_owned())
             .and_then(|parent| {
@@ -210,7 +258,8 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
-                video.play_first_sound_track();
+                self.apart = holds_both_apart(&video.tracks());
+                self.sound(&video);
                 if let Some(length) = video.length() {
                     self.length = length;
                     self.end = length;
@@ -254,6 +303,40 @@ impl Player {
                     .into(),
                 );
             }
+        }
+        cx.notify();
+    }
+
+    /// What of the clip's sound plays. A clip that does not hold the game and the
+    /// microphone apart plays its first track whatever was muted in it before a save.
+    fn heard(&self) -> Heard {
+        if self.apart {
+            heard(self.game, self.mic)
+        } else {
+            Heard::Track(0)
+        }
+    }
+
+    /// Has the engine play that, once the clip is loaded. A window opened to be looked at
+    /// stays without sound.
+    fn sound(&self, video: &Video) {
+        match self.heard() {
+            Heard::Track(track) => {
+                video.play_sound_track(track);
+                video.mute(looked_at());
+            }
+            Heard::Nothing => video.mute(true),
+        }
+    }
+
+    /// Mutes the game's sound or the microphone, or lets it be heard again.
+    fn switch(&mut self, source: Source, cx: &mut Context<Self>) {
+        match source {
+            Source::Game => self.game = !self.game,
+            Source::Mic => self.mic = !self.mic,
+        }
+        if let Some(video) = &self.video {
+            self.sound(video);
         }
         cx.notify();
     }
@@ -584,6 +667,36 @@ impl Player {
             )
     }
 
+    /// The button that mutes the game's sound or the microphone: its icon crossed out and
+    /// its word dimmed while it is muted.
+    fn sound_switch(&self, source: Source, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let (id, label, on, glyph) = match source {
+            Source::Game if self.game => ("game-sound", "Game", true, SPEAKER),
+            Source::Game => ("game-sound", "Game", false, SPEAKER_OFF),
+            Source::Mic if self.mic => ("mic-sound", "Mic", true, MICROPHONE),
+            Source::Mic => ("mic-sound", "Mic", false, MICROPHONE_OFF),
+        };
+        div()
+            .id(id)
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::raised())
+            .text_sm()
+            .text_color(if on { theme::text() } else { theme::faint() })
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
+            .child(icon_by_words(glyph).text_size(px(13.)))
+            .child(label)
+    }
+
     fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.length > 0. && !self.saving;
         let can_save = ready && self.trimmed();
@@ -619,6 +732,16 @@ impl Player {
                     .child(icon(if self.playing { PAUSE } else { PLAY }).text_size(px(13.))),
             )
             .child(div().flex_none().text_sm().child(times))
+            .when(self.apart, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap_2()
+                        .child(self.sound_switch(Source::Game, cx))
+                        .child(self.sound_switch(Source::Mic, cx)),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -825,6 +948,11 @@ impl Player {
     }
 }
 
+/// Whether the window was opened to be looked at (`REPLAY_SHOW`), not to be used.
+fn looked_at() -> bool {
+    std::env::var_os("REPLAY_SHOW").is_some()
+}
+
 /// The viewer's own window, as Windows knows it.
 pub fn own_window(window: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
@@ -970,6 +1098,26 @@ mod tests {
         // Close together, the nearer handle is the one taken.
         assert_eq!(grip_at(101., 100., 104.), Grip::Start);
         assert_eq!(grip_at(103.5, 100., 104.), Grip::End);
+    }
+
+    #[test]
+    fn muting_picks_the_track_that_holds_what_is_left() {
+        assert_eq!(heard(true, true), Heard::Track(0));
+        assert_eq!(heard(true, false), Heard::Track(1));
+        assert_eq!(heard(false, true), Heard::Track(2));
+        assert_eq!(heard(false, false), Heard::Nothing);
+    }
+
+    #[test]
+    fn only_a_clip_with_three_sound_tracks_holds_both_apart() {
+        let (picture, sound) = ((false, true), (true, false));
+        assert!(holds_both_apart(&[picture, sound, sound, sound]));
+        // Recorded with the game's sound or the microphone off, with both off, or not
+        // one of ours.
+        assert!(!holds_both_apart(&[picture, sound]));
+        assert!(!holds_both_apart(&[picture]));
+        assert!(!holds_both_apart(&[picture, sound, sound]));
+        assert!(!holds_both_apart(&[]));
     }
 
     #[test]
