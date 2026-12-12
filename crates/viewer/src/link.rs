@@ -202,16 +202,24 @@ pub fn log_path() -> PathBuf {
     Config::folder().join("recorder.log")
 }
 
+/// Begins the log a recorder about to start writes to, keeping the last one's beside it
+/// (`recorder.previous.log`): a friend's recording that failed is often only reported
+/// after the recorder was started again.
+fn begin_log(log: &Path) -> io::Result<File> {
+    if let Some(folder) = log.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    // None yet, or one still held by a recorder on its way out: the new log begins anyway.
+    let _ = fs::rename(log, log.with_extension("previous.log"));
+    File::create(log)
+}
+
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
 /// the recorder runs while a game is open. Exit on its tray icon stops it, and so does
 /// closing the viewer's window with Quit on Close on ([`stop`]).
 pub fn start() -> io::Result<()> {
     let program = recorder_program(&std::env::current_exe()?);
-    let log = log_path();
-    if let Some(folder) = log.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let log = File::create(log)?;
+    let log = begin_log(&log_path())?;
     Command::new(program)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -225,6 +233,31 @@ pub fn start() -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::format;
+
+    #[test]
+    fn the_last_recorders_log_is_kept() {
+        let folder = std::env::temp_dir().join(format!("echo-log-test-{}", std::process::id()));
+        let log = folder.join("recorder.log");
+        let previous = folder.join("recorder.previous.log");
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+
+        // The first start: no folder yet, and nothing to keep.
+        io::Write::write_all(&mut begin_log(&log).unwrap(), b"first").unwrap();
+        assert!(!previous.exists());
+        io::Write::write_all(&mut begin_log(&log).unwrap(), b"second").unwrap();
+        assert_eq!(
+            (read(&log), read(&previous)),
+            ("second".into(), "first".into())
+        );
+        // Only the one before is kept.
+        begin_log(&log).unwrap();
+        assert_eq!(
+            (read(&log), read(&previous)),
+            (String::new(), "second".into())
+        );
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     /// Prints what the top bar would say of the recorder that is running, for checking
     /// the two against each other with no window:
