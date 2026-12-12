@@ -129,12 +129,10 @@ pub struct Hotkeys {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
-    /// The picture's height in lines: 720, 1080 or 1440. The width follows the display's
-    /// shape.
-    /// A display with fewer lines than this is recorded at its own size, never enlarged.
-    /// Where the file names none it follows the primary display, as `bitrate_mbps` does:
-    /// see [`Capture::for_display`].
-    pub height: u32,
+    /// The picture's height: `"source"`, what is recorded at its own size, or a number of
+    /// lines (720, 1080 or 1440) it is scaled down to, the width following its shape.
+    /// What has fewer lines than that is recorded at its own size, never enlarged.
+    pub height: Height,
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: Codec,
@@ -157,6 +155,55 @@ pub enum ClipTarget {
     Hybrid,
     /// The whole display at all times, game or no game.
     Desktop,
+}
+
+/// How many lines the recorded picture has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Height {
+    /// As many as the window or display recorded has: it is never scaled.
+    Source,
+    /// That many at most.
+    Lines(u32),
+}
+
+impl Serialize for Height {
+    /// Written as the word `"source"` or as the number of lines.
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Height::Source => to.serialize_str("source"),
+            Height::Lines(lines) => to.serialize_u32(*lines),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Height {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Word {
+            Source,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Lines(u32),
+            Word(Word),
+        }
+        Ok(match Written::deserialize(from)? {
+            Written::Lines(lines) => Height::Lines(lines),
+            Written::Word(Word::Source) => Height::Source,
+        })
+    }
+}
+
+impl fmt::Display for Height {
+    /// As the settings name it: `Source`, `1440p`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Height::Source => f.write_str("Source"),
+            Height::Lines(lines) => write!(f, "{lines}p"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,20 +278,18 @@ impl Default for Hotkeys {
 impl Default for Capture {
     /// What the primary display starts with, or a 1440p one where Windows names none.
     fn default() -> Self {
-        Self::for_display(displays::primary_lines().unwrap_or(1440))
+        Self::for_display(Self::primary_lines())
     }
 }
 
 impl Capture {
-    /// The settings a display of this many lines starts with: 1080p at 25 Mbps on one of
-    /// up to 1080 lines, 1440p at 50 Mbps on a taller one. The rest is the same for both.
+    /// The settings a display of this many lines starts with: Source, at 25 Mbps on one of
+    /// up to 1080 lines and 50 Mbps on a taller one. The rest is the same for every display.
     pub fn for_display(lines: u32) -> Self {
-        let height = if lines > 1080 { 1440 } else { 1080 };
-        let bitrate_mbps = Self::bitrate_for(height).expect("both heights have a bitrate");
         Self {
-            height,
+            height: Height::Source,
             fps: 60,
-            bitrate_mbps,
+            bitrate_mbps: Self::source_bitrate(lines),
             codec: Codec::H265,
             clip_seconds: 30,
             target: ClipTarget::Game,
@@ -252,22 +297,35 @@ impl Capture {
         }
     }
 
-    /// The bitrate that goes with a picture of this many lines, in megabits per second:
-    /// 10 for 720p, 25 for 1080p, 50 for 1440p, and none for any other height. It is what
-    /// choosing that quality in the settings sets; the file's two keys stay each its own.
-    pub fn bitrate_for(height: u32) -> Option<u32> {
+    /// The bitrate that goes with a quality, in megabits per second: 10 for 720p, 25 for
+    /// 1080p, 50 for 1440p, Source's by the primary display, and none for any other
+    /// height. It is what choosing that quality in the settings sets; the file's two keys
+    /// stay each its own.
+    pub fn bitrate_for(height: Height) -> Option<u32> {
         match height {
-            720 => Some(10),
-            1080 => Some(25),
-            1440 => Some(50),
-            _ => None,
+            Height::Source => Some(Self::source_bitrate(Self::primary_lines())),
+            Height::Lines(720) => Some(10),
+            Height::Lines(1080) => Some(25),
+            Height::Lines(1440) => Some(50),
+            Height::Lines(_) => None,
         }
     }
 
-    /// Changes the picture to this many lines, and the bitrate to the one that goes with
-    /// them. The height it has already changes nothing, so a bitrate set by hand stays,
-    /// and a height with no bitrate of its own leaves the bitrate as it is.
-    pub fn set_quality(&mut self, height: u32) {
+    /// Source's bitrate on a display of this many lines: 1080p's up to 1080 lines, and
+    /// 1440p's on a taller one.
+    fn source_bitrate(lines: u32) -> u32 {
+        if lines > 1080 { 50 } else { 25 }
+    }
+
+    /// The primary display's lines, or 1440 where Windows names none.
+    fn primary_lines() -> u32 {
+        displays::primary_lines().unwrap_or(1440)
+    }
+
+    /// Changes the picture's height, and the bitrate to the one that goes with it. The
+    /// height it has already changes nothing, so a bitrate set by hand stays, and a height
+    /// with no bitrate of its own leaves the bitrate as it is.
+    pub fn set_quality(&mut self, height: Height) {
         if height == self.height {
             return;
         }
@@ -346,7 +404,9 @@ impl Config {
                 ))
             }
         };
-        within("capture.height", self.capture.height, 360..=4320)?;
+        if let Height::Lines(lines) = self.capture.height {
+            within("capture.height", lines, 360..=4320)?;
+        }
         within("capture.fps", self.capture.fps, 1..=240)?;
         within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
         within("capture.clip_seconds", self.capture.clip_seconds, 5..=600)?;
@@ -373,16 +433,17 @@ impl Capture {
         self.bitrate_mbps * self.clip_seconds / 8
     }
 
-    /// The size of the recorded picture for a display of this size: scaled down to
-    /// `height` lines in the display's shape, or the display's own size when it has no
-    /// more lines than that. Both numbers are even, which the encoder needs.
+    /// The size of the recorded picture for a window or display of this size: scaled down
+    /// to `height` lines in its shape, or its own size at Source or when it has no more
+    /// lines than that. Both numbers are even, which the encoder needs.
     pub fn picture_size(&self, display_width: u32, display_height: u32) -> (u32, u32) {
-        if display_height <= self.height || display_height == 0 {
-            return (display_width & !1, display_height & !1);
-        }
-        let width = u64::from(display_width) * u64::from(self.height) / u64::from(display_height);
+        let lines = match self.height {
+            Height::Lines(lines) if lines < display_height => lines,
+            _ => return (display_width & !1, display_height & !1),
+        };
+        let width = u64::from(display_width) * u64::from(lines) / u64::from(display_height);
         // To the nearest even number.
-        (((width + 1) & !1) as u32, self.height & !1)
+        (((width + 1) & !1) as u32, lines & !1)
     }
 }
 
@@ -546,8 +607,8 @@ mod tests {
 
     #[test]
     fn the_picture_is_scaled_down_and_never_up() {
-        let at = |height| Capture {
-            height,
+        let at = |lines| Capture {
+            height: Height::Lines(lines),
             ..Capture::default()
         };
         assert_eq!(at(1440).picture_size(2560, 1440), (2560, 1440));
@@ -560,6 +621,36 @@ mod tests {
         assert_eq!(at(720).picture_size(1920, 1080), (1280, 720));
         assert_eq!(at(720).picture_size(3440, 1440), (1720, 720));
         assert!(Config::parse("[capture]\nheight = 100\n").is_err());
+        // Source is whatever is recorded, at its own size.
+        let source = Capture {
+            height: Height::Source,
+            ..Capture::default()
+        };
+        assert_eq!(source.picture_size(2560, 1440), (2560, 1440));
+        assert_eq!(source.picture_size(3840, 2160), (3840, 2160));
+        assert_eq!(source.picture_size(1279, 721), (1278, 720));
+    }
+
+    #[test]
+    fn height_is_a_number_of_lines_or_source() {
+        let height = |written: &str| {
+            Config::parse(&format!("[capture]\nheight = {written}\n"))
+                .map(|config| config.capture.height)
+        };
+        assert_eq!(height("\"source\"").unwrap(), Height::Source);
+        assert_eq!(height("1080").unwrap(), Height::Lines(1080));
+        // A height written by hand is kept.
+        assert_eq!(height("900").unwrap(), Height::Lines(900));
+        assert!(height("\"native\"").is_err());
+        assert!(height("\"1080\"").is_err());
+        for kept in [Height::Source, Height::Lines(720), Height::Lines(900)] {
+            let mut config = Config::default();
+            config.capture.height = kept;
+            let text = toml::to_string(&config).unwrap();
+            assert_eq!(Config::parse(&text).unwrap(), config, "{text}");
+        }
+        assert_eq!(Height::Source.to_string(), "Source");
+        assert_eq!(Height::Lines(1440).to_string(), "1440p");
     }
 
     #[test]
@@ -670,59 +761,74 @@ mod tests {
             let capture = Capture::for_display(lines);
             (capture.height, capture.bitrate_mbps)
         };
-        assert_eq!(starts(1080), (1080, 25));
-        assert_eq!(starts(1440), (1440, 50));
-        // A smaller display is recorded at its own size, and a larger one is not 1080p.
-        assert_eq!(starts(768), (1080, 25));
-        assert_eq!(starts(2160), (1440, 50));
-        // One between the two is not shrunk to 1080 lines.
-        assert_eq!(starts(1200), (1440, 50));
+        // Every display starts at Source, at the bitrate of its own lines.
+        assert_eq!(starts(1080), (Height::Source, 25));
+        assert_eq!(starts(1440), (Height::Source, 50));
+        assert_eq!(starts(768), (Height::Source, 25));
+        assert_eq!(starts(2160), (Height::Source, 50));
+        // One between the two has the taller one's.
+        assert_eq!(starts(1200), (Height::Source, 50));
         // Nothing else follows the display.
         let small = Capture::for_display(1080);
         assert_eq!(
             Capture::for_display(1440),
             Capture {
-                height: 1440,
                 bitrate_mbps: 50,
                 ..small
             }
         );
         assert_eq!((small.fps, small.clip_seconds), (60, 30));
         // A file that names neither gets this PC's, and one it names is kept.
-        let here = Capture::for_display(displays::primary_lines().unwrap_or(1440));
+        let here = Capture::for_display(Capture::primary_lines());
         assert_eq!(Config::parse("").unwrap().capture, here);
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(text.contains("height = \"source\""), "{text}");
         let named = Config::parse("[capture]\nheight = 1080\nbitrate_mbps = 40\n").unwrap();
         assert_eq!(
             (named.capture.height, named.capture.bitrate_mbps),
-            (1080, 40)
+            (Height::Lines(1080), 40)
         );
     }
 
     #[test]
     fn choosing_a_quality_sets_its_bitrate() {
-        assert_eq!(Capture::bitrate_for(720), Some(10));
-        assert_eq!(Capture::bitrate_for(1080), Some(25));
-        assert_eq!(Capture::bitrate_for(1440), Some(50));
-        assert_eq!(Capture::bitrate_for(900), None);
+        let lines = Height::Lines;
+        assert_eq!(Capture::bitrate_for(lines(720)), Some(10));
+        assert_eq!(Capture::bitrate_for(lines(1080)), Some(25));
+        assert_eq!(Capture::bitrate_for(lines(1440)), Some(50));
+        assert_eq!(Capture::bitrate_for(lines(900)), None);
+        // Source's is the one this PC's display starts with.
+        assert_eq!(
+            Capture::bitrate_for(Height::Source),
+            Some(Capture::default().bitrate_mbps)
+        );
+        assert_eq!(Capture::source_bitrate(1080), 25);
+        assert_eq!(Capture::source_bitrate(1440), 50);
 
         let mut capture = Capture::for_display(1440);
+        capture.set_quality(lines(1440));
         let rest = capture;
-        capture.set_quality(1080);
-        assert_eq!((capture.height, capture.bitrate_mbps), (1080, 25));
-        capture.set_quality(720);
-        assert_eq!((capture.height, capture.bitrate_mbps), (720, 10));
-        capture.set_quality(1440);
+        capture.set_quality(lines(1080));
+        assert_eq!((capture.height, capture.bitrate_mbps), (lines(1080), 25));
+        capture.set_quality(lines(720));
+        assert_eq!((capture.height, capture.bitrate_mbps), (lines(720), 10));
+        capture.set_quality(lines(1440));
         // Nothing but the two changes.
         assert_eq!(capture, rest);
         // The quality it has already keeps a bitrate set by hand.
         capture.bitrate_mbps = 70;
-        capture.set_quality(1440);
-        assert_eq!((capture.height, capture.bitrate_mbps), (1440, 70));
+        capture.set_quality(lines(1440));
+        assert_eq!((capture.height, capture.bitrate_mbps), (lines(1440), 70));
         // And so does a height with no bitrate of its own.
-        capture.set_quality(900);
-        assert_eq!((capture.height, capture.bitrate_mbps), (900, 70));
-        capture.set_quality(1080);
-        assert_eq!((capture.height, capture.bitrate_mbps), (1080, 25));
+        capture.set_quality(lines(900));
+        assert_eq!((capture.height, capture.bitrate_mbps), (lines(900), 70));
+        capture.set_quality(lines(1080));
+        assert_eq!((capture.height, capture.bitrate_mbps), (lines(1080), 25));
+        capture.set_quality(Height::Source);
+        assert_eq!(
+            (capture.height, capture.bitrate_mbps),
+            (Height::Source, Capture::default().bitrate_mbps)
+        );
     }
 
     #[test]

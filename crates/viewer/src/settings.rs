@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use echo_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio};
+use echo_core::config::{ClipTarget, Codec, Config, Height, Hotkeys, PcAudio};
 use echo_core::displays::{self, Display};
 use echo_core::hotkey::{self, Hotkey};
 use echo_core::library::Library;
@@ -25,8 +25,8 @@ use crate::widgets::{
 use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
-/// Lines in the picture. Choosing one sets the bitrate that goes with it
-/// (`Capture::set_quality`).
+/// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
+/// with it (`Capture::set_quality`).
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
 /// The frame rates and codecs the recorder has been run with.
 const FRAME_RATES: [u32; 2] = [30, 60];
@@ -881,22 +881,22 @@ impl Settings {
 
     fn resolution_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.height;
-        let heights = offered(&RESOLUTIONS, current);
         row(
             "Quality",
             "",
             div()
                 .flex()
                 .gap_2()
-                .children(heights.into_iter().map(|height| {
-                    choice(
-                        ("height", height as usize),
-                        format!("{height}p"),
-                        height == current,
+                .children(qualities(current).into_iter().map(|height| {
+                    let id = match height {
+                        Height::Lines(lines) => lines as usize,
+                        Height::Source => 0,
+                    };
+                    choice(("height", id), height.to_string(), height == current).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change(cx, |draft| draft.capture.set_quality(height));
+                        }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |draft| draft.capture.set_quality(height));
-                    }))
                 })),
         )
     }
@@ -1558,6 +1558,18 @@ fn level_of(slider: Slider) -> (u32, fn(&mut Config) -> &mut u32) {
     }
 }
 
+/// The qualities the Quality row offers: the usual heights, one written into the file by
+/// hand among them, and Source last.
+fn qualities(current: Height) -> Vec<Height> {
+    let lines = match current {
+        Height::Lines(lines) => offered(&RESOLUTIONS, lines),
+        Height::Source => RESOLUTIONS.to_vec(),
+    };
+    let mut all: Vec<Height> = lines.into_iter().map(Height::Lines).collect();
+    all.push(Height::Source);
+    all
+}
+
 /// The values a row offers: the `usual` ones, and `current` among them in its place if
 /// it is none of those. A value written into the file by hand is shown too, so it can be
 /// seen and kept.
@@ -1980,11 +1992,26 @@ mod tests {
 
     #[test]
     fn every_quality_offered_sets_a_bitrate_the_slider_has() {
-        for height in RESOLUTIONS {
+        for height in qualities(Height::Source) {
             let bitrate = echo_core::config::Capture::bitrate_for(height)
                 .expect("a bitrate for each quality");
             assert!((BITRATE_LEAST..=BITRATE_MOST).contains(&bitrate));
             assert_eq!((bitrate - BITRATE_LEAST) % BITRATE_STEP, 0);
         }
+    }
+
+    #[test]
+    fn source_is_offered_last_after_any_height() {
+        let lines = Height::Lines;
+        let source = Height::Source;
+        assert_eq!(
+            qualities(source),
+            [lines(720), lines(1080), lines(1440), source]
+        );
+        assert_eq!(
+            qualities(lines(2160)),
+            [lines(720), lines(1080), lines(1440), lines(2160), source]
+        );
+        assert_eq!(qualities(lines(1080)).len(), 4);
     }
 }

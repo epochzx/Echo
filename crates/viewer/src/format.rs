@@ -70,9 +70,9 @@ pub fn clip_length(seconds: u32) -> String {
     }
 }
 
-/// The picture settings as the top bar says them: `1440p 60 fps`.
+/// The picture settings as the top bar says them: `1440p 60 fps`, `Source 60 fps`.
 pub fn video(capture: &Capture) -> String {
-    format!("{}p {} fps", capture.height, capture.fps)
+    format!("{} {} fps", capture.height, capture.fps)
 }
 
 /// What is recorded, as the settings name the choice.
@@ -480,10 +480,12 @@ mod tests {
 
     #[test]
     fn settings_read_in_a_few_words() {
+        use echo_core::config::Height;
+
         let capture = Capture::for_display(1440);
-        assert_eq!(video(&capture), "1440p 60 fps");
+        assert_eq!(video(&capture), "Source 60 fps");
         let capture = Capture {
-            height: 1080,
+            height: Height::Lines(1080),
             fps: 30,
             ..capture
         };
