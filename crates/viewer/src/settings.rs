@@ -253,6 +253,9 @@ impl Settings {
     /// default sound device may be another by now, and starting with Windows may have
     /// been switched off in Windows' own settings.
     pub fn look_again(&mut self, cx: &mut Context<Self>) {
+        // The page opens at its top, as it did before it kept its own place.
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.picked = None;
         self.startup = system::starts_with_windows();
         self.read_devices(cx);
     }
@@ -1332,17 +1335,25 @@ fn excluded_row(place: usize, game: &str, cx: &mut Context<Settings>) -> gpui::D
 }
 
 /// Which section the page is at: scrolled `down` of the `most` it can go, in a window
-/// `tall`, with the sections' boxes starting at `tops` down the page. It is the last
-/// section begun above a line that goes down the window as the page goes down, from the
-/// window's top at the page's top to its foot at the page's end, so that every section
-/// has its turn, the ones the page ends too soon to bring to the top among them. The
-/// first where nothing is known yet, or the whole page shows.
+/// `tall`, with the sections' boxes starting at `tops` down the page. It is the section
+/// at the window's top, which is the one a click in the sidebar has just brought there.
+/// Past the last section the page can bring to the top, the rest have their turn on
+/// what is left of the way down: the last section begun above a line that goes from the
+/// window's top to its foot over that stretch. The first where nothing is known yet.
 fn section_at(tops: &[f32], down: f32, most: f32, tall: f32) -> usize {
-    if most <= 0. {
-        return 0;
-    }
-    let line = down + tall * (down / most).clamp(0., 1.);
-    tops.iter().rposition(|top| *top <= line).unwrap_or(0)
+    // As far down as the page is when the last section it can bring to the top is there.
+    let reach = tops
+        .iter()
+        .copied()
+        .filter(|top| *top <= most)
+        .fold(0., f32::max);
+    let line = if down <= reach || most - reach < 1. {
+        down
+    } else {
+        reach + ((down - reach) / (most - reach)).min(1.) * (most + tall - reach)
+    };
+    // A pixel's grace: a section brought to the top may lie a hair under it.
+    tops.iter().rposition(|top| *top <= line + 1.).unwrap_or(0)
 }
 
 /// Something wrong, said at the top of the page.
@@ -1466,15 +1477,26 @@ mod tests {
 
     #[test]
     fn every_section_has_its_turn_as_the_page_goes_down() {
-        // A page 2000 tall in a window 700 tall: the last three sections start further
+        // A page 2100 tall in a window 700 tall: the last two sections start further
         // down than the page can go, and are never at the window's top.
         let tops = [8., 250., 450., 700., 1000., 1300., 1600., 1750.];
-        let (most, tall) = (1300., 700.);
+        let (most, tall) = (1400., 700.);
         assert_eq!(section_at(&tops, 0., most, tall), 0);
-        assert_eq!(section_at(&tops, 249., most, tall), 1);
+        assert_eq!(section_at(&tops, 249.5, most, tall), 1);
         assert_eq!(section_at(&tops, most, most, tall), 7);
+        // A section a click brought to the top is the one marked, and still is a turn
+        // of the wheel later, but for the last of them: the rest follow it closely.
+        for (section, top) in tops.iter().enumerate().take(6) {
+            assert_eq!(section_at(&tops, *top, most, tall), section);
+            if section < 5 {
+                assert_eq!(section_at(&tops, top + 40., most, tall), section);
+            }
+        }
+        // The two the page ends too soon for share what is left of the way down.
+        assert_eq!(section_at(&tops, 1350., most, tall), 6);
+        assert_eq!(section_at(&tops, 1390., most, tall), 7);
         let mut seen = vec![0];
-        for down in 0..=1300 {
+        for down in 0..=1400 {
             let at = section_at(&tops, down as f32, most, tall);
             let last = *seen.last().unwrap();
             assert!(at == last || at == last + 1, "{last} then {at} at {down}");
@@ -1493,6 +1515,9 @@ mod tests {
         assert_eq!(section_at(&[8., 250., 450.], 0., 0., 900.), 0);
         // Scrolled past the end for a moment, as a window made taller leaves it.
         assert_eq!(section_at(&[8., 250., 450.], 400., 300., 500.), 2);
+        // The page ends with a section at the very top: there is no way left for the
+        // ones under it, which are marked only when clicked.
+        assert_eq!(section_at(&[8., 250., 450.], 250., 250., 300.), 1);
     }
 
     #[test]
