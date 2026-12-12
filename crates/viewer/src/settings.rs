@@ -457,9 +457,9 @@ impl Settings {
     fn target_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.target;
         row(
-            "Clip target",
+            "Capture target",
             "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-             only clips your game. Affects recording",
+             only clips your game",
             div()
                 .flex()
                 .gap_2()
@@ -900,10 +900,28 @@ impl Render for Settings {
                                 )
                             })
                             .child(
+                                // What holds for clips and recordings alike.
+                                section("Capture")
+                                    .child(self.target_row(cx))
+                                    .child(self.monitor_row(cx))
+                                    .child(row(
+                                        "Automatically switch game",
+                                        "Switch to the new game if you open one. When off, this \
+                                         will keep capturing the original game",
+                                        toggle("switch-game", switch).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.change(cx, |draft| {
+                                                    draft.recording.switch =
+                                                        !draft.recording.switch;
+                                                });
+                                            },
+                                        )),
+                                    )),
+                            )
+                            .child(
                                 section("Clips")
                                     .child(self.hotkey_row(Key::Clip, cx))
                                     .child(self.length_row(cx))
-                                    .child(self.target_row(cx))
                                     .child(self.folder_row(cx)),
                             )
                             .child(
@@ -919,19 +937,6 @@ impl Render for Settings {
                                                 });
                                             },
                                         )),
-                                    ))
-                                    .child(row(
-                                        "Automatically switch recorded game",
-                                        "Switch recording if you open a new game. When off, this \
-                                         will keep recording the original game",
-                                        toggle("switch-game", switch).on_click(cx.listener(
-                                            |this, _, _, cx| {
-                                                this.change(cx, |draft| {
-                                                    draft.recording.switch =
-                                                        !draft.recording.switch;
-                                                });
-                                            },
-                                        )),
                                     )),
                             )
                             .child(
@@ -939,8 +944,7 @@ impl Render for Settings {
                                     .child(self.resolution_row(cx))
                                     .child(self.frame_rate_row(cx))
                                     .child(self.quality_row(cx))
-                                    .child(self.codec_row(cx))
-                                    .child(self.monitor_row(cx)),
+                                    .child(self.codec_row(cx)),
                             )
                             .child(
                                 section("Audio")

@@ -42,7 +42,7 @@ struct Open {
     /// for as long as it is open.
     picked: Option<u32>,
     /// The game played stays the one it is when another comes to the front, until it
-    /// ends: the Automatically switch recorded game setting, off.
+    /// ends: the Automatically switch game setting, off.
     held: bool,
 }
 
