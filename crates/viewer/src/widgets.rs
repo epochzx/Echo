@@ -75,6 +75,22 @@ pub fn choice(
     label: impl Into<SharedString>,
     picked: bool,
 ) -> Stateful<Div> {
+    choice_look(id, label, picked)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+}
+
+/// A choice that cannot be picked here: dimmed, and nothing when pointed at or clicked.
+pub fn choice_off(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    choice_look(id, label, false).opacity(0.4).cursor_default()
+}
+
+/// How a choice looks, before it is pointed at.
+fn choice_look(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    picked: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(30.))
@@ -99,8 +115,6 @@ pub fn choice(
         } else {
             theme::muted()
         })
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
         .child(label.into())
 }
 

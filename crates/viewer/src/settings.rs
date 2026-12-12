@@ -17,7 +17,7 @@ use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
 use replay_core::{encoders, games};
 
-use crate::widgets::{button, choice, icon, key_cap, toggle};
+use crate::widgets::{button, choice, choice_off, icon, key_cap, toggle};
 use crate::{format, link, system, theme};
 
 const CLIP_LENGTHS: [u32; 4] = [15, 30, 60, 120];
@@ -270,8 +270,9 @@ impl Settings {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.h265 = h265;
-                if !h265 && this.draft.capture.codec == Codec::H265 {
-                    this.change(cx, |draft| draft.capture.codec = Codec::H264);
+                let codec = codec_the_card_makes(this.draft.capture.codec, h265);
+                if codec != this.draft.capture.codec {
+                    this.change(cx, |draft| draft.capture.codec = codec);
                 }
                 cx.notify();
             });
@@ -1056,17 +1057,14 @@ impl Settings {
                 .flex()
                 .gap_2()
                 .children(CODECS.into_iter().enumerate().map(|(index, codec)| {
-                    let button = choice(("codec", index), codec.to_string(), codec == current);
                     if codec == Codec::H265 && !self.h265 {
-                        button
-                            .opacity(0.4)
-                            .cursor_default()
-                            .hover(|style| style.bg(theme::raised()))
-                    } else {
-                        button.on_click(cx.listener(move |this, _, _, cx| {
-                            this.change(cx, |draft| draft.capture.codec = codec);
-                        }))
+                        return choice_off(("codec", index), codec.to_string());
                     }
+                    choice(("codec", index), codec.to_string(), codec == current).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change(cx, |draft| draft.capture.codec = codec);
+                        }),
+                    )
                 })),
         )
     }
@@ -1627,6 +1625,12 @@ fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> im
         .child(div().flex_none().child(control))
 }
 
+/// The codec the settings are to say, given the one they say and whether the card can
+/// make H.265.
+fn codec_the_card_makes(said: Codec, h265: bool) -> Codec {
+    if h265 { said } else { Codec::H264 }
+}
+
 /// Shown in the top bar beside the hotkey.
 pub fn hotkey_cap(hotkey: Hotkey) -> impl IntoElement {
     key_cap(hotkey.to_string())
@@ -1635,6 +1639,17 @@ pub fn hotkey_cap(hotkey: Hotkey) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_without_h265_has_h264_picked() {
+        assert_eq!(codec_the_card_makes(Codec::H265, false), Codec::H264);
+        assert_eq!(codec_the_card_makes(Codec::H264, false), Codec::H264);
+        assert_eq!(codec_the_card_makes(Codec::H265, true), Codec::H265);
+        assert_eq!(codec_the_card_makes(Codec::H264, true), Codec::H264);
+        // The greyed-out button is built without a window, and without GPUI refusing a
+        // second hover style.
+        let _ = choice_off("codec", "H.265");
+    }
 
     #[test]
     fn a_key_press_becomes_the_hotkey_it_names() {
