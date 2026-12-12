@@ -31,6 +31,9 @@ const RULER: f32 = 18.;
 const RULER_GAP: f32 = 4.;
 /// Width and height of the tab on top of the line where play is.
 const TAB: (f32, f32) = (12., 15.);
+/// How much narrower than the window the bar's track is: the player's edges and the two
+/// handles' room.
+const BAR_INSET: f32 = 2. * 16. + 2. * GRIP;
 /// The shape pictures along the bar are taken to have until the clip's own is known.
 const USUAL_SHAPE: f32 = 16. / 9.;
 /// A press this close to a handle takes hold of it.
@@ -153,6 +156,18 @@ impl Player {
         for picture in self.strip.drain(..).flatten() {
             cx.drop_image(picture, Some(window));
         }
+        // Started here, not when the engine has loaded the clip: the file says how long
+        // it is at once. The bar has not been drawn the first time, so its width is
+        // taken from the window's; it only decides which pictures are made first.
+        if let Some(length) = replay_core::mp4::duration(&self.clip.path) {
+            let drawn = f32::from(self.track.get().size.width);
+            let width = if drawn > 0. {
+                drawn
+            } else {
+                f32::from(window.viewport_size().width) - BAR_INSET
+            };
+            self.picture_the_clip(length.as_secs_f64(), width, cx);
+        }
 
         let (events, mut happened) = mpsc::unbounded::<Happened>();
         self._events = cx.spawn(async move |this, cx| {
@@ -191,7 +206,9 @@ impl Player {
                 if let Some(length) = video.length() {
                     self.length = length;
                     self.end = length;
-                    self.picture_the_clip(cx);
+                    // Only for a clip whose file did not say how long it is.
+                    let width = f32::from(self.track.get().size.width);
+                    self.picture_the_clip(length, width, cx);
                     // `REPLAY_SHOW=trimmed` opens with the handles moved in, for a look.
                     if crate::shown("trimmed") {
                         self.start = length * 0.25;
@@ -233,15 +250,19 @@ impl Player {
         cx.notify();
     }
 
-    /// Starts making the pictures shown along the trim bar. Each shows as it arrives.
-    fn picture_the_clip(&mut self, cx: &mut Context<Self>) {
+    /// Starts making the pictures shown along the trim bar of a clip `length` seconds
+    /// long, if they are not made or being made already. The ones that fit a bar `width`
+    /// wide are made first; each shows as it arrives.
+    fn picture_the_clip(&mut self, length: f64, width: f32, cx: &mut Context<Self>) {
         if self.making.is_some() || !self.strip.is_empty() {
             return;
         }
-        let times = filmstrip::times(self.length);
+        let times = filmstrip::times(length);
         self.strip = vec![None; times.len()];
+        let shown = filmstrip::across(width, BAR - 2., USUAL_SHAPE);
+        let order = filmstrip::order(times.len(), shown);
         let (made, mut pictures) = mpsc::unbounded();
-        self.making = Some(filmstrip::start(self.clip.path.clone(), times, made));
+        self.making = Some(filmstrip::start(self.clip.path.clone(), times, order, made));
         self._pictures = cx.spawn(async move |this, cx| {
             while let Some((place, picture)) = pictures.next().await {
                 let kept = this.update(cx, |this: &mut Self, cx| {

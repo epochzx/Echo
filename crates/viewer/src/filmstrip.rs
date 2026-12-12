@@ -1,10 +1,10 @@
-//! Small pictures of a clip along its length, for the trim bar. They are made on a thread
-//! of their own, one keyframe each, and kept in memory: nothing of the clip is written
-//! anywhere.
+//! Small pictures of a clip along its length, for the trim bar. They are made on a few
+//! threads of their own, one keyframe each, the ones the bar shows first, and kept in
+//! memory: nothing of the clip is written anywhere.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
@@ -12,6 +12,9 @@ use gpui::RenderImage;
 use image::{Frame, RgbImage, RgbaImage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::thumbnails::Stills;
 
@@ -19,6 +22,16 @@ use crate::thumbnails::Stills;
 const MOST: usize = 32;
 /// A picture fits inside this, keeping the clip's shape.
 const WITHIN: (u32, u32) = (192, 108);
+/// The most threads that make one clip's pictures between them.
+const MOST_THREADS: usize = 8;
+
+/// How many threads make one clip's pictures: half of what the processor runs at once,
+/// since each picture is one thread's work and the time to fill the bar fell with every
+/// thread added up to eight.
+fn threads() -> usize {
+    let at_once = std::thread::available_parallelism().map_or(2, |count| count.get());
+    (at_once / 2).clamp(1, MOST_THREADS)
+}
 
 /// Stops the pictures being made, and lets go of the clip's file, when dropped. The one
 /// being made at that moment is finished first.
@@ -61,44 +74,92 @@ pub fn picture_for(place: usize, shown: usize, made: usize) -> usize {
     (place * made / shown).min(made - 1)
 }
 
-/// Starts making a picture for each of `times` in `clip`, in order. Each is sent on
-/// `made` with its place in `times` as soon as it is ready.
+/// The order `made` pictures are made in when `shown` of them fit across the strip:
+/// the ones the strip shows first, left to right, then the ones it passes over, which a
+/// wider window would show.
+pub fn order(made: usize, shown: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(made);
+    let mut taken = vec![false; made];
+    let first = (0..shown).map(|place| picture_for(place, shown, made));
+    for picture in first.chain(0..made) {
+        if picture < made && !std::mem::replace(&mut taken[picture], true) {
+            order.push(picture);
+        }
+    }
+    order
+}
+
+/// What the threads making one clip's pictures share.
+struct Work {
+    clip: PathBuf,
+    times: Vec<Duration>,
+    /// The places in `times`, in the order they are made.
+    order: Vec<usize>,
+    /// How far through `order` the threads have got between them.
+    next: AtomicUsize,
+    stop: Arc<AtomicBool>,
+}
+
+/// Starts making a picture for each of `times` in `clip`, taking them in `order`. Each
+/// is sent on `made` with its place in `times` as soon as it is ready; `made` closes
+/// when the last has been.
 pub fn start(
     clip: PathBuf,
     times: Vec<Duration>,
+    order: Vec<usize>,
+    made: UnboundedSender<(usize, RenderImage)>,
+) -> Making {
+    start_on(threads(), clip, times, order, made)
+}
+
+fn start_on(
+    threads: usize,
+    clip: PathBuf,
+    times: Vec<Duration>,
+    order: Vec<usize>,
     made: UnboundedSender<(usize, RenderImage)>,
 ) -> Making {
     let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    let spawned = std::thread::Builder::new()
-        .name("filmstrip".into())
-        .spawn(move || run(&clip, &times, &stopped, &made));
-    if let Err(e) = spawned {
-        eprintln!("no pictures along the trim bar: {e}");
+    let threads = threads.min(order.len());
+    let work = Arc::new(Work {
+        clip,
+        times,
+        order,
+        next: AtomicUsize::new(0),
+        stop: stop.clone(),
+    });
+    for _ in 0..threads {
+        let (work, made) = (work.clone(), made.clone());
+        let spawned = std::thread::Builder::new()
+            .name("filmstrip".into())
+            .spawn(move || run(&work, &made));
+        if let Err(e) = spawned {
+            eprintln!("no pictures along the trim bar: {e}");
+        }
     }
     Making(stop)
 }
 
-fn run(
-    clip: &std::path::Path,
-    times: &[Duration],
-    stop: &AtomicBool,
-    made: &UnboundedSender<(usize, RenderImage)>,
-) {
+/// One thread's share: its own reader on the clip, and whichever picture is next until
+/// none is left.
+fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
     unsafe {
+        // A game running beside the viewer goes first.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
             return;
         }
     }
-    match Stills::open(clip, WITHIN) {
+    match Stills::open(&work.clip, WITHIN) {
         Ok(stills) => {
-            for (place, time) in times.iter().enumerate() {
-                if stop.load(Ordering::Relaxed) {
+            while !work.stop.load(Ordering::Relaxed) {
+                let Some(&place) = work.order.get(work.next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
-                }
+                };
                 // A time with no picture leaves its place empty.
-                let Ok((_, picture)) = stills.at(*time) else {
+                let Some(Ok((_, picture))) = work.times.get(place).map(|time| stills.at(*time))
+                else {
                     continue;
                 };
                 if made.unbounded_send((place, drawable(&picture))).is_err() {
@@ -185,30 +246,78 @@ mod tests {
         assert_eq!(drawn.as_bytes(0), Some(&[30, 20, 10, 255][..]));
     }
 
-    /// Makes the pictures for a clip with no window open and prints when each was made
-    /// and for what time, never the picture: `REPLAY_TEST_CLIP` names the clip.
+    #[test]
+    fn the_pictures_shown_are_made_first() {
+        // Three places across six pictures: the three shown, then the rest.
+        assert_eq!(order(6, 3), [0, 2, 4, 1, 3, 5]);
+        // Every picture shown, or more places than pictures: plainly in order.
+        assert_eq!(order(4, 4), [0, 1, 2, 3]);
+        assert_eq!(order(2, 5), [0, 1]);
+        // Nothing known of the strip yet.
+        assert_eq!(order(3, 0), [0, 1, 2]);
+        assert!(order(0, 4).is_empty());
+    }
+
+    /// Makes the pictures for a clip with no window open and prints the time each is
+    /// for, never the picture, then how long they take to arrive on one thread and on
+    /// several: `REPLAY_TEST_CLIP` names the clip, `REPLAY_TEST_SHOWN` how many fit
+    /// across the bar (13 if not given).
     #[test]
     #[ignore = "needs a clip named by REPLAY_TEST_CLIP"]
     fn a_real_clip_gives_pictures_along_its_length() {
+        use futures::StreamExt;
+        use std::time::Instant;
+
         let clip = PathBuf::from(std::env::var_os("REPLAY_TEST_CLIP").expect("a clip"));
+        let shown = std::env::var("REPLAY_TEST_SHOWN").map_or(13, |shown| shown.parse().unwrap());
         let length = replay_core::mp4::duration(&clip)
             .expect("a length")
             .as_secs_f64();
+        let times = times(length);
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         }
-        let started = std::time::Instant::now();
-        let stills = Stills::open(&clip, WITHIN).unwrap();
-        for time in times(length) {
-            let (at, picture) = stills.at(time).unwrap();
+        {
+            let stills = Stills::open(&clip, WITHIN).unwrap();
+            for time in &times {
+                let (at, picture) = stills.at(*time).unwrap();
+                println!(
+                    "asked {:.3} got {:.3}, {}x{}",
+                    time.as_secs_f64(),
+                    at.as_secs_f64(),
+                    picture.width(),
+                    picture.height(),
+                );
+            }
+        }
+
+        let order = order(times.len(), shown);
+        let on_show: Vec<usize> = order.iter().copied().take(shown.min(times.len())).collect();
+        for threads in [1, 2, 4, 8] {
+            let (made, pictures) = futures::channel::mpsc::unbounded();
+            let started = Instant::now();
+            let _making = start_on(threads, clip.clone(), times.clone(), order.clone(), made);
+            let arrived: Vec<(usize, Duration)> = futures::executor::block_on(
+                pictures
+                    .map(|(place, _)| (place, started.elapsed()))
+                    .collect(),
+            );
+            let mut places: Vec<usize> = arrived.iter().map(|(place, _)| *place).collect();
+            places.sort_unstable();
+            assert_eq!(places, (0..times.len()).collect::<Vec<_>>(), "each once");
+            let bar_full = arrived
+                .iter()
+                .filter(|(place, _)| on_show.contains(place))
+                .map(|(_, at)| *at)
+                .max();
             println!(
-                "asked {:.3} got {:.3}, {}x{}, {} ms in",
-                time.as_secs_f64(),
-                at.as_secs_f64(),
-                picture.width(),
-                picture.height(),
-                started.elapsed().as_millis()
+                "{threads} threads: first {} ms, the {} shown {} ms, all {} {} ms",
+                arrived[0].1.as_millis(),
+                on_show.len(),
+                bar_full.unwrap_or_default().as_millis(),
+                arrived.len(),
+                arrived.last().unwrap().1.as_millis()
             );
         }
     }
