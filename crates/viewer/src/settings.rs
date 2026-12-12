@@ -6,14 +6,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString, Task, Window, anchored,
-    canvas, deferred, div, point, prelude::*, px,
+    Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
+    Subscription, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 use replay_core::config::{ClipTarget, Codec, Config, Hotkeys, PcAudio, Sounds, System};
 use replay_core::displays::{self, Display};
 use replay_core::games;
-use replay_core::hotkey::Hotkey;
+use replay_core::hotkey::{self, Hotkey};
 use replay_core::library::Library;
 use replay_core::sound::{self, Devices, Kind};
 
@@ -152,8 +152,14 @@ pub struct Settings {
     draft: Config,
     /// The hotkey that is waiting for the key it becomes.
     capturing: Option<Key>,
+    /// The key that has gone down for it and not yet come up, as a key that is pressed,
+    /// and the wait that makes it one that is held (`hotkey::HOLD`). Dropped, the wait
+    /// is over.
+    pressing: Option<(Hotkey, Task<()>)>,
     /// What hears that key: one for each hotkey, in `Key`'s order.
     keys: [FocusHandle; 2],
+    /// Each of those losing the keyboard, which ends its wait.
+    _blurred: [Subscription; 2],
     /// Where each slider is on screen, for turning a mouse position into a value.
     sliders: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// The slider being dragged. Its setting is saved when it is let go.
@@ -192,19 +198,34 @@ pub struct Saved(pub Config);
 impl EventEmitter<Saved> for Settings {}
 
 impl Settings {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let path = Config::path();
         let (saved, unreadable) = match Config::load(&path) {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(e.to_string().into())),
         };
+        let keys = [cx.focus_handle(), cx.focus_handle()];
+        // A box that loses the keyboard, to a click elsewhere or another window, stops
+        // waiting: a key that went down in it would never be heard coming up, and would
+        // be taken for one that is held.
+        let _blurred = [Key::Clip, Key::Record].map(|key| {
+            cx.on_blur(&keys[key as usize], window, move |this, _, cx| {
+                if this.capturing == Some(key) {
+                    this.capturing = None;
+                    this.pressing = None;
+                    cx.notify();
+                }
+            })
+        });
         let mut settings = Self {
             path,
             draft: saved.clone(),
             saved,
             unreadable,
             capturing: None,
-            keys: [cx.focus_handle(), cx.focus_handle()],
+            pressing: None,
+            keys,
+            _blurred,
             sliders: Default::default(),
             sliding: None,
             displays: displays::connected(),
@@ -400,18 +421,25 @@ impl Settings {
         cx.notify();
     }
 
-    /// A key pressed while waiting for the new hotkey. Escape gives up; a key the
-    /// recorder cannot listen for is ignored, so the wait goes on. A key that is the
-    /// other hotkey already is refused: the recorder would hear it as the clip key alone.
+    /// A key going down while waiting for the new hotkey. Escape gives up; a key the
+    /// recorder cannot listen for is ignored, so the wait goes on. The key is not the
+    /// hotkey yet: let go it is one that is pressed (`key_released`), and still down
+    /// after `hotkey::HOLD` it is one that is held.
     fn key_pressed(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(key) = self.capturing else {
+        if self.capturing.is_none() {
             return;
-        };
+        }
         cx.stop_propagation();
         let pressed = &event.keystroke;
         if pressed.key == "escape" {
             self.capturing = None;
+            self.pressing = None;
             cx.notify();
+            return;
+        }
+        // The key repeating as it is kept down is the press already heard, and one that
+        // was down before the box was clicked is not a press at all.
+        if event.is_held {
             return;
         }
         let held = pressed.modifiers;
@@ -424,19 +452,41 @@ impl Settings {
         ) else {
             return;
         };
-        self.capturing = None;
-        if key.other().of(&self.draft.hotkeys) == hotkey {
-            self.problem = Some(
-                format!(
-                    "{hotkey} is the {} already. Pick another key.",
-                    key.other().named()
-                )
-                .into(),
-            );
+        let wait = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(hotkey::HOLD).await;
+            let _ = this.update(cx, |this, cx| this.set_hotkey(hotkey.held(), cx));
+        });
+        // A key going down while another is still down takes its place.
+        self.pressing = Some((hotkey, wait));
+        cx.notify();
+    }
+
+    /// A key coming up while waiting for the new hotkey: the one that went down for it,
+    /// let go before it had been held, is the hotkey as a key that is pressed.
+    fn key_released(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        let Some((hotkey, _)) = &self.pressing else {
+            return;
+        };
+        cx.stop_propagation();
+        // Told by the key alone: the modifiers may have been let go first.
+        if is_key(*hotkey, &event.keystroke.key) {
+            let hotkey = *hotkey;
+            self.set_hotkey(hotkey, cx);
+        }
+    }
+
+    /// Ends the wait with the hotkey it was for set to this, pressed or held. One whose
+    /// keys are the other hotkey's already is refused.
+    fn set_hotkey(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
+        self.pressing = None;
+        let Some(key) = self.capturing.take() else {
+            return;
+        };
+        self.problem = taken(key, hotkey, &self.draft.hotkeys).map(Into::into);
+        if self.problem.is_some() {
             cx.notify();
             return;
         }
-        self.problem = None;
         self.change(cx, |draft| match key {
             Key::Clip => draft.hotkeys.clip = hotkey,
             Key::Record => draft.hotkeys.record = hotkey,
@@ -551,10 +601,11 @@ impl Settings {
 
     fn hotkey_row(&self, key: Key, cx: &mut Context<Self>) -> impl IntoElement {
         let capturing = self.capturing == Some(key);
-        let label: SharedString = if capturing {
-            "Press a key\u{2026}".into()
-        } else {
-            key.of(&self.draft.hotkeys).to_string().into()
+        let label: SharedString = match &self.pressing {
+            // The key that is down, until it is let go or has been held.
+            Some((pressing, _)) if capturing => pressing.to_string().into(),
+            _ if capturing => "Press or hold a key\u{2026}".into(),
+            _ => key.of(&self.draft.hotkeys).to_string().into(),
         };
         let (name, about) = match key {
             Key::Clip => ("Clip hotkey", ""),
@@ -588,11 +639,15 @@ impl Settings {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.capturing = Some(key);
+                    this.pressing = None;
                     window.focus(&this.keys[key as usize], cx);
                     cx.notify();
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     this.key_pressed(event, cx);
+                }))
+                .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                    this.key_released(event, cx);
                 }))
                 .child(label),
         )
@@ -1265,7 +1320,26 @@ fn hotkey_from(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Opti
         }
     }
     written.push_str(key);
-    Hotkey::parse(&written).ok()
+    // The window's names for keys are never one that is held: that is told by the wait.
+    Hotkey::parse(&written).ok().map(Hotkey::keys)
+}
+
+/// Whether a key the window names is the hotkey's own key, whatever modifiers go with it.
+fn is_key(hotkey: Hotkey, key: &str) -> bool {
+    hotkey_from(false, false, false, false, key).is_some_and(|named| named.key == hotkey.key)
+}
+
+/// Why a hotkey cannot be set to this: its keys are the other hotkey's already, pressed
+/// or held, and the recorder would hear them as the clip key alone.
+fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
+    let other = key.other();
+    other.of(hotkeys).same_keys(hotkey).then(|| {
+        format!(
+            "{} is the {} already. Pick another key.",
+            hotkey.keys(),
+            other.named()
+        )
+    })
 }
 
 /// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
@@ -1456,6 +1530,41 @@ mod tests {
         assert_eq!(Key::Clip.other(), Key::Record);
         assert_eq!(Key::Record.other().of(&hotkeys), hotkeys.clip);
         assert_eq!(Key::Clip.other().named(), "recording hotkey");
+    }
+
+    #[test]
+    fn the_key_let_go_is_told_from_the_one_that_went_down() {
+        let down = hotkey_from(false, true, false, false, "f7").unwrap();
+        assert!(!down.hold, "a press names a key that is pressed");
+        // Whatever has become of the modifiers by then.
+        assert!(is_key(down, "f7"));
+        assert!(!is_key(down, "f8"));
+        assert!(!is_key(down, "alt"));
+        assert!(!is_key(down, "backspace"));
+        // Kept down, it is the same keys with the mark after them.
+        assert_eq!(down.held().to_string(), "Alt+F7 (hold)");
+    }
+
+    #[test]
+    fn keys_that_are_the_other_hotkey_s_are_refused_pressed_or_held() {
+        let hotkeys = Hotkeys::default();
+        let (clip, record) = (hotkeys.clip, hotkeys.record);
+        assert_eq!(taken(Key::Clip, clip.held(), &hotkeys), None);
+        assert_eq!(taken(Key::Record, record.held(), &hotkeys), None);
+        let said = "F7 is the clip hotkey already. Pick another key.";
+        assert_eq!(taken(Key::Record, clip, &hotkeys).as_deref(), Some(said));
+        assert_eq!(
+            taken(Key::Record, clip.held(), &hotkeys).as_deref(),
+            Some(said)
+        );
+        let held = Hotkeys {
+            clip,
+            record: record.held(),
+        };
+        assert_eq!(
+            taken(Key::Clip, record, &held).as_deref(),
+            Some("Alt+F7 is the recording hotkey already. Pick another key.")
+        );
     }
 
     #[test]

@@ -562,10 +562,7 @@ impl Gallery {
             return div().flex_1().min_w_0().into_any_element();
         };
         let name: SharedString = recording.game.into();
-        let how_to_stop: SharedString = match recording.stop {
-            Some(key) => format!("Press {key} to stop recording").into(),
-            None => "No recording hotkey is set".into(),
-        };
+        let how_to_stop: SharedString = format::how_to_stop(recording.stop).into();
         div()
             .id("recording")
             .flex_1()

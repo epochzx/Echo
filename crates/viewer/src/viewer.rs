@@ -72,7 +72,7 @@ pub struct Viewer {
 
 impl Viewer {
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = cx.new(Settings::new);
+        let settings = cx.new(|cx| Settings::new(window, cx));
         let library = Library::new(&settings.read(cx).saved().library_dir);
         // `REPLAY_SHOW=player` opens on the newest clip, for a look without a click.
         let played = ["player", "playing", "trimmed"]
