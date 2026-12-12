@@ -415,7 +415,7 @@ mod tests {
             ends.fold(0., f32::max)
         };
         assert!(lasts(&saved) < lasts(&started) - 0.1);
-        // And nothing in it is as high as the one that was harsh (784 and 1176 Hz).
+        // And it tops out where the harsh one started (784 Hz, with 1176 Hz over it).
         assert!(saved.notes.iter().all(|tone| tone.pitch < 800.));
     }
 
@@ -423,10 +423,10 @@ mod tests {
     fn the_sounds_keep_clear_of_the_ones_turned_down() {
         for cue in CUES {
             let sound = cue.sound();
-            // Not the first set ("too arcade-y, too bubbly"), which was bare tones, a
-            // quick fifth up for a clip: a note with a clear start carries overtones,
-            // and no two notes that follow each other are a fifth apart unless they
-            // swell in.
+            // How these differ from the first set ("too arcade-y, too bubbly"), which was
+            // bare tones, a quick fifth up for a clip: a note with a clear start carries
+            // overtones, and no two notes are a fifth apart unless they swell in. That
+            // is a difference, not proof the ear hears one: only the user can say.
             for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
                 let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
                 assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
@@ -541,14 +541,23 @@ mod tests {
             pulse(0., ROOT * FIFTH, 0.002, 1.),
             pulse(0.1, ROOT * 2., 0.002, 0.85),
         ];
+        /// A clip's tone with overtones out of tune with it, as glass or a bell has.
+        const fn glass(at: f32, pitch: f32, level: f32) -> Note {
+            Note {
+                with: &[(2.76, 0.4, 0.05), (5.4, 0.2, 0.025)],
+                ..pulse(at, pitch, 0.008, level)
+            }
+        }
+        const SAVED_GLASS: &[Note] = &[glass(0., ROOT * FIFTH, 1.), glass(0.1, ROOT * 2., 0.85)];
         let made = |notes: &'static [Note], level: f32| Sound { notes, level };
         let sounds = [
             // Bloom: the ones the recorder plays.
             ("bloom-clip-saved", Cue::ClipSaved.sound()),
-            // The same clip sound with one thing changed: a fourth lower, and with a
-            // harder start.
+            // The same clip sound with one thing changed: a fourth lower, with a harder
+            // start, and with a bell's overtones in place of its octave.
             ("bloom-clip-saved-lower", made(SAVED_LOWER, 0.5)),
             ("bloom-clip-saved-firmer", made(SAVED_FIRMER, 0.5)),
+            ("bloom-clip-saved-glass", made(SAVED_GLASS, 0.5)),
             ("bloom-recording-started", Cue::RecordingStarted.sound()),
             ("bloom-recording-ended", Cue::RecordingEnded.sound()),
             // Each at the level that makes it about as loud as the recorder's own.
