@@ -492,15 +492,17 @@ impl Capture {
 
     /// The size of the recorded picture for a window or display of this size: scaled down
     /// to `height` lines in its shape, or its own size at Source or when it has no more
-    /// lines than that. Both numbers are even, which the encoder needs.
+    /// lines than that. Both numbers are even, which the encoder needs, and never under 2:
+    /// a window one pixel across would otherwise be a picture of none.
     pub fn picture_size(&self, display_width: u32, display_height: u32) -> (u32, u32) {
+        let even = |side: u32| (side & !1).max(2);
         let lines = match self.height {
             Height::Lines(lines) if lines < display_height => lines,
-            _ => return (display_width & !1, display_height & !1),
+            _ => return (even(display_width), even(display_height)),
         };
         let width = u64::from(display_width) * u64::from(lines) / u64::from(display_height);
         // To the nearest even number.
-        (((width + 1) & !1) as u32, lines & !1)
+        ((((width + 1) & !1) as u32).max(2), even(lines))
     }
 }
 
@@ -747,6 +749,12 @@ mod tests {
         assert_eq!(source.picture_size(2560, 1440), (2560, 1440));
         assert_eq!(source.picture_size(3840, 2160), (3840, 2160));
         assert_eq!(source.picture_size(1279, 721), (1278, 720));
+        // A window one pixel wide or high, or one that scales to nothing across, is still
+        // a picture: 2 is the least either way.
+        assert_eq!(source.picture_size(1, 1), (2, 2));
+        assert_eq!(source.picture_size(0, 1080), (2, 1080));
+        assert_eq!(at(720).picture_size(1, 1440), (2, 720));
+        assert_eq!(at(720).picture_size(3, 1440), (2, 720));
     }
 
     #[test]
