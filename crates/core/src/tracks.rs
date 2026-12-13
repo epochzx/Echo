@@ -6,7 +6,9 @@
 //! else the lone sounds left, together. Clips made before 13 Dec 2026 hold seven, one for
 //! every way of hearing the three together. Every track but the first is marked off in
 //! the file: Windows' writer marks them all on, and some players then play them all at
-//! once. Nothing moves in the file for that; one bit per track changes.
+//! once. Windows' own players go by neither mark: they play the track that says it is
+//! the most sound a second, the last of those alike, so every track but the first is made
+//! to say it is less. Nothing moves in the file for either; a few bytes per track change.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -92,10 +94,21 @@ pub fn settle(path: &Path) {
     }
 }
 
-/// Marks every sound track after the first as off by default.
-pub fn play_first_sound_track_only(path: &Path) -> io::Result<()> {
+/// Marks every sound track after the first as off by default, and as less sound a second
+/// than the first, which is what Windows' own players choose by. True when the file
+/// changed. The file keeps its date: a clip's place among the others is by when it was
+/// saved.
+pub fn play_first_sound_track_only(path: &Path) -> io::Result<bool> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let length = file.metadata()?.len();
+    let details = file.metadata()?;
+    let changed = first_sound_track_only_in(&mut file, details.len())?;
+    if changed {
+        file.set_modified(details.modified()?)?;
+    }
+    Ok(changed)
+}
+
+fn first_sound_track_only_in(file: &mut std::fs::File, length: u64) -> io::Result<bool> {
     let mut at = 0;
     // The file is a row of boxes. The one named `moov` describes the tracks; the rest,
     // nearly all of the file, is the frames themselves and is stepped over unread.
@@ -119,21 +132,26 @@ pub fn play_first_sound_track_only(path: &Path) -> io::Result<()> {
         if &header[4..8] == b"moov" {
             let mut moov = vec![0; (size - start) as usize];
             file.read_exact(&mut moov)?;
-            if turn_off_extra_sound_tracks(&mut moov) > 0 {
-                file.seek(SeekFrom::Start(at + start))?;
-                file.write_all(&moov)?;
+            let before = moov.clone();
+            turn_off_extra_sound_tracks(&mut moov);
+            if moov == before {
+                return Ok(false);
             }
-            return Ok(());
+            file.seek(SeekFrom::Start(at + start))?;
+            file.write_all(&moov)?;
+            return Ok(true);
         }
         at += size;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Works on the contents of a `moov` box. Returns how many tracks it turned off.
 fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
     let mut sound_tracks = 0;
     let mut turned_off = 0;
+    // What the first sound track says it holds a second: at most, and on average.
+    let mut first = None;
     let tracks: Vec<_> = boxes(moov, b"trak").collect();
     for track in tracks {
         let inside = &moov[track.clone()];
@@ -147,9 +165,17 @@ fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
             continue;
         }
         sound_tracks += 1;
+        let rates = stated_rates(inside);
         if sound_tracks == 1 {
+            first = rates.first().map(|&at| read_rates(&inside[at..]));
             continue;
         }
+        if let Some(first) = first {
+            for at in rates {
+                say_less_than(&mut moov[track.start + at..], first);
+            }
+        }
+        let inside = &moov[track.clone()];
         let header = boxes(inside, b"tkhd").next();
         // One byte of version, three of flags; "on" is the lowest bit of the last.
         if let Some(flags) = header.and_then(|header| moov[track][header].get_mut(3)) {
@@ -158,6 +184,128 @@ fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
         }
     }
     turned_off
+}
+
+/// Where in a sound track's contents it says how much sound it holds a second, as the
+/// two numbers that follow each other there: at most, then on average. The `esds` box's
+/// first, then any `btrt` box's. Empty for a track that says nowhere we know.
+fn stated_rates(track: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut esds = None;
+    let mut btrt = None;
+    let within = |outer: Range<usize>, inner: Range<usize>| {
+        outer.start + inner.start..outer.start + inner.end
+    };
+    for media in boxes(track, b"mdia") {
+        for information in boxes(&track[media.clone()], b"minf") {
+            let information = within(media.clone(), information);
+            for table in boxes(&track[information.clone()], b"stbl") {
+                let table = within(information.clone(), table);
+                for described in boxes(&track[table.clone()], b"stsd") {
+                    let described = within(table.clone(), described);
+                    // Version and flags, then how many descriptions follow.
+                    let Some(entries) = described.start.checked_add(8) else {
+                        continue;
+                    };
+                    if entries > described.end {
+                        continue;
+                    }
+                    for entry in boxes(&track[entries..described.end], b"mp4a") {
+                        let entry = within(entries..described.end, entry);
+                        // Six unused bytes, a reference, then the version of what follows
+                        // and its 20 bytes, 16 more for version 1 and 36 for version 2.
+                        let Some(version) = track.get(entry.start + 8..entry.start + 10) else {
+                            continue;
+                        };
+                        let extra = match u16::from_be_bytes([version[0], version[1]]) {
+                            0 => 0,
+                            1 => 16,
+                            2 => 36,
+                            _ => continue,
+                        };
+                        let inner = entry.start + 28 + extra;
+                        if inner > entry.end {
+                            continue;
+                        }
+                        for (kind, at) in [(b"esds", &mut esds), (b"btrt", &mut btrt)] {
+                            if let Some(found) = boxes(&track[inner..entry.end], kind).next() {
+                                *at = Some(within(inner..entry.end, found));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(esds) = esds
+        && let Some(at) = rates_in_esds(&track[esds.clone()])
+    {
+        found.push(esds.start + at);
+    }
+    // Its room for what the decoder may keep, then the two.
+    if let Some(btrt) = btrt
+        && btrt.len() >= 12
+    {
+        found.push(btrt.start + 4);
+    }
+    found
+}
+
+/// Where in an `esds` box's contents its two numbers of sound a second are: past its
+/// version and flags, inside the description of the stream (tag 3), inside the
+/// description of its decoder (tag 4), past what kind of sound it is and the room the
+/// decoder needs.
+fn rates_in_esds(esds: &[u8]) -> Option<usize> {
+    // A tag, then its length in one to four bytes, each but the last with its top bit set.
+    let past_tag = |at: usize, tag: u8| -> Option<usize> {
+        if *esds.get(at)? != tag {
+            return None;
+        }
+        let mut at = at + 1;
+        for _ in 0..4 {
+            let byte = *esds.get(at)?;
+            at += 1;
+            if byte & 0x80 == 0 {
+                return Some(at);
+            }
+        }
+        None
+    };
+    let mut at = past_tag(4, 3)?;
+    // The stream's number, then what more it says, each by a bit.
+    let flags = *esds.get(at + 2)?;
+    at += 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*esds.get(at)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let at = past_tag(at, 4)? + 5;
+    (at + 8 <= esds.len()).then_some(at)
+}
+
+fn read_rates(at: &[u8]) -> [u32; 2] {
+    let number = |from: usize| u32::from_be_bytes(at[from..from + 4].try_into().unwrap());
+    [number(0), number(4)]
+}
+
+/// Has the two numbers at the start of `at` say less than `first`'s, by a whole
+/// thousand: Windows compares them in thousands, so 192001 is no more than 192000. A
+/// number already less, and one where the first says nothing (0), is left as it is.
+fn say_less_than(at: &mut [u8], first: [u32; 2]) {
+    let now = read_rates(at);
+    for (n, (now, first)) in now.into_iter().zip(first).enumerate() {
+        let thousands = first / 1000;
+        if thousands < 2 || now / 1000 < thousands {
+            continue;
+        }
+        let less = (thousands - 1) * 1000;
+        at[n * 4..n * 4 + 4].copy_from_slice(&less.to_be_bytes());
+    }
 }
 
 /// The contents of each box named `kind` directly inside `data`, as ranges of `data`.
@@ -315,6 +463,179 @@ mod tests {
         let before = moov.clone();
         assert_eq!(turn_off_extra_sound_tracks(&mut moov), 0);
         assert_eq!(moov, before);
+    }
+
+    /// An `esds` box's contents saying these two numbers, its lengths in one byte or, as
+    /// some writers do, in four.
+    fn esds(rates: [u32; 2], long: bool) -> Vec<u8> {
+        let tagged = |tag: u8, inside: Vec<u8>| {
+            let mut made = vec![tag];
+            if long {
+                made.extend([0x80, 0x80, 0x80]);
+            }
+            made.push(inside.len() as u8);
+            made.extend(inside);
+            made
+        };
+        let mut decoder = vec![0x40, 0x15, 0, 0, 0];
+        decoder.extend(rates[0].to_be_bytes());
+        decoder.extend(rates[1].to_be_bytes());
+        decoder.extend(tagged(5, vec![0x11, 0x90]));
+        let mut stream = vec![0, 1, 0];
+        stream.extend(tagged(4, decoder));
+        stream.extend(tagged(6, vec![2]));
+        [vec![0; 4], tagged(3, stream)].concat()
+    }
+
+    /// A sound track that is on and says these numbers in its `esds`, and in a `btrt` too
+    /// when given one.
+    fn rated(rates: [u32; 2], btrt: Option<[u32; 2]>, long: bool) -> Vec<u8> {
+        let header = make(b"tkhd", &[0, 0, 0, 7, 9, 9, 9, 9]);
+        let mut handler = vec![0; 8];
+        handler.extend_from_slice(b"soun");
+        let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        entry.extend([0; 20]);
+        entry.extend(make(b"esds", &esds(rates, long)));
+        if let Some(btrt) = btrt {
+            let mut inside = 6144u32.to_be_bytes().to_vec();
+            inside.extend(btrt[0].to_be_bytes());
+            inside.extend(btrt[1].to_be_bytes());
+            entry.extend(make(b"btrt", &inside));
+        }
+        let described = [vec![0, 0, 0, 0, 0, 0, 0, 1], make(b"mp4a", &entry)].concat();
+        let table = make(b"stbl", &make(b"stsd", &described));
+        let media = [make(b"hdlr", &handler), make(b"minf", &table)].concat();
+        make(b"trak", &[header, make(b"mdia", &media)].concat())
+    }
+
+    /// What each track in a `moov`'s contents says it holds a second, every place it says.
+    fn rates(moov: &[u8]) -> Vec<Vec<[u32; 2]>> {
+        boxes(moov, b"trak")
+            .map(|track| {
+                let inside = &moov[track];
+                stated_rates(inside)
+                    .into_iter()
+                    .map(|at| read_rates(&inside[at..]))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_track_but_the_first_says_it_holds_less_a_second() {
+        // As Windows' writer leaves a clip of four: the mix and the game's sound alike.
+        let mut moov = [
+            track(b"vide"),
+            rated([192_000; 2], None, false),
+            rated([192_000; 2], None, false),
+            rated([96_000; 2], None, false),
+            rated([96_000; 2], None, false),
+        ]
+        .concat();
+        assert_eq!(turn_off_extra_sound_tracks(&mut moov), 3);
+        assert_eq!(
+            rates(&moov),
+            [
+                vec![],
+                vec![[192_000; 2]],
+                vec![[191_000; 2]],
+                vec![[96_000; 2]],
+                vec![[96_000; 2]]
+            ]
+        );
+        assert_eq!(on(&moov), [true, true, false, false, false]);
+        // A second time changes nothing.
+        let once = moov.clone();
+        turn_off_extra_sound_tracks(&mut moov);
+        assert_eq!(moov, once);
+    }
+
+    #[test]
+    fn a_track_that_says_more_than_the_first_is_brought_under_it_everywhere_it_says() {
+        // As ffmpeg writes: what was measured, in both boxes, and in the long lengths.
+        let first = [192_000, 190_522];
+        let mut moov = [
+            rated(first, Some(first), true),
+            rated([192_090; 2], Some([192_090; 2]), true),
+            rated([96_439; 2], Some([96_439; 2]), true),
+        ]
+        .concat();
+        turn_off_extra_sound_tracks(&mut moov);
+        assert_eq!(
+            rates(&moov),
+            [
+                vec![first, first],
+                vec![[191_000, 189_000]; 2],
+                vec![[96_439; 2]; 2]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_first_track_that_says_nothing_leaves_the_others_as_they_are() {
+        let mut moov = [rated([0; 2], None, false), rated([192_000; 2], None, false)].concat();
+        turn_off_extra_sound_tracks(&mut moov);
+        assert_eq!(rates(&moov), [vec![[0; 2]], vec![[192_000; 2]]]);
+        assert_eq!(on(&moov), [true, false]);
+    }
+
+    #[test]
+    fn an_esds_that_is_cut_short_is_not_read() {
+        let whole = esds([192_000; 2], false);
+        assert!(rates_in_esds(&whole).is_some());
+        for length in 0..whole.len() - 4 {
+            // Cut before the second number ends, there are not two numbers to read.
+            let cut = &whole[..length];
+            if let Some(at) = rates_in_esds(cut) {
+                assert!(at + 8 <= cut.len());
+            }
+        }
+    }
+
+    /// Makes every clip and recording under `ECHO_SETTLE_FOLDER` play its first sound
+    /// track in other players, as a clip saved now does: a library from before that.
+    /// Each file keeps its length and its date; one being written (`.partial`) is skipped.
+    /// `ECHO_SETTLE_FOLDER=<folder> cargo test -p echo-core settle_a_folder -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn settle_a_folder() {
+        let folder = std::path::PathBuf::from(std::env::var("ECHO_SETTLE_FOLDER").unwrap());
+        let mut folders = vec![folder];
+        let (mut changed, mut alike, mut failed) = (0, 0, 0);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if path
+                    .extension()
+                    .is_none_or(|kind| !kind.eq_ignore_ascii_case("mp4"))
+                {
+                    continue;
+                }
+                let before = std::fs::metadata(&path).unwrap();
+                match play_first_sound_track_only(&path) {
+                    Ok(true) => changed += 1,
+                    Ok(false) => alike += 1,
+                    Err(e) => {
+                        failed += 1;
+                        println!("left as it was: {} ({e})", path.display());
+                        continue;
+                    }
+                }
+                let after = std::fs::metadata(&path).unwrap();
+                assert_eq!(after.len(), before.len(), "{}", path.display());
+                assert_eq!(
+                    after.modified().unwrap(),
+                    before.modified().unwrap(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+        println!("{changed} changed, {alike} already right, {failed} left as they were");
     }
 
     #[test]
