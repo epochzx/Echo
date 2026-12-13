@@ -1747,8 +1747,19 @@ impl Render for Settings {
                                 cx,
                             )),
                     ))
-                    // The page's foot: the air under the last section.
-                    .child(div().h_6()),
+                    // The page's foot: which version of Echo this is, and the air under it.
+                    .child(
+                        div()
+                            .mx_auto()
+                            .w_full()
+                            .max_w(px(PAGE_WIDTH))
+                            .px_6()
+                            .pt_4()
+                            .pb_6()
+                            .text_xs()
+                            .text_color(theme::faint())
+                            .child(version()),
+                    ),
             )
             // After the scrolling box, so it is laid out by the time this looks.
             .child(moved)
@@ -2051,6 +2062,11 @@ fn placed(section: gpui::Div) -> gpui::Div {
         .child(section)
 }
 
+/// Which version of Echo this is, as the page's foot says it.
+fn version() -> String {
+    format!("v.{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// A titled block of settings.
 fn section(which: Section) -> gpui::Div {
     let title = which.title();
@@ -2319,6 +2335,12 @@ mod tests {
             }
         }
         assert_eq!(seen, (0..tops.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_foot_says_the_version_as_the_workspace_has_it() {
+        assert_eq!(version(), format!("v.{}", env!("CARGO_PKG_VERSION")));
+        assert!(version().starts_with("v.0."));
     }
 
     #[test]
