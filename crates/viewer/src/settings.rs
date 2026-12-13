@@ -1866,10 +1866,26 @@ impl Render for Settings {
                             .child(
                                 div()
                                     .id("release-notes")
+                                    .group("release-notes")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(theme::text()))
                                     .on_click(|_, _, cx| cx.open_url(RELEASE_NOTES))
-                                    .child("Release notes \u{2197}"),
+                                    .child("Release notes")
+                                    // A drawing takes no colour from what it is in, so it
+                                    // brightens with the words by the group's hover.
+                                    .child(
+                                        gpui::svg()
+                                            .data(ARROW)
+                                            .size(px(10.))
+                                            .flex_none()
+                                            .text_color(theme::faint())
+                                            .group_hover("release-notes", |style| {
+                                                style.text_color(theme::text())
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -2184,6 +2200,8 @@ const UPDATES_OFF: &str = concat!(
 
 /// Where the page's foot sends the browser for every version's notes.
 const RELEASE_NOTES: &str = "https://github.com/epochzx/Echo/releases";
+/// The short, thick arrow after its words: the text font's own `↗` is thin and small.
+const ARROW: &[u8] = include_bytes!("../assets/arrow.svg");
 
 /// Which version of Echo this is, as the page's foot says it.
 fn version() -> String {
