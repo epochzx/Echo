@@ -4,13 +4,21 @@
 //!
 //! Only the viewer goes online for one, and only to the public repository that holds
 //! nothing but releases. An update is never applied with a session being recorded. On its
-//! own it waits for no game to be open too: at sign-in, before the recorder starts, and as
-//! the viewer is opened, before its window shows. Asked for in the window, it goes ahead
-//! with a game open, and the replay buffer starts again empty.
+//! own it is applied only at a cold start, with no recorder running: at sign-in and as the
+//! viewer is opened, before the recorder starts and the window shows, the releases are
+//! looked at and an update found is downloaded and applied there and then
+//! ([`fetch_cold`]). Opened with the recorder running, the viewer only downloads one, and
+//! its top bar offers it. Asked for in the window, it goes ahead with a game open, and the
+//! replay buffer starts again empty.
 //!
 //! With Automatic Updates off (`System::auto_update`), none of that happens on its own:
 //! Echo looks only when Check for Updates is pressed in the settings, and applies only
 //! when Restart to Update is.
+
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use echo_core::config::{Config, ConfigError};
 use echo_core::control::Status;
@@ -59,18 +67,83 @@ pub fn automatic(settings: &Result<Config, ConfigError>) -> bool {
         .map_or(true, |config| config.system.auto_update)
 }
 
+/// How long a cold start waits for the releases to answer before it opens without an
+/// update. ⚠️ Velopack's GitHub source asks with no time limit of its own.
+const ANSWER_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long a cold start then waits for an update the releases name to download: a delta
+/// is about 2 MB, the whole app about 50.
+const DOWNLOAD_PATIENCE: Duration = Duration::from_secs(30);
+
+/// The cold start's look, when it was made: [`fetch`] takes its answer rather than asking
+/// again, and waits for it if it is still downloading. Two downloads at once would not do:
+/// Velopack lets one run, and the other fails as if nothing were waiting.
+static COLD: Mutex<Option<JoinHandle<Option<String>>>> = Mutex::new(None);
+
 /// Looks for a newer release and downloads it, to be applied later. The version now
 /// waiting, if any: one downloaded before counts. `None` too when this copy was not
 /// installed or the releases cannot be reached. Blocks while it downloads.
 pub fn fetch() -> Option<String> {
+    let cold = COLD.lock().ok().and_then(|mut cold| cold.take());
+    match cold {
+        Some(looking) => looking.join().ok().flatten(),
+        None => look(None),
+    }
+}
+
+/// At a cold start, before the recorder starts and the window shows: looks for a newer
+/// release and downloads it, so that [`apply`] straight after finds it waiting. Waits up to
+/// [`ANSWER_PATIENCE`] for the releases to answer, then, for an update they name, up to
+/// [`DOWNLOAD_PATIENCE`] for it to download. Past either, it gives up waiting and the look
+/// goes on unseen, for [`fetch`] to finish: the window offers the update when it is down,
+/// and the next cold start applies it.
+pub fn fetch_cold() {
+    let (said, heard) = mpsc::channel();
+    let looking = std::thread::spawn(move || look(Some(said)));
+    wait_cold(&heard, ANSWER_PATIENCE, DOWNLOAD_PATIENCE);
+    if let Ok(mut cold) = COLD.lock() {
+        *cold = Some(looking);
+    }
+}
+
+/// [`fetch`]'s work, telling `said` whether the releases named an update to download: its
+/// end, dropped, says the download is over.
+fn look(said: Option<Sender<bool>>) -> Option<String> {
     let manager = manager()?;
-    if let Ok(UpdateCheck::UpdateAvailable(update)) = manager.check_for_updates() {
-        // A failed download leaves nothing waiting, and is tried again next time.
-        let _ = manager.download_updates(&update, None);
+    match manager.check_for_updates() {
+        Ok(UpdateCheck::UpdateAvailable(update)) => {
+            if let Some(said) = &said {
+                let _ = said.send(true);
+            }
+            // A failed download leaves nothing waiting, and is tried again next time.
+            let _ = manager.download_updates(&update, None);
+        }
+        _ => {
+            if let Some(said) = &said {
+                let _ = said.send(false);
+            }
+        }
     }
     manager
         .get_update_pending_restart()
         .map(|waiting| waiting.Version)
+}
+
+/// Waits on a look ([`look`]) as a cold start does: for its answer, then for a download it
+/// names. Whether the look ended in time.
+fn wait_cold(heard: &Receiver<bool>, answer: Duration, download: Duration) -> bool {
+    match heard.recv_timeout(answer) {
+        // An update named: its download is over when the look ends.
+        Ok(true) => matches!(
+            heard.recv_timeout(download),
+            Err(RecvTimeoutError::Disconnected)
+        ),
+        // Nothing newer, or the releases could not be reached: nothing to wait for.
+        Ok(false) => true,
+        // Ended without a word: this copy was not installed.
+        Err(RecvTimeoutError::Disconnected) => true,
+        Err(RecvTimeoutError::Timeout) => false,
+    }
 }
 
 /// As [`fetch`], for Check for Updates: why nothing was found, when it was not that there
@@ -204,11 +277,56 @@ mod tests {
         assert_eq!(started_with(&["settings"]), ["settings", UPDATED]);
     }
 
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(50);
+
+    /// A look as a cold start makes it, saying `named` after `answer` and ending after
+    /// `download` more.
+    fn looking(named: Option<bool>, answer: Duration, download: Duration) -> Receiver<bool> {
+        let (said, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(answer);
+            if let Some(named) = named {
+                let _ = said.send(named);
+            }
+            std::thread::sleep(download);
+        });
+        heard
+    }
+
+    #[test]
+    fn a_cold_start_waits_for_an_update_to_download() {
+        let heard = looking(Some(true), SHORT, SHORT);
+        assert!(wait_cold(&heard, LONG, LONG));
+    }
+
+    #[test]
+    fn a_cold_start_waits_for_nothing_when_nothing_is_newer() {
+        // Nothing newer: it goes on at once, not when the look ends.
+        let heard = looking(Some(false), Duration::ZERO, LONG);
+        assert!(wait_cold(&heard, LONG, LONG));
+        // Not installed: the look ends without a word.
+        let heard = looking(None, Duration::ZERO, Duration::ZERO);
+        assert!(wait_cold(&heard, LONG, LONG));
+    }
+
+    #[test]
+    fn a_cold_start_gives_up_on_slow_releases() {
+        // The releases slow to answer.
+        let heard = looking(Some(true), LONG, Duration::ZERO);
+        assert!(!wait_cold(&heard, SHORT, LONG));
+        // An update slow to download.
+        let heard = looking(Some(true), Duration::ZERO, LONG);
+        assert!(!wait_cold(&heard, LONG, SHORT));
+    }
+
     /// Run from where it was built, the viewer is no installed copy: nothing is looked
     /// for, nothing waits and nothing is applied, and nothing goes online.
     #[test]
     fn a_copy_that_was_not_installed_never_updates() {
         assert!(manager().is_none());
+        fetch_cold();
+        assert_eq!(fetch(), None);
         assert_eq!(fetch(), None);
         assert_eq!(waiting(), None);
         // Asked for, it says why rather than that Echo is up to date.
