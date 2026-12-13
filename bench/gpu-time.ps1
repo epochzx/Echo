@@ -12,9 +12,13 @@
 .PARAMETER Picture
     Empty for the main display, without sound. 'moving', 'still' or a frame rate for
     made-up 1440p pictures through the frame feed, the converter and the encoder.
+
+.PARAMETER Height
+    For made-up pictures, the lines they are scaled down to on the way to the encoder.
 #>
 param(
     [string]$Picture = '',
+    [int]$Height = 0,
     [int]$Seconds = 20,
     [int]$Settle = 8
 )
@@ -38,6 +42,7 @@ function Read-Engines([int]$id) {
 
 $env:ECHO_TEST_SECONDS = $Seconds + $Settle
 if ($Picture) { $env:ECHO_TEST_PICTURE = $Picture } else { Remove-Item env:ECHO_TEST_PICTURE -ErrorAction SilentlyContinue }
+if ($Height) { $env:ECHO_TEST_HEIGHT = $Height } else { Remove-Item env:ECHO_TEST_HEIGHT -ErrorAction SilentlyContinue }
 $log = New-TemporaryFile
 $test = Start-Process $exe -ArgumentList 'what_a_recording_costs_the_gpu', '--ignored', '--nocapture' `
     -RedirectStandardOutput $log -NoNewWindow -PassThru
@@ -59,5 +64,5 @@ try {
 } finally {
     if (-not $test.HasExited) { $test.Kill() }
     Remove-Item $log
-    Remove-Item env:ECHO_TEST_SECONDS, env:ECHO_TEST_PICTURE -ErrorAction SilentlyContinue
+    Remove-Item env:ECHO_TEST_SECONDS, env:ECHO_TEST_PICTURE, env:ECHO_TEST_HEIGHT -ErrorAction SilentlyContinue
 }

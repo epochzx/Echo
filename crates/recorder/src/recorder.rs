@@ -1111,9 +1111,16 @@ mod tests {
     fn made_up_recording(seconds: u64, every: Option<i64>) -> Arc<Stats> {
         let gpu = Gpu::new().unwrap();
         let (width, height) = (2560, 1440);
+        // `ECHO_TEST_HEIGHT` scales the pictures down to that many lines, as the Recording
+        // Quality setting does.
+        let lines = std::env::var("ECHO_TEST_HEIGHT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(height, |lines: u32| lines.min(height));
+        let to = (width * lines / height / 2 * 2, lines);
         let settings = EncoderSettings {
-            width,
-            height,
+            width: to.0,
+            height: to.1,
             fps: 60,
             bitrate: 50_000_000,
             codec: Codec::H265,
@@ -1132,7 +1139,7 @@ mod tests {
         let interval = SECOND / 60;
         let mut feed = Feed {
             encoder: Arc::clone(&encoder),
-            converter: Converter::new(&gpu, (width, height), (width, height), 60).unwrap(),
+            converter: Converter::new(&gpu, (width, height), to, 60).unwrap(),
             interval,
             next: 0,
             origin: clock::now(),
