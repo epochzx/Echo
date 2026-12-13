@@ -1021,7 +1021,7 @@ impl Settings {
                                 .w(relative(clips + others))
                                 .min_w(px(8.))
                                 .rounded_full()
-                                .bg(theme::faint()),
+                                .bg(theme::other_used()),
                         )
                     })
                     .when(clips > 0., |bar| {
@@ -1052,7 +1052,7 @@ impl Settings {
                             .items_center()
                             .gap_4()
                             .child(key(theme::accent(), "Echo clips"))
-                            .child(key(theme::faint(), "Other"))
+                            .child(key(theme::other_used(), "Other"))
                             .child(key(theme::free_key(), "Free")),
                     )
                     .child(div().children(free)),

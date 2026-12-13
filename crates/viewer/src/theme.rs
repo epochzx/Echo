@@ -20,6 +20,12 @@ pub fn hover() -> Rgba {
     rgb(0x2a2d36)
 }
 
+/// The storage bar's other files on the drive, and their key dot: dark enough that the
+/// clips' blue laid over it stands out, still a step up from the track (`hover`).
+pub fn other_used() -> Rgba {
+    rgb(0x4b4e5b)
+}
+
 /// The storage bar's key dot for the free part. A step brighter than the track it
 /// stands for (`hover`): a dot that small in the track's own colour looks darker.
 pub fn free_key() -> Rgba {
