@@ -1064,8 +1064,8 @@ impl Viewer {
                             .child(div().text_color(theme::muted()).child(mic)),
                     ),
             )
-            .when_some(self.update.clone(), |bar, version| {
-                bar.child(self.update_button(version, cx))
+            .when(self.update.is_some(), |bar| {
+                bar.child(self.update_button(cx))
             })
             .child(self.tab("Clips", CLIPS, Page::Clips, cx))
             .child(self.tab("Settings", GEAR, Page::Settings, cx))
@@ -1095,7 +1095,7 @@ impl Viewer {
     }
 
     /// Shown once an update has downloaded: pressed, it is applied and Echo starts again.
-    fn update_button(&self, version: SharedString, cx: &mut Context<Self>) -> impl IntoElement {
+    fn update_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("update")
             .occlude()
@@ -1112,9 +1112,9 @@ impl Viewer {
             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx)))
             .child(icon_by_words(DOWNLOAD).text_size(px(15.)))
             .child(if self.updating {
-                SharedString::from("Updating")
+                "Updating"
             } else {
-                format!("Update to {version}").into()
+                "Restart to update"
             })
     }
 
