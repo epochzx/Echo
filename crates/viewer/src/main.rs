@@ -80,7 +80,7 @@ fn main() {
     if at_sign_in
         && !updated
         && link::look().is_none()
-        && update::apply(&[system::AT_SIGN_IN]).is_ok()
+        && update::apply(&[system::AT_SIGN_IN], false).is_ok()
     {
         return;
     }
@@ -117,7 +117,7 @@ fn main() {
     // a game, a session or a recorder yet to say what it is doing: the window opens as ever.
     if asked.is_some() && !updated {
         let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
-        if update::apply(&again).is_ok() {
+        if update::apply(&again, false).is_ok() {
             return;
         }
     }

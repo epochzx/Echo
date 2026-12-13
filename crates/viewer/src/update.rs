@@ -3,9 +3,10 @@
 //! finds no installation around it, and every call here comes to nothing.
 //!
 //! Only the viewer goes online for one, and only to the public repository that holds
-//! nothing but releases. An update is applied only with no game open and no session being
-//! recorded: at sign-in, before the recorder starts; as the viewer is opened, before its
-//! window shows; or when the user asks in the window.
+//! nothing but releases. An update is never applied with a session being recorded. On its
+//! own it waits for no game to be open too: at sign-in, before the recorder starts, and as
+//! the viewer is opened, before its window shows. Asked for in the window, it goes ahead
+//! with a game open, and the replay buffer starts again empty.
 
 use echo_core::control::Status;
 use velopack::sources::GithubSource;
@@ -69,16 +70,33 @@ pub fn may_apply(recorder: Option<Option<&Status>>) -> bool {
     }
 }
 
-/// Applies the update that is waiting. The recorder is stopped first, since the updater
-/// replaces the folder it runs from; once the viewer has ended, the updater swaps the files
-/// in and starts the new viewer with `again` and [`UPDATED`]. On `Ok` the caller ends the
-/// viewer at once.
-pub fn apply(again: &[&str]) -> Result<(), String> {
+/// Whether an update the user asked for in the window may be applied with the recorder in
+/// this state: as [`may_apply`], but a game open does not hold it. A session being written
+/// still does, even one started on its own with the game.
+pub fn may_apply_asked(recorder: Option<Option<&Status>>) -> bool {
+    match recorder {
+        None => true,
+        Some(None) => false,
+        Some(Some(status)) => !status.session,
+    }
+}
+
+/// Applies the update that is waiting: `asked` when the user pressed for it in the window
+/// ([`may_apply_asked`]), otherwise only with the recorder idle ([`may_apply`]). The
+/// recorder is stopped first, since the updater replaces the folder it runs from; once the
+/// viewer has ended, the updater swaps the files in and starts the new viewer with `again`
+/// and [`UPDATED`]. On `Ok` the caller ends the viewer at once.
+pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     let manager = manager().ok_or("this copy of Echo was not installed")?;
     let waiting = manager
         .get_update_pending_restart()
         .ok_or("no update is waiting")?;
-    if !may_apply(link::look().as_ref().map(Option::as_ref)) {
+    let recorder = link::look();
+    let recorder = recorder.as_ref().map(Option::as_ref);
+    if asked && !may_apply_asked(recorder) {
+        return Err("end your recording and try again".into());
+    }
+    if !asked && !may_apply(recorder) {
         return Err("close your game or end your recording and try again".into());
     }
     if !link::stop_and_wait() {
@@ -131,6 +149,18 @@ mod tests {
         assert!(!may_apply(Some(None)));
     }
 
+    #[test]
+    fn an_update_asked_for_goes_ahead_with_a_game_but_waits_for_the_session() {
+        assert!(may_apply_asked(None));
+        assert!(may_apply_asked(Some(Some(&status(None, false)))));
+        // A game open: the user asked, so it goes ahead.
+        assert!(may_apply_asked(Some(Some(&status(Some(7), false)))));
+        // A session being written, of a game or the desktop: it waits.
+        assert!(!may_apply_asked(Some(Some(&status(Some(7), true)))));
+        assert!(!may_apply_asked(Some(Some(&status(None, true)))));
+        assert!(!may_apply_asked(Some(None)));
+    }
+
     /// The new viewer is started as the old one was, and told it was started by an update.
     #[test]
     fn the_new_viewer_is_told_it_was_updated() {
@@ -144,6 +174,7 @@ mod tests {
     fn a_copy_that_was_not_installed_never_updates() {
         assert!(manager().is_none());
         assert_eq!(fetch(), None);
-        assert!(apply(&[]).is_err());
+        assert!(apply(&[], false).is_err());
+        assert!(apply(&[], true).is_err());
     }
 }

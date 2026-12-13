@@ -246,20 +246,17 @@ impl Viewer {
     }
 
     /// Applies the update that is waiting, which ends the window: the updater opens the
-    /// new one. Never with a game open or a session being recorded.
+    /// new one. With a game open too, since the user asked, but never with a session being
+    /// recorded (`update::may_apply_asked`).
     fn apply_update(&mut self, cx: &mut Context<Self>) {
         // Not while the recorder is being started again: it would start into the folder
         // the update replaces.
         if self.updating || self.restarting {
             return;
         }
-        if !update::may_apply(self.recorder.as_ref().map(Option::as_ref)) {
-            let game_open = matches!(&self.recorder, Some(Some(status)) if status.game.is_some());
-            self.problem = Some(if game_open {
-                "Can't update when a game is open, close your game and try again".into()
-            } else {
-                "Can't update when recording. End your recording and try again".into()
-            });
+        if !update::may_apply_asked(self.recorder.as_ref().map(Option::as_ref)) {
+            self.problem =
+                Some("Can't update when recording. End your recording and try again".into());
             cx.notify();
             return;
         }
@@ -268,7 +265,9 @@ impl Viewer {
         cx.notify();
         cx.spawn(async move |this, cx| {
             // Off the window's thread: it waits for the recorder to stop.
-            let applied = cx.background_spawn(async { update::apply(&[]) }).await;
+            let applied = cx
+                .background_spawn(async { update::apply(&[], true) })
+                .await;
             if applied.is_ok() {
                 // The new viewer the updater opens comes up where this one was.
                 cx.update(|cx| {
