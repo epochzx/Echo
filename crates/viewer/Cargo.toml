@@ -40,3 +40,7 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# For a test to record what the player plays (`video.rs`), never heard.
+windows = { version = "0.101.0", features = ["Win32_Media_Audio"] }

@@ -833,6 +833,204 @@ mod tests {
         video.close();
     }
 
+    /// Switches on more than one sound track at once and records what this test plays, to
+    /// tell whether the engine mixes them. The clip's sound tracks are a tone each, of
+    /// 300, 440, 1000 and 2500 Hz: `ffmpeg -f lavfi -i testsrc2=s=320x180:r=30:d=20 -f lavfi
+    /// -i sine=f=300:d=20 -f lavfi -i sine=f=440:d=20 -f lavfi -i sine=f=1000:d=20 -f lavfi
+    /// -i sine=f=2500:d=20 -map 0:v -map 1:a -map 2:a -map 3:a -map 4:a -c:v libx264
+    /// -pix_fmt yuv420p -c:a aac -ac 2 four-tones.mp4`, then `ECHO_TEST_CLIP=four-tones.mp4
+    /// cargo test -p echo-viewer play_together -- --ignored --nocapture`. Nothing is heard:
+    /// the engine is muted throughout, and what is recorded is this test's own sound, which
+    /// Windows gives as nothing while muted. ⚠️ `ECHO_TEST_NOT_MUTED` plays the tones on
+    /// the speakers, for the recording to hear them: only ever with the user's say.
+    #[test]
+    #[ignore = "needs a clip of one tone a sound track named by ECHO_TEST_CLIP"]
+    fn sound_tracks_play_together() {
+        use std::sync::Mutex;
+        use std::sync::mpsc as sync;
+
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+            AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
+            IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+            IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
+        };
+        use windows_core::Ref;
+
+        const RATE: usize = 48_000;
+        const TONES: [f32; 4] = [300., 440., 1000., 2500.];
+
+        #[implement(IActivateAudioInterfaceCompletionHandler)]
+        struct Ready(Mutex<sync::Sender<()>>);
+        impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
+            fn ActivateCompleted(
+                &self,
+                _: Ref<IActivateAudioInterfaceAsyncOperation>,
+            ) -> Result<()> {
+                let _ = self.0.lock().unwrap().send(());
+                Ok(())
+            }
+        }
+        #[repr(C)]
+        struct Block {
+            kind: u16,
+            reserved: [u16; 3],
+            bytes: u32,
+            data: *const std::ffi::c_void,
+        }
+
+        let (_, video, mut happened) = opened(1.);
+        let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
+        let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
+        assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
+        assert!(unsafe { video.engine.GetMuted() }.as_bool(), "not muted");
+        let engine = video.engine.cast::<IMFMediaEngineEx>().unwrap();
+        let sounds: Vec<u32> = (0u32..)
+            .zip(video.tracks())
+            .filter(|(_, (sound, _))| *sound)
+            .map(|(track, _)| track)
+            .collect();
+        assert_eq!(sounds.len(), TONES.len(), "sound tracks");
+
+        // What this test plays, as Windows mixes it, 48 kHz 16-bit stereo.
+        let capture = unsafe {
+            let wanted = AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: std::process::id(),
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    },
+                },
+            };
+            let block = Block {
+                kind: 65, // VT_BLOB
+                reserved: [0; 3],
+                bytes: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                data: (&raw const wanted).cast(),
+            };
+            let (ready, readied) = sync::channel();
+            let handler: IActivateAudioInterfaceCompletionHandler = Ready(Mutex::new(ready)).into();
+            let asked = ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                &IAudioClient::IID,
+                Some((&raw const block).cast()),
+                &handler,
+            )
+            .unwrap();
+            readied.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (mut outcome, mut made) = (windows::core::HRESULT(0), None);
+            asked.GetActivateResult(&mut outcome, &mut made).unwrap();
+            outcome.ok().unwrap();
+            let client: IAudioClient = made.unwrap().cast().unwrap();
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 2,
+                nSamplesPerSec: RATE as u32,
+                nAvgBytesPerSec: RATE as u32 * 4,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    5_000_000,
+                    0,
+                    &format,
+                    None,
+                )
+                .unwrap();
+            let capture: IAudioCaptureClient = client.GetService().unwrap();
+            client.Start().unwrap();
+            (client, capture)
+        };
+        // The left channel of everything recorded since last asked.
+        let take = || -> Vec<f32> {
+            let mut left = Vec::new();
+            unsafe {
+                while capture.1.GetNextPacketSize().unwrap_or(0) > 0 {
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                    if capture
+                        .1
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let samples =
+                        std::slice::from_raw_parts(data as *const i16, frames as usize * 2);
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                        left.extend(std::iter::repeat_n(0., frames as usize));
+                    } else {
+                        left.extend(samples.chunks(2).map(|pair| f32::from(pair[0]) / 32768.));
+                    }
+                    let _ = capture.1.ReleaseBuffer(frames);
+                }
+            }
+            left
+        };
+        // How strong one tone is in what was recorded, as a sine's height (Goertzel).
+        let height = |left: &[f32], tone: f32| {
+            let step = 2. * (std::f32::consts::TAU * tone / RATE as f32).cos();
+            let (mut a, mut b) = (0f32, 0f32);
+            for x in left {
+                (a, b) = (x + step * a - b, a);
+            }
+            let power = a * a + b * b - step * a * b;
+            2. * power.max(0.).sqrt() / left.len().max(1) as f32
+        };
+        let switch_on = |on: &[usize]| unsafe {
+            for (n, track) in sounds.iter().enumerate() {
+                let _ = engine.SetStreamSelection(*track, on.contains(&n));
+            }
+            let _ = engine.ApplyStreamSelections();
+        };
+
+        switch_on(&[0]);
+        if std::env::var_os("ECHO_TEST_NOT_MUTED").is_some() {
+            video.mute(false);
+        }
+        video.play();
+        wait(Some(Happened::Playing), Duration::from_secs(3));
+        for on in [&[0][..], &[1], &[1, 2], &[1, 2, 3], &[0, 1, 2, 3], &[2]] {
+            switch_on(on);
+            // Past the change, then a second and a half of it.
+            std::thread::sleep(Duration::from_millis(400));
+            take();
+            std::thread::sleep(Duration::from_millis(1500));
+            let left = take();
+            let reported: Vec<bool> = video
+                .tracks()
+                .into_iter()
+                .filter(|(sound, _)| *sound)
+                .map(|(_, on)| on)
+                .collect();
+            let level = (left.iter().map(|x| x * x).sum::<f32>() / left.len().max(1) as f32).sqrt();
+            let heights: Vec<String> = TONES
+                .iter()
+                .map(|tone| format!("{tone} Hz {:.4}", height(&left, *tone)))
+                .collect();
+            println!(
+                "asked {on:?}, engine says on {reported:?}, {} samples, level {level:.4}: {}",
+                left.len(),
+                heights.join(", ")
+            );
+        }
+        unsafe {
+            let _ = capture.0.Stop();
+        }
+        video.close();
+    }
+
     /// Changes how loud a clip plays and prints what the engine does about it: whether
     /// the level given with the clip is the one it loads with, whether a change of sound
     /// track leaves it alone, and whether a move made after a change is kept, playing
