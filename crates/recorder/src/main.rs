@@ -25,6 +25,7 @@ mod timeline;
 mod tray;
 mod watch;
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -173,6 +174,9 @@ fn record() -> Result<(), Box<dyn Error>> {
                 }
                 control.publish(&session.status(&watch, &config));
             } else if session.file_gave_out() {
+                control.publish(&session.status(&watch, &config));
+            }
+            if session.mend(&watch, &config, &library) {
                 control.publish(&session.status(&watch, &config));
             }
         }
@@ -428,12 +432,41 @@ impl Whole {
     }
 }
 
+/// How many times a recording whose picture stopped is started again within
+/// `RESTART_WINDOW` before it is left stopped: a restart empties the replay buffer and ends
+/// a session's file, so one that breaks again and again must not go on doing that.
+const RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// When recordings whose picture stopped were started again, the recent ones.
+#[derive(Default)]
+struct Restarts(VecDeque<Instant>);
+
+impl Restarts {
+    /// Whether another restart may be made at `now`, which is then counted.
+    fn allow(&mut self, now: Instant) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= RESTART_WINDOW)
+        {
+            self.0.pop_front();
+        }
+        let allowed = self.0.len() < RESTARTS;
+        if allowed {
+            self.0.push_back(now);
+        }
+        allowed
+    }
+}
+
 /// The recording under way, if there is one.
 #[derive(Default)]
 struct Session {
     running: Option<(Recorder, Target)>,
     /// What last refused to start, so it is not tried again every second.
     refused: Option<Target>,
+    restarts: Restarts,
     whole: Whole,
     /// Whether a file was being written when the sound for one starting or ending was
     /// last played. A file that starts while it was follows another, as when the
@@ -528,6 +561,40 @@ impl Session {
         }
         recorder.end_recording();
         self.whole.wanted = false;
+        true
+    }
+
+    /// Starts the recording over when its picture has stopped coming (`Recorder::stalled`:
+    /// a graphics driver that reset, an encoder that failed), as a window that changes
+    /// size does: the replay buffer starts empty and a session's file ends and begins
+    /// again. The broken one is stopped first. Past `RESTARTS` in `RESTART_WINDOW`, or
+    /// where the new one will not start, nothing is recorded until what is wanted changes,
+    /// and the note the viewer reads says nothing is. True if what is recorded changed.
+    fn mend(&mut self, watch: &Watch, config: &Config, library: &Library) -> bool {
+        let Some((recorder, target)) = &mut self.running else {
+            return false;
+        };
+        if !recorder.stalled() {
+            return false;
+        }
+        let target = target.clone();
+        self.stop();
+        if !self.restarts.allow(Instant::now()) {
+            eprintln!(
+                "the recording of {} has stopped making pictures again, and is left stopped \
+                 until another game or window is recorded",
+                target.title
+            );
+            self.refused = Some(target);
+            return true;
+        }
+        eprintln!(
+            "the recording of {} stopped making pictures, and is started again",
+            target.title
+        );
+        if let Err(e) = self.follow(watch, config, library, false) {
+            eprintln!("cannot record: {e}");
+        }
         true
     }
 
@@ -778,6 +845,24 @@ mod tests {
             cue_for(true, false, false),
             Some((Cue::RecordingEnded, false))
         );
+    }
+
+    #[test]
+    fn a_recording_that_keeps_breaking_is_started_again_only_so_often() {
+        let start = Instant::now();
+        let mut restarts = Restarts::default();
+        let minute = Duration::from_secs(60);
+        assert!(restarts.allow(start));
+        assert!(restarts.allow(start + minute));
+        assert!(restarts.allow(start + minute * 2));
+        assert!(
+            !restarts.allow(start + minute * 3),
+            "a fourth within ten minutes"
+        );
+        assert!(!restarts.allow(start + minute * 9));
+        // Ten minutes after the first, there is room for one again.
+        assert!(restarts.allow(start + RESTART_WINDOW));
+        assert!(!restarts.allow(start + RESTART_WINDOW));
     }
 
     #[test]

@@ -41,6 +41,37 @@ const FILL_BURST: i64 = 4;
 /// is left to capture alone.
 const STILL_SLOTS: i64 = 4;
 
+/// Looks in a row (one a second) with no new frame after which a recording that has made
+/// frames counts as stopped (`Heartbeat`).
+const STALLED_LOOKS: u32 = 5;
+
+/// Whether a recording's picture has stopped coming, told how many frames it has made
+/// once a look. A still screen is recorded as its last picture repeated, so frames come
+/// all the time while the pipeline works, the game's window minimised or not; a picture
+/// that fails to convert or submit, or an encoder whose thread has ended, makes none.
+#[derive(Default)]
+struct Heartbeat {
+    frames: u64,
+    /// Looks in a row that found no new frame.
+    quiet: u32,
+}
+
+impl Heartbeat {
+    /// True when frames were made once and none has been for `STALLED_LOOKS` looks, or
+    /// the encoder's thread has `ended` since. Looks are counted, not time, so a PC asleep
+    /// between two looks is not a stopped recording. One that has made no frame yet (a
+    /// window that has drawn nothing since it was minimised) is left alone.
+    fn stopped(&mut self, frames: u64, ended: bool) -> bool {
+        if frames == self.frames {
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            self.frames = frames;
+            self.quiet = 0;
+        }
+        frames > 0 && (ended || self.quiet >= STALLED_LOOKS)
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     /// Frames handed to the encoder that were the previous picture again because the
@@ -69,6 +100,7 @@ pub struct Recorder {
     origin: i64,
     interval: i64,
     settings: EncoderSettings,
+    heartbeat: Heartbeat,
     _gpu: Gpu,
 }
 
@@ -200,8 +232,17 @@ impl Recorder {
             origin,
             interval,
             settings,
+            heartbeat: Heartbeat::default(),
             _gpu: gpu,
         })
+    }
+
+    /// Whether the picture has stopped coming (`Heartbeat`): a graphics driver that reset,
+    /// an encoder that failed. Asked once a look; nothing is recorded meanwhile, though the
+    /// recording runs on.
+    pub fn stalled(&mut self) -> bool {
+        let frames = self.stats.encoded.load(Ordering::Relaxed);
+        self.heartbeat.stopped(frames, self.encoder.ended())
     }
 
     pub fn describe(&self) -> String {
@@ -459,7 +500,11 @@ impl Feed {
                     self.stats.repeated.fetch_add(1, Ordering::Relaxed);
                     self.next += 1;
                 }
-                _ => break,
+                Ok(false) => break,
+                Err(_) => {
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
             }
         }
     }
@@ -554,6 +599,28 @@ mod tests {
                 handles,
             )
         }
+    }
+
+    #[test]
+    fn a_recording_whose_picture_stops_coming_is_told_apart() {
+        let mut heart = Heartbeat::default();
+        // Nothing made yet, however long: a window that has drawn nothing is no fault.
+        for _ in 0..20 {
+            assert!(!heart.stopped(0, false));
+        }
+        // Frames coming, then none for the looks it takes.
+        for frames in [60, 120, 180] {
+            assert!(!heart.stopped(frames, false));
+        }
+        for _ in 1..STALLED_LOOKS {
+            assert!(!heart.stopped(180, false));
+        }
+        assert!(heart.stopped(180, false));
+        // One frame more starts the count again.
+        assert!(!heart.stopped(181, false));
+        // The encoder's thread ended is told at once, once it had made frames.
+        assert!(heart.stopped(240, true));
+        assert!(!Heartbeat::default().stopped(0, true));
     }
 
     #[test]

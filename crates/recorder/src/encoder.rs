@@ -10,6 +10,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use echo_core::config::Codec;
 use echo_core::encoders;
@@ -34,6 +35,9 @@ pub const KEYFRAME_SECONDS: u32 = 1;
 
 /// Textures the encoder may hold at once before frames are dropped.
 const INPUT_POOL: u32 = 16;
+
+/// How long a stop waits for the encoder to give what it holds before shutting it down.
+const DRAIN_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 pub struct EncoderSettings {
@@ -243,10 +247,26 @@ impl Encoder {
         unsafe { self.transform.0.GetOutputCurrentType(0) }
     }
 
+    /// Whether the thread reading the encoder's events has ended while it was running: an
+    /// error reading a frame ends it, and no frame is asked for again.
+    pub fn ended(&self) -> bool {
+        self.thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+    }
+
     /// Flushes what is still inside the encoder to the callback, then stops the thread.
     pub fn stop(&self) {
         let Some(handle) = self.thread.lock().unwrap().take() else {
             return;
+        };
+        let shut_down = || {
+            // Fails the pending event read, which ends the thread.
+            if let Ok(shutdown) = self.transform.0.cast::<IMFShutdown>() {
+                let _ = unsafe { shutdown.Shutdown() };
+            }
         };
         unsafe {
             let _ = self
@@ -259,12 +279,19 @@ impl Encoder {
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .is_err()
             {
-                // Without a drain there is no completion event to wait for; shutting the
-                // transform down fails the pending event read instead.
-                if let Ok(shutdown) = self.transform.0.cast::<IMFShutdown>() {
-                    let _ = shutdown.Shutdown();
-                }
+                // Without a drain there is no completion event to wait for.
+                shut_down();
             }
+        }
+        // A drain takes milliseconds. One on a card that has stopped working (a driver
+        // reset) may never end, and the recording is being stopped to start over.
+        let given_up = Instant::now() + DRAIN_PATIENCE;
+        while !handle.is_finished() && Instant::now() < given_up {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !handle.is_finished() {
+            eprintln!("encoder: it did not finish what it held, and is shut down");
+            shut_down();
         }
         let _ = handle.join();
     }
