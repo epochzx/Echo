@@ -1644,7 +1644,9 @@ impl Player {
                         }
                     }))
             })
-            .child(icon(CROP).text_size(px(15.)))
+            // Its square is under two thirds of the glyph, the rest the arms past it: this
+            // big, it sits beside the full screen button's corners at much their size.
+            .child(icon(CROP).text_size(px(19.)))
     }
 
     /// Beside the crop's button while a crop is asked for or the crop is open: the size
