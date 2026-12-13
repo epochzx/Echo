@@ -25,10 +25,9 @@
     grid-template-columns: 1fr 1fr;
     gap: 64px 140px;
   }
-  .card { height: 300px; }
+  .card { height: 270px; }
   .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
   .card h2 { font-size: 40px; font-weight: 600; white-space: nowrap; }
-  .card .unit { margin-top: 8px; font-size: 22px; color: #9a9ca8; white-space: nowrap; }
   .ratios { display: flex; gap: 34px; text-align: right; flex-shrink: 0; }
   .ratio b { display: block; font-size: 46px; font-weight: 700; color: #4f8cff; line-height: 1; }
   .ratio span { display: block; margin-top: 8px; font-size: 15px; font-weight: 600; letter-spacing: 2px; color: #9a9ca8; white-space: nowrap; }
@@ -62,15 +61,16 @@
   <footer>
     <b>Whole apps</b> · Medal's 11 processes, the NVIDIA app's 12 with Instant Replay on, Echo's recorder · each app alone, mean of 300 s sampled every second<br>
     <b>Same capture</b> · 1440p, 60 fps, 50 Mbps, 30 s replay buffer, PC audio and microphone · Echo and Medal record H.265, ShadowPlay H.264<br>
+    <b>Measures</b> · CPU as a percent of one core · memory as Task Manager shows it · GPU as the video encoder, both engines summed · threads across all processes<br>
     AMD Ryzen 7 5700X · NVIDIA RTX 5070 Ti · Windows 11 · picture quality not compared
   </footer>
 
 <script>
   const cards = [
-    { title: 'CPU usage', unit: 'Percent of one core', u: '%', word: 'LOWER', v: [6.5, 16.5, 10.0], d: 1 },
-    { title: 'Memory usage', unit: 'As Task Manager shows it', u: 'MB', word: 'LESS', v: [251, 883, 485], d: 0 },
-    { title: 'GPU usage', unit: 'Video encoder, two engines', u: '%', word: 'LOWER', v: [10.3, 20.7, 18.0], d: 1 },
-    { title: 'Threads', unit: 'Across all its processes', u: '', word: 'FEWER', v: [30, 333, 485], d: 0 },
+    { title: 'CPU usage', u: '%', word: 'LOWER', v: [6.5, 16.5, 10.0], d: 1 },
+    { title: 'Memory usage', u: 'MB', word: 'LESS', v: [251, 883, 485], d: 0 },
+    { title: 'GPU usage', u: '%', word: 'LOWER', v: [10.3, 20.7, 18.0], d: 1 },
+    { title: 'Threads', u: '', word: 'FEWER', v: [30, 333, 485], d: 0 },
   ];
   const apps = ['Echo', 'Medal', 'ShadowPlay'];
   const ratio = (a, b) => { const r = a / b; return r >= 10 ? Math.round(r) + '×' : r.toFixed(1) + '×'; };
@@ -86,7 +86,7 @@
     return `
       <div class="card">
         <div class="top">
-          <div><h2>${c.title}</h2><div class="unit">${c.unit}</div></div>
+          <h2>${c.title}</h2>
           <div class="ratios">
             <div class="ratio"><b>${ratio(c.v[1], c.v[0])}</b><span>${c.word} THAN MEDAL</span></div>
             <div class="ratio"><b>${ratio(c.v[2], c.v[0])}</b><span>${c.word} THAN SHADOWPLAY</span></div>
