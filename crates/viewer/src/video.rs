@@ -601,12 +601,23 @@ mod tests {
         let sounds = sound_on(&video).len();
         assert!(sounds >= 3, "{sounds} sound tracks");
         let only = |track: usize| (0..sounds).map(|n| n == track).collect::<Vec<_>>();
+        // Where the player changes tracks below, a clip of four is given several at once,
+        // as a mute makes it play the sounds left together; others one.
+        let set = |track: usize| -> Vec<usize> {
+            match (sounds, track) {
+                (4, 0) => vec![1, 2],
+                (4, 2) => vec![1, 2, 3],
+                (4, 3) => vec![2, 3],
+                _ => vec![track],
+            }
+        };
+        let on = |tracks: &[usize]| (0..sounds).map(|n| tracks.contains(&n)).collect::<Vec<_>>();
         // Whether the clip's file can be written to while it is open here, as a mute
         // being remembered needs.
         let written = std::fs::OpenOptions::new().write(true).open(&clip);
         println!("opened to write while playing: {:?}", written.map(|_| ()));
-        video.play_sound_track(0);
-        assert_eq!(sound_on(&video), only(0));
+        video.play_sound_tracks(&set(0));
+        assert_eq!(sound_on(&video), on(&set(0)));
         // Whether the first move after the change made on loading is kept.
         video.seek(2.0);
         let reported = wait(Some(Happened::Sought), Duration::from_secs(2));
@@ -662,11 +673,11 @@ mod tests {
         video.play();
         let reported = wait(Some(Happened::Playing), Duration::from_secs(2));
         assert!(reported.contains(&Happened::Playing), "{reported:?}");
-        video.play_sound_track(2);
+        video.play_sound_tracks(&set(2));
         wait(None, a_while);
         let at = video.position();
         println!("paused, moved to 3.0 s, played, then changed: at {at:.3} s after 1.5 s");
-        assert_eq!(sound_on(&video), only(2));
+        assert_eq!(sound_on(&video), on(&set(2)));
         assert!(at > 4.0 && at < 4.8);
         video.pause();
         wait(None, settle);
@@ -686,11 +697,11 @@ mod tests {
         video.play();
         let reported = wait(Some(Happened::Playing), Duration::from_secs(2));
         assert!(reported.contains(&Happened::Playing), "{reported:?}");
-        video.play_sound_track(0);
+        video.play_sound_tracks(&set(3));
         wait(None, a_while);
         let at = video.position();
         println!("played out, moved to 1.0 s, played, then changed: at {at:.3} s after 1.5 s");
-        assert_eq!(sound_on(&video), only(0));
+        assert_eq!(sound_on(&video), on(&set(3)));
         assert!(at > 2.0 && at < 2.8);
 
         // A pause and a move made straight after a change, before it has settled, as
@@ -698,7 +709,7 @@ mod tests {
         video.seek(2.0);
         video.play();
         wait(None, a_while);
-        video.play_sound_track(2);
+        video.play_sound_tracks(&set(0));
         video.pause();
         video.seek(7.0);
         wait(None, settle);
