@@ -79,7 +79,7 @@ pub fn apply(again: &[&str]) -> Result<(), String> {
         .get_update_pending_restart()
         .ok_or("no update is waiting")?;
     if !may_apply(link::look().as_ref().map(Option::as_ref)) {
-        return Err("Echo updates once no game is open and nothing is being recorded".into());
+        return Err("close your game or end your recording and try again".into());
     }
     if !link::stop_and_wait() {
         return Err("the recorder did not stop, so the update waits".into());

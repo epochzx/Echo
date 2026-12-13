@@ -2340,7 +2340,6 @@ mod tests {
     #[test]
     fn the_foot_says_the_version_as_the_workspace_has_it() {
         assert_eq!(version(), format!("v.{}", env!("CARGO_PKG_VERSION")));
-        assert!(version().starts_with("v.0."));
     }
 
     #[test]

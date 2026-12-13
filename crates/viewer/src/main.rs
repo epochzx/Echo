@@ -67,6 +67,7 @@ fn main() {
         match argument.as_str() {
             "settings" => page = Page::Settings,
             system::AT_SIGN_IN => at_sign_in = true,
+            // Only ever from the updater, so not in `USAGE`.
             update::UPDATED => updated = true,
             _ => {
                 eprintln!("{USAGE}");
