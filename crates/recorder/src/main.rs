@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use echo_core::config::{ClipTarget, Config, Hotkeys, MEMORY_SECONDS, PcAudio};
-use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use echo_core::control::{APP_ID, GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library, claim, free_name};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -45,10 +45,11 @@ use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutd
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING};
 
 use crate::clock::SECOND;
 use crate::control::Control;
@@ -112,6 +113,10 @@ fn record() -> Result<(), Box<dyn Error>> {
     let Some(control) = Control::claim()? else {
         return Err("echo-recorder is already running".into());
     };
+    // The viewer's app id, for Task Manager to show the two programs as one app.
+    if let Err(e) = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP_ID)) } {
+        eprintln!("the app id was not set: {e}");
+    }
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
