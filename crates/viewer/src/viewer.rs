@@ -24,7 +24,7 @@ use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
-use crate::widgets::{Tip, icon, icon_by_words, list_box, list_line, tip_box, toast};
+use crate::widgets::{icon, icon_by_words, list_box, list_line, tip_box, toast};
 use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
@@ -105,6 +105,8 @@ pub struct Viewer {
     update: Option<SharedString>,
     /// The update is being applied: the recorder is stopping, then the window goes.
     updating: bool,
+    /// The pointer is over the update button, so its tip shows.
+    update_tip: bool,
     /// Releases are being looked at and what is found downloaded: on its own as the window
     /// opens, with Automatic Updates on, or because Check for Updates was pressed.
     checking: bool,
@@ -207,6 +209,7 @@ impl Viewer {
             // `ECHO_SHOW=update`: a made-up update waiting, for a look at the top bar's icon.
             update: crate::shown("update").then(|| "9.9.9".into()),
             updating: false,
+            update_tip: false,
             checking: automatic && !looked_at,
             up_to_date: false,
             // Once a window opens, off its thread: with Automatic Updates on, it goes
@@ -1198,16 +1201,23 @@ impl Viewer {
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx)))
-            .tooltip(Tip::build("Update now"))
-            .tooltip_show_delay(Duration::ZERO)
+            // Its tip, drawn by the button rather than GPUI's tooltip, which hangs off the
+            // pointer: centred under the icon, the moment the pointer is over it.
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.update_tip = *over;
+                cx.notify();
+            }))
             .child(icon_by_words(DOWNLOAD).text_size(px(15.)))
-            // `ECHO_SHOW=tip`: the tip drawn under the icon, for a look with no pointer.
-            .when(crate::shown("tip"), |button| {
+            // `ECHO_SHOW=tip`: shown with no pointer, for a look.
+            .when(self.update_tip || crate::shown("tip"), |button| {
                 button.relative().child(deferred(
                     div()
                         .absolute()
                         .top(px(theme::TOP_BAR_HEIGHT - 6.))
-                        .left(px(4.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
                         .child(tip_box("Update now")),
                 ))
             })
