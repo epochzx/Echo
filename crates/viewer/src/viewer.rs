@@ -566,7 +566,7 @@ impl Viewer {
             &player,
             window,
             |this: &mut Self, player, event: &player::Event, window, cx| match event {
-                player::Event::Closed => this.show(Page::Clips, cx),
+                player::Event::Closed => this.show(Page::Clips, window, cx),
                 player::Event::Crop(clip, asked, stop) => {
                     let from = player.entity_id();
                     this.crop(clip.clone(), *asked, stop.clone(), from, window, cx);
@@ -876,11 +876,15 @@ impl Viewer {
         .detach();
     }
 
-    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         // Either tab leaves a clip being played: the picture is a window of its own over
         // this one, and goes with its player.
         let left = self.player.take();
         self._player = None;
+        // Full screen is the player's, and the window has no top bar meanwhile.
+        if left.is_some() && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
         // A sound muted in the clip, or let be heard again, is written into the clip's
         // file now that the player has let go of it.
         if let Some((clip, muted)) = left
@@ -1141,7 +1145,7 @@ impl Viewer {
             .text_color(if shown { theme::text() } else { theme::muted() })
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
-            .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)))
             .child(icon_by_words(glyph).text_size(px(15.)))
             .child(name)
     }
@@ -1221,7 +1225,10 @@ impl Render for Viewer {
             .flex_col()
             .bg(theme::background())
             .text_color(theme::text())
-            .child(self.top_bar(window, cx))
+            // Full screen, which only the player's button gives, the clip has the screen.
+            .when(!window.is_fullscreen(), |root| {
+                root.child(self.top_bar(window, cx))
+            })
             .when_some(self.problem.clone(), |root, problem| {
                 root.child(toast(
                     problem,

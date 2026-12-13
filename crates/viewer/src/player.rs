@@ -66,6 +66,9 @@ pub const CROP: &str = "\u{e7a8}";
 /// and how far under the middle of the header it is drawn to sit level with the text.
 const ZOOM: &str = "\u{e8a3}";
 const ZOOM_DROP: f32 = 1.5;
+/// Windows' icons for going full screen and back to a window.
+const FULL_SCREEN: &str = "\u{e740}";
+const BACK_TO_WINDOW: &str = "\u{e73f}";
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -1495,7 +1498,7 @@ impl Player {
         cx.notify();
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name: SharedString = self
             .clip
             .path
@@ -1556,6 +1559,7 @@ impl Player {
             .child(self.zoom_level())
             .children(self.crop_controls(cx))
             .child(self.crop_button(cx))
+            .child(full_screen_button(window.is_fullscreen()))
             .child(self.menu_button(cx))
             .when(self.menu, |header| header.child(self.menu_list(cx)))
     }
@@ -2686,6 +2690,23 @@ fn ticks(length: f64) -> Vec<f64> {
         .collect()
 }
 
+/// Left of the menu's button: the window full screen, and back. Full screen, the window
+/// has no top bar, and leaving the clip leaves it (`Viewer::show`).
+fn full_screen_button(full: bool) -> impl IntoElement {
+    div()
+        .id("full-screen-button")
+        .size(px(28.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .on_click(|_, window, _| window.toggle_fullscreen())
+        .child(icon(if full { BACK_TO_WINDOW } else { FULL_SCREEN }).text_size(px(15.)))
+}
+
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow();
@@ -2699,7 +2720,7 @@ impl Render for Player {
             .flex()
             .flex_col()
             .track_focus(&self.keys)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "space" => this.toggle(cx),
                     // Escape closes a list that is open, and leaves the clip if none is.
@@ -2707,6 +2728,8 @@ impl Render for Player {
                     "escape" if this.sounds_list => this.show_sounds(false, cx),
                     // Then the crop, keeping what was asked for.
                     "escape" if this.cropping => this.close_crop(cx),
+                    // Then full screen.
+                    "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
                     "escape" => cx.emit(Event::Closed),
                     _ => {}
                 }
@@ -2763,7 +2786,7 @@ impl Render for Player {
                     }
                 }),
             )
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .child(self.picture(cx))
             .child(self.controls(cx))
             .child(self.trim_bar(cx))
