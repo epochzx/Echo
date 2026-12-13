@@ -13,6 +13,38 @@ use gpui::{
 use crate::cursor::{self, Heading};
 use crate::theme;
 
+/// The words a control shows under the pointer, for one that has only an icon:
+/// `.tooltip(Tip::build("Update now"))`, with `.tooltip_show_delay(Duration::ZERO)` to show
+/// it at once.
+pub struct Tip(SharedString);
+
+impl Tip {
+    pub fn build(words: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+        move |_, cx| cx.new(|_| Tip(words.into())).into()
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        tip_box(self.0.clone())
+    }
+}
+
+/// How a [`Tip`] looks, for drawing one without the pointer over its control.
+pub fn tip_box(words: impl Into<SharedString>) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::raised())
+        .text_xs()
+        .text_color(theme::text())
+        .whitespace_nowrap()
+        .child(words.into())
+}
+
 /// A button. `strong` is the one the screen wants pressed.
 pub fn button(
     id: impl Into<ElementId>,

@@ -24,7 +24,7 @@ use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
-use crate::widgets::{icon, icon_by_words, list_box, list_line, toast};
+use crate::widgets::{Tip, icon, icon_by_words, list_box, list_line, tip_box, toast};
 use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
@@ -204,7 +204,8 @@ impl Viewer {
             _compressing: None,
             saving_audio: None,
             _saving_audio: None,
-            update: None,
+            // `ECHO_SHOW=update`: a made-up update waiting, for a look at the top bar's icon.
+            update: crate::shown("update").then(|| "9.9.9".into()),
             updating: false,
             checking: automatic && !looked_at,
             up_to_date: false,
@@ -242,9 +243,12 @@ impl Viewer {
             viewer.play(clip, window, cx);
         }
         // The recorder is started with the window if it is not already running: it is what
-        // watches for games, so there is nothing to press to start it.
+        // watches for games, so there is nothing to press to start it. A window opened to be
+        // looked at never starts one: it would run on the look's scratch settings.
         if viewer.recorder.is_none() {
-            viewer.start_recorder(cx);
+            if !looked_at {
+                viewer.start_recorder(cx);
+            }
         } else {
             viewer.adopt_recorder(cx);
         }
@@ -1194,7 +1198,19 @@ impl Viewer {
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx)))
+            .tooltip(Tip::build("Update now"))
+            .tooltip_show_delay(Duration::ZERO)
             .child(icon_by_words(DOWNLOAD).text_size(px(15.)))
+            // `ECHO_SHOW=tip`: the tip drawn under the icon, for a look with no pointer.
+            .when(crate::shown("tip"), |button| {
+                button.relative().child(deferred(
+                    div()
+                        .absolute()
+                        .top(px(theme::TOP_BAR_HEIGHT - 6.))
+                        .left(px(4.))
+                        .child(tip_box("Update now")),
+                ))
+            })
     }
 
     fn tab(
