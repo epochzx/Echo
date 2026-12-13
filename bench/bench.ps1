@@ -107,6 +107,56 @@ namespace Echo {
 
         public void Dispose() { if (query != IntPtr.Zero) { PdhCloseQuery(query); query = IntPtr.Zero; } }
     }
+
+    // A process's executable path, asked of Windows by process id
+    // (SystemProcessIdInformation): the process is never opened. Get-Process's Path opens
+    // it to read its module list, out of its memory, which a game under anti-cheat must
+    // never have done to it. As crates/recorder/src/foreground.rs reads one. Null where
+    // Windows gives none.
+    public static class ProcessPath {
+        [StructLayout(LayoutKind.Sequential)]
+        struct ImageOf {
+            public IntPtr Process;
+            public ushort Bytes;                               // a UNICODE_STRING
+            public ushort Room;
+            public IntPtr Letters;
+        }
+
+        [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int what, ref ImageOf info, int length, IntPtr returned);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern uint QueryDosDeviceW(string device, char[] target, int room);
+
+        const int ProcessImage = 0x58;
+        const int Room = 2048;
+        static List<KeyValuePair<string, string>> drives;     // \Device\HarddiskVolume4 -> D:
+
+        public static string Of(int process) {
+            IntPtr letters = Marshal.AllocHGlobal(Room);
+            try {
+                var image = new ImageOf { Process = (IntPtr)process, Room = Room, Letters = letters };
+                if (NtQuerySystemInformation(ProcessImage, ref image, Marshal.SizeOf(typeof(ImageOf)), IntPtr.Zero) < 0) return null;
+                return WithDriveLetter(Marshal.PtrToStringUni(letters, image.Bytes / 2));
+            } finally { Marshal.FreeHGlobal(letters); }
+        }
+
+        // Windows gives the path by disk (\Device\HarddiskVolume4\...).
+        static string WithDriveLetter(string byDisk) {
+            if (drives == null) {
+                drives = new List<KeyValuePair<string, string>>();
+                var target = new char[512];
+                for (char letter = 'A'; letter <= 'Z'; letter++) {
+                    string drive = letter + ":";
+                    uint length = QueryDosDeviceW(drive, target, target.Length);
+                    if (length == 0) continue;
+                    int end = Array.IndexOf(target, '\0');
+                    drives.Add(new KeyValuePair<string, string>(new string(target, 0, end < 0 ? (int)length : end), drive));
+                }
+            }
+            foreach (var disk in drives) {
+                if (byDisk.StartsWith(disk.Key + "\\", StringComparison.OrdinalIgnoreCase)) return disk.Value + byDisk.Substring(disk.Key.Length);
+            }
+            return null;
+        }
+    }
 }
 '@
 
@@ -167,11 +217,14 @@ function Update-Targets {
     $excluded = @{}
     foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
         $live[$p.Id] = $p
-        $path = $null
-        try { $path = $p.Path } catch {}
+        # The game (-Context) is never measured as the app, nor reached as a descendant,
+        # where its start time would be read: its counters are all that is read of it.
+        if ($ctxNames -contains $p.ProcessName.ToLowerInvariant()) { $excluded[$p.Id] = $true; continue }
+        # By process id, opening nothing: never $p.Path, which opens the process.
+        $path = [Echo.ProcessPath]::Of($p.Id)
         if ($path -and (Test-Like $path $ExcludePattern)) { $excluded[$p.Id] = $true; continue }
-        if (($path -and (Test-Like $path $PathPattern)) -or
-            ($NamePattern | Where-Object { $p.ProcessName -match $_ })) { $found[$p.Id] = $p }
+        if (($NamePattern | Where-Object { $p.ProcessName -match $_ }) -or
+            ($path -and (Test-Like $path $PathPattern))) { $found[$p.Id] = $p }
     }
     # Descendants living outside the path (a system webview, a helper) belong to the app too.
     do {
