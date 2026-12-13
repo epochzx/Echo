@@ -61,7 +61,8 @@ const USAGE: &str = "usage: echo-recorder          watch for games and record un
        echo-recorder clip     save a clip from the running recorder
        echo-recorder record   start recording the whole session to a file, or stop
        echo-recorder reload   have the running recorder read the settings again
-       echo-recorder stop     stop the running recorder";
+       echo-recorder stop     stop the running recorder
+       echo-recorder replace  stop the running recorder and take its place as it goes";
 
 /// Triggers closer together than this make one clip, as in Medal.
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
@@ -90,7 +91,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] => record(),
+        [] => record(false),
+        ["replace"] => record(true),
         ["clip"] => signal(control::CLIP),
         ["record"] => signal(control::RECORD),
         ["reload"] => signal(RELOAD),
@@ -107,11 +109,25 @@ fn signal(event: &str) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn record() -> Result<(), Box<dyn Error>> {
-    let mut config = Config::load(&Config::path())?;
-    let Some(control) = Control::claim()? else {
-        return Err("echo-recorder is already running".into());
+/// Watches for games and records until stopped. `replace` takes the running recorder's
+/// place instead of refusing to start beside it.
+fn record(replace: bool) -> Result<(), Box<dyn Error>> {
+    let control = if replace {
+        // Its log is the one before's, written on: what follows is this one's.
+        let Some(control) = Control::replace()? else {
+            println!("--- called off before the recorder before had gone ---");
+            return Ok(());
+        };
+        println!("--- the recorder before has gone; this one takes its place ---");
+        control
+    } else {
+        let Some(control) = Control::claim()? else {
+            return Err("echo-recorder is already running".into());
+        };
+        control
     };
+    // Read once the place is taken: the one before may have changed it as it went.
+    let mut config = Config::load(&Config::path())?;
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 

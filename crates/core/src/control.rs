@@ -21,6 +21,9 @@ pub const STOP: &str = "Local\\Echo.Recorder.Stop";
 pub const RELOAD: &str = "Local\\Echo.Recorder.Reload";
 /// Start recording the whole session to a file, or stop if it is being recorded.
 pub const RECORD: &str = "Local\\Echo.Recorder.Record";
+/// A manual-reset event that calls off an `echo-recorder replace` still waiting for the
+/// recorder it replaces to go: Exit, or the window closed with Quit on Close on.
+pub const REPLACE_CALLED_OFF: &str = "Local\\Echo.Recorder.Replace.CalledOff";
 /// A block of shared memory holding the recorder's [`Status`].
 pub const STATUS: &str = "Local\\Echo.Recorder.Status";
 

@@ -3,18 +3,19 @@
 //! names are in `echo_core::control`.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use echo_core::config::Config;
 use echo_core::control::{
-    INSTANCE, RECORDER_EXE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, STOP, SWITCH, Status,
-    VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE, newer_build,
+    INSTANCE, RECORDER_EXE, RELOAD, REPLACE_CALLED_OFF, STATUS, STATUS_HEADER, STATUS_SIZE, STOP,
+    SWITCH, Status, VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE, newer_build,
 };
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use windows::Win32::Foundation::{
@@ -25,7 +26,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW,
-    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -224,9 +225,10 @@ fn begin_log(log: &Path) -> io::Result<File> {
     File::create(log)
 }
 
-/// Opens the log for a recorder started again in another's place, after what that one
-/// wrote: its record is kept whole however often a window is opened. Begun anew only
-/// past [`LOG_LIMIT`].
+/// Opens the log for a recorder started in another's place, after what that one wrote:
+/// its record is kept whole however often a window is opened. Begun anew only past
+/// [`LOG_LIMIT`]. Opened to append, so what the one going still writes and what the new
+/// one writes once it has gone both land at the end; the new one marks where it begins.
 fn go_on_log(log: &Path) -> io::Result<File> {
     if fs::metadata(log).is_ok_and(|file| file.len() > LOG_LIMIT) {
         return begin_log(log);
@@ -234,20 +236,20 @@ fn go_on_log(log: &Path) -> io::Result<File> {
     if let Some(folder) = log.parent() {
         fs::create_dir_all(folder)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(log)?;
-    writeln!(file, "--- started again by the window, to be its own ---")?;
-    Ok(file)
+    OpenOptions::new().create(true).append(true).open(log)
 }
 
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
 /// the recorder runs while a game is open. Exit on its tray icon stops it, and so does
 /// closing the viewer's window with Quit on Close on ([`stop`]).
 pub fn start() -> io::Result<()> {
-    spawn(begin_log(&log_path())?)
+    spawn(begin_log(&log_path())?, &[]).map(drop)
 }
 
 /// Asks the running recorder to stop and waits until it has. True when none is running.
+/// A recorder [`restart`] started that is still waiting to take over is called off first.
 pub fn stop_and_wait() -> bool {
+    call_off_restart();
     if !stop() {
         return look().is_none();
     }
@@ -269,63 +271,76 @@ pub fn may_adopt(recorder: Option<Option<&Status>>, ours: bool, looked_at: bool)
     !ours && !looked_at && matches!(recorder, Some(Some(_))) && update::may_apply(recorder)
 }
 
-/// How a [`restart`] ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Restarted {
-    /// The old recorder stopped and this viewer's own was started.
-    Started,
-    /// The old recorder did not stop in time. It was asked to and may still go; then the
-    /// window starts one when it sees none ([`Viewer::look`](crate::viewer::Viewer)).
-    StillRunning,
-    /// The viewer is ending with the recorder ([`settle_restart`]): none was started.
-    CalledOff,
+/// The recorder [`restart`] started, and the event that calls off its wait for the old one
+/// to go. The event is held here so a call made before that recorder looks for it is
+/// still there when it does.
+static REPLACING: Mutex<Option<(Child, isize)>> = Mutex::new(None);
+
+/// Starts a recorder as this viewer's own child to take the running one's place
+/// (`echo-recorder replace`): Task Manager shows a program's children in its row, and a
+/// recorder started any other way (at sign-in, by the tray icon's window, by a window
+/// since closed) in a row of its own. The new one asks the old to stop and takes over the
+/// moment it has gone, however long that takes, so there is never a moment with none and
+/// the window may close at any time. Only when [`may_adopt`] says so.
+pub fn restart() -> io::Result<()> {
+    let called_off =
+        unsafe { CreateEventW(None, true, false, &HSTRING::from(REPLACE_CALLED_OFF)) }?;
+    match spawn(go_on_log(&log_path())?, &["replace"]) {
+        Ok(child) => {
+            *REPLACING.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((child, called_off.0 as isize));
+            Ok(())
+        }
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(called_off);
+            }
+            Err(e)
+        }
+    }
 }
 
-/// Held for as long as a [`restart`] runs, so the viewer does not end between stopping
-/// one recorder and starting the next, which would leave none.
-static RESTARTING: Mutex<()> = Mutex::new(());
-/// The viewer is ending and the recorder with it (Exit, Quit on Close): a restart under
-/// way starts none.
-static CALLED_OFF: AtomicBool = AtomicBool::new(false);
-
-/// Stops the running recorder and starts another as this viewer's own child: Task Manager
-/// shows a program's children in its row, and shows a recorder started any other way (at
-/// sign-in, by the tray icon's window, by a window since closed) in a row of its own.
-/// Only when [`may_adopt`] says so. Blocks while the old one stops.
-pub fn restart() -> io::Result<Restarted> {
-    let _held = RESTARTING.lock().unwrap_or_else(PoisonError::into_inner);
-    if CALLED_OFF.load(Ordering::Acquire) {
-        return Ok(Restarted::CalledOff);
+/// Before the viewer ends with the recorder (Exit, Quit on Close, an update): a recorder
+/// [`restart`] started is called off if it is still waiting to take over, and stopped if
+/// it has. Waits for it to end, so it reads the call before the viewer, and the event with
+/// it, goes. Returns at once when no restart was made.
+pub fn call_off_restart() {
+    let Some((child, called_off)) = REPLACING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    unsafe {
+        let called_off = HANDLE(called_off as _);
+        let _ = SetEvent(called_off);
+        let ended = || {
+            WaitForSingleObject(
+                HANDLE(child.as_raw_handle()),
+                STOP_PATIENCE.as_millis() as u32,
+            ) == WAIT_OBJECT_0
+        };
+        // Stopped too in case it has taken over; asked again if it took over just as the
+        // call was made, before its stop event was there to be set.
+        stop();
+        if !ended() {
+            stop();
+            ended();
+        }
+        let _ = CloseHandle(called_off);
     }
-    if !stop_and_wait() {
-        return Ok(Restarted::StillRunning);
-    }
-    if CALLED_OFF.load(Ordering::Acquire) {
-        return Ok(Restarted::CalledOff);
-    }
-    spawn(go_on_log(&log_path())?)?;
-    Ok(Restarted::Started)
 }
 
-/// Waits for a [`restart`] under way to finish, before the viewer ends: with `recorder`
-/// false (Exit, Quit on Close) it starts no new recorder, and with it true the new one
-/// is running before the viewer goes. Returns at once when none is under way.
-pub fn settle_restart(recorder: bool) {
-    if !recorder {
-        CALLED_OFF.store(true, Ordering::Release);
-    }
-    drop(RESTARTING.lock().unwrap_or_else(PoisonError::into_inner));
-}
-
-fn spawn(log: File) -> io::Result<()> {
+fn spawn(log: File, arguments: &[&str]) -> io::Result<Child> {
     let program = recorder_program(&std::env::current_exe()?);
     Command::new(program)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-    Ok(())
+        .spawn()
 }
 
 #[cfg(test)]

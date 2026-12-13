@@ -8,17 +8,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use echo_core::control::{CLIP, RECORD, STOP};
 use echo_core::control::{
-    INSTANCE, RELOAD, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status, WANTED, WANTED_SIZE,
+    INSTANCE, RELOAD, REPLACE_CALLED_OFF, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH, Status,
+    WANTED, WANTED_SIZE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE,
+    INVALID_HANDLE_VALUE, WAIT_ABANDONED_0, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::core::{HSTRING, Result};
 
@@ -44,6 +46,24 @@ impl Control {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 return Ok(None);
             }
+            Self::hold(instance)
+        }
+    }
+
+    /// Takes the running recorder's place (`echo-recorder replace`): asks it to stop, waits
+    /// for as long as it takes to go, and becomes the running recorder the moment it has,
+    /// so there is never a moment with none. Becomes it at once when none runs. `None` when
+    /// called off while waiting, by whoever set [`REPLACE_CALLED_OFF`].
+    pub fn replace() -> Result<Option<Self>> {
+        match take_place(INSTANCE, REPLACE_CALLED_OFF, STOP)? {
+            Some(instance) => unsafe { Self::hold(instance) },
+            None => Ok(None),
+        }
+    }
+
+    /// Becomes the running recorder, holding `instance`: what anyone talks to it through.
+    unsafe fn hold(instance: HANDLE) -> Result<Option<Self>> {
+        unsafe {
             let memory = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 None,
@@ -108,6 +128,35 @@ impl Control {
     }
 }
 
+/// [`Control::replace`]'s wait, by name: the mutex named `instance` held, once the one
+/// holding it has ended after `stop` was set; `None` when `called_off` was set first.
+fn take_place(instance: &str, called_off: &str, stop: &str) -> Result<Option<HANDLE>> {
+    unsafe {
+        // Manual-reset, so a call made before this looks still reads as made, and held
+        // until the place is taken.
+        let called_off = CreateEventW(None, true, false, &HSTRING::from(called_off))?;
+        let instance = CreateMutexW(None, true, &HSTRING::from(instance))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            signal(stop)?;
+            // The mutex is the old recorder's until its process ends, and then this one's:
+            // abandoned is how a mutex whose holder ended without letting go is had.
+            let woken = WaitForMultipleObjects(&[instance, called_off], false, INFINITE);
+            if woken != WAIT_OBJECT_0 && woken != WAIT_ABANDONED_0 {
+                let _ = CloseHandle(called_off);
+                let _ = CloseHandle(instance);
+                return Ok(None);
+            }
+        }
+        let called = WaitForSingleObject(called_off, 0) == WAIT_OBJECT_0;
+        let _ = CloseHandle(called_off);
+        if called {
+            let _ = CloseHandle(instance);
+            return Ok(None);
+        }
+        Ok(Some(instance))
+    }
+}
+
 /// Sets a named event: the running recorder's, or the open viewer's. False if nothing has
 /// made one by that name, which is the recorder not running or the viewer not open.
 pub fn signal(event: &str) -> Result<bool> {
@@ -121,5 +170,78 @@ pub fn signal(event: &str) -> Result<bool> {
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(false),
             Err(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Names of this test's own, never the running recorder's.
+    fn names(test: &str) -> [String; 3] {
+        let id = std::process::id();
+        ["Instance", "CalledOff", "Stop"].map(|name| format!("Local\\Echo.Test.{test}.{name}.{id}"))
+    }
+
+    /// A recorder already running, on a thread: holds `instance` and ends without letting
+    /// go, as a process does, once `stop` is set, or after `deaf` if it does not listen.
+    /// Returns once it holds it.
+    fn running(instance: &str, stop: &str, deaf: Option<Duration>) -> JoinHandle<()> {
+        let (held, holding) = mpsc::channel();
+        let (instance, stop) = (HSTRING::from(instance), HSTRING::from(stop));
+        let running = thread::spawn(move || unsafe {
+            let mutex = CreateMutexW(None, true, &instance).unwrap();
+            let event = CreateEventW(None, false, false, &stop).unwrap();
+            held.send(()).unwrap();
+            match deaf {
+                Some(deaf) => thread::sleep(deaf),
+                None => {
+                    WaitForSingleObject(event, INFINITE);
+                }
+            }
+            let _ = CloseHandle(event);
+            let _ = CloseHandle(mutex);
+        });
+        holding.recv().unwrap();
+        running
+    }
+
+    #[test]
+    fn with_none_running_the_place_is_taken_at_once() {
+        let [instance, called_off, stop] = names("None");
+        let taken = take_place(&instance, &called_off, &stop).unwrap();
+        assert!(taken.is_some());
+    }
+
+    #[test]
+    fn the_running_one_is_asked_to_stop_and_its_place_taken_as_it_goes() {
+        let [instance, called_off, stop] = names("Taken");
+        let old = running(&instance, &stop, None);
+        let taken = take_place(&instance, &called_off, &stop).unwrap();
+        assert!(taken.is_some());
+        old.join().unwrap();
+    }
+
+    #[test]
+    fn a_wait_called_off_takes_nothing() {
+        let [instance, called_off, stop] = names("CalledOff");
+        let old = running(&instance, &stop, Some(Duration::from_secs(3)));
+        let caller = called_off.clone();
+        let started = Instant::now();
+        let waiting =
+            thread::spawn(move || take_place(&instance, &caller, &stop).unwrap().is_some());
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            signal(&called_off).unwrap(),
+            "the waiting one made the event"
+        );
+        assert!(!waiting.join().unwrap());
+        // Called off, not let in when the running one ended.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        old.join().unwrap();
     }
 }
