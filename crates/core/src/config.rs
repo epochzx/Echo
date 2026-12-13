@@ -104,7 +104,7 @@ fn is_on(on: &bool) -> bool {
     *on
 }
 
-/// Recording a whole session to one file, beside the clips cut from it.
+/// Recording a whole session to one file, in the clip folder's `Recordings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recording {

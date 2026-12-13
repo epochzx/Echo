@@ -1,6 +1,7 @@
 //! Where clips live. The clip folder holds a `Clips` folder with one folder per game in
-//! it: `<clip folder>\Clips\<Game>\<clip>.mp4`. The gallery's pictures of them are the
-//! app's own and are kept with its settings, out of the clip folder.
+//! it, `<clip folder>\Clips\<Game>\<clip>.mp4`, and a `Recordings` folder laid out the
+//! same for the sessions recorded whole. The gallery lists both as one. Its pictures of
+//! them are the app's own and are kept with its settings, out of the clip folder.
 
 use std::fs;
 use std::io;
@@ -28,9 +29,19 @@ impl Library {
         &self.root
     }
 
-    /// The folder holding every game's folder.
+    /// The folder holding every game's folder of clips.
     fn games_dir(&self) -> PathBuf {
         self.root.join("Clips")
+    }
+
+    /// The folder holding every game's folder of recordings.
+    fn recordings_root(&self) -> PathBuf {
+        self.root.join("Recordings")
+    }
+
+    /// The folders holding a folder per game: the clips', then the recordings'.
+    fn kinds(&self) -> [PathBuf; 2] {
+        [self.games_dir(), self.recordings_root()]
     }
 
     /// The folder holding one game's clips.
@@ -38,34 +49,49 @@ impl Library {
         self.games_dir().join(folder_name(game))
     }
 
+    /// The folder holding one game's recordings.
+    pub fn recordings_dir(&self, game: &str) -> PathBuf {
+        self.recordings_root().join(folder_name(game))
+    }
+
     /// Where the gallery's pictures are kept: beside the settings file.
     pub fn thumbnails_dir(&self) -> &Path {
         &self.thumbnails
     }
 
-    /// Where the still picture shown for `clip` in the gallery is kept.
+    /// Where the still picture shown for `clip` in the gallery is kept. A recording's
+    /// says so in its name: a clip and a recording begun in the same second are named
+    /// alike, each in its own folder.
     pub fn thumbnail_path(&self, clip: &Path) -> PathBuf {
         let mut name = clip.file_stem().unwrap_or_default().to_owned();
+        if clip.starts_with(self.recordings_root()) {
+            name.push(" (recording)");
+        }
         name.push(".jpg");
         self.thumbnails_dir().join(name)
     }
 
-    /// Every game with a folder of clips, by the alphabet, as its folder names it. Read
-    /// from the one folder that holds them, with no look inside any.
+    /// Every game with a folder of clips or recordings, by the alphabet, as its folder
+    /// names it. Read from the folders that hold them, with no look inside any.
     pub fn games(&self) -> Vec<String> {
-        let mut games: Vec<String> = entries(&self.games_dir())
+        let mut games: Vec<String> = self
+            .kinds()
+            .iter()
+            .flat_map(|kind| entries(kind))
             .filter(|game| game.file_type().is_ok_and(|kind| kind.is_dir()))
             .map(|game| game.file_name().to_string_lossy().into_owned())
             .collect();
         games.sort_by_key(|game| game.to_lowercase());
+        games.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         games
     }
 
-    /// Every clip in the library, newest first. Read from the folders alone, without
-    /// opening a clip, so a large library lists at once. No library yet gives no clips.
+    /// Every clip and recording in the library, newest first. Read from the folders
+    /// alone, without opening a file, so a large library lists at once. No library yet
+    /// gives no clips.
     pub fn clips(&self) -> Vec<ClipFile> {
         let mut clips = Vec::new();
-        for game in entries(&self.games_dir()) {
+        for game in self.kinds().iter().flat_map(|kind| entries(kind)) {
             if !game.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
@@ -184,12 +210,28 @@ impl Library {
     /// says the game and the date at a glance and sorts by time. Two clips saved in the
     /// same second get the same name here; `free_name` tells them apart.
     pub fn clip_path(&self, game: &str, at: &ClipTime) -> PathBuf {
-        let game_folder = folder_name(game);
-        self.clips_dir(game).join(format!(
-            "{game_folder} {:04}-{:02}-{:02} {:02}-{:02}-{:02}.mp4",
-            at.year, at.month, at.day, at.hour, at.minute, at.second
-        ))
+        self.clips_dir(game).join(file_name(game, at))
     }
+
+    /// Where a session of `game` recorded whole from `at` goes: named as a clip is, in
+    /// the game's folder under `Recordings`.
+    pub fn recording_path(&self, game: &str, at: &ClipTime) -> PathBuf {
+        self.recordings_dir(game).join(file_name(game, at))
+    }
+}
+
+/// `<Game> yyyy-MM-dd HH-mm-ss.mp4`.
+fn file_name(game: &str, at: &ClipTime) -> String {
+    format!(
+        "{} {:04}-{:02}-{:02} {:02}-{:02}-{:02}.mp4",
+        folder_name(game),
+        at.year,
+        at.month,
+        at.day,
+        at.hour,
+        at.minute,
+        at.second
+    )
 }
 
 /// `clip`, or, when a clip by that name is there or being written, the same name with
@@ -212,8 +254,8 @@ fn names_for(clip: &Path) -> impl Iterator<Item = PathBuf> {
 /// Holds a name for a file about to be written: `clip`, or the first free one after it as
 /// `free_name` gives them, with its unfinished file made at once, empty, for the writer to
 /// write over. Made only where none is there (`create_new`), so a name is held by one
-/// writer however close together two ask: a clip and a recording begun in the same second
-/// each get their own. The folder is made too.
+/// writer however close together two ask: two clips saved in the same second each get
+/// their own. The folder is made too.
 pub fn claim(clip: &Path) -> io::Result<PathBuf> {
     if let Some(folder) = clip.parent() {
         fs::create_dir_all(folder)?;
@@ -411,34 +453,53 @@ mod tests {
 
         let old = library.clips_dir("Alpha").join("EchoAlpha1.mp4");
         let new = library.clips_dir("Beta Game").join("EchoBetaGame2.MP4");
+        let recorded = library.recordings_dir("Gamma").join("Gamma whole.mp4");
         fs::create_dir_all(old.parent().unwrap()).unwrap();
         fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::create_dir_all(recorded.parent().unwrap()).unwrap();
+        fs::create_dir_all(library.recordings_dir("Alpha")).unwrap();
         fs::write(&old, b"12345").unwrap();
         fs::write(&new, b"123").unwrap();
+        fs::write(&recorded, b"1234567").unwrap();
         fs::write(unfinished(&old), b"half written").unwrap();
         fs::write(
             root.join("Clips").join("stray.mp4"),
             b"not in a game folder",
         )
         .unwrap();
+        fs::write(
+            root.join("Recordings").join("stray.mp4"),
+            b"not in a game folder",
+        )
+        .unwrap();
         let outside = root.join("Alpha");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("EchoAlpha3.mp4"), b"not under Clips").unwrap();
-        let earlier = SystemTime::now() - std::time::Duration::from_secs(3600);
-        fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(earlier)
-            .unwrap();
+        let now = SystemTime::now();
+        let age = |file: &Path, minutes: u64| {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(minutes * 60))
+                .unwrap();
+        };
+        age(&old, 60);
+        age(&recorded, 30);
 
         let clips = library.clips();
-        assert_eq!(clips.len(), 2);
+        assert_eq!(clips.len(), 3);
         assert_eq!((clips[0].path.as_path(), clips[0].size), (new.as_path(), 3));
         assert_eq!(clips[0].game, "Beta Game");
-        assert_eq!((clips[1].path.as_path(), clips[1].size), (old.as_path(), 5));
-        // Its games are the folders, and not the file that lies among them.
-        assert_eq!(library.games(), ["Alpha", "Beta Game"]);
+        // A recording is listed among the clips by its date, under its game.
+        assert_eq!(
+            (clips[1].path.as_path(), clips[1].size),
+            (recorded.as_path(), 7)
+        );
+        assert_eq!(clips[1].game, "Gamma");
+        assert_eq!((clips[2].path.as_path(), clips[2].size), (old.as_path(), 5));
+        // Its games are the folders of both, each once, and not the files among them.
+        assert_eq!(library.games(), ["Alpha", "Beta Game", "Gamma"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -486,9 +547,16 @@ mod tests {
         let library = Library::new(&root);
         let folder = library.clips_dir("Alpha");
         fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(library.recordings_dir("Alpha")).unwrap();
         let now = SystemTime::now();
         let made: Vec<PathBuf> = (0..4u64)
             .map(|age| {
+                // The oldest is a recording: recordings and clips count alike.
+                let folder = if age == 3 {
+                    library.recordings_dir("Alpha")
+                } else {
+                    folder.clone()
+                };
                 let clip = folder.join(format!("echo-room-test-{}-{age}.mp4", std::process::id()));
                 fs::write(&clip, [0u8; 10]).unwrap();
                 fs::File::options()
@@ -532,11 +600,41 @@ mod tests {
     }
 
     #[test]
-    fn clips_sit_in_a_folder_for_their_game() {
+    fn a_clip_and_a_recording_of_the_same_second_have_their_own_pictures() {
+        let library = Library::new(r"D:\Echo");
+        let at = ClipTime {
+            year: 2026,
+            month: 12,
+            day: 14,
+            hour: 20,
+            minute: 0,
+            second: 0,
+        };
+        let clip = library.clip_path("Alpha", &at);
+        let recording = library.recording_path("Alpha", &at);
+        assert_eq!(clip.file_name(), recording.file_name());
+        assert_ne!(
+            library.thumbnail_path(&clip),
+            library.thumbnail_path(&recording)
+        );
+        assert_eq!(
+            library.thumbnail_path(&recording),
+            library
+                .thumbnails_dir()
+                .join("Alpha 2026-12-14 20-00-00 (recording).jpg")
+        );
+    }
+
+    #[test]
+    fn clips_and_recordings_sit_in_a_folder_for_their_game() {
         let library = Library::new(r"D:\Echo");
         assert_eq!(
             library.clips_dir("Battlefield 6"),
             Path::new(r"D:\Echo\Clips\Battlefield 6")
+        );
+        assert_eq!(
+            library.recordings_dir("Battlefield 6"),
+            Path::new(r"D:\Echo\Recordings\Battlefield 6")
         );
     }
 

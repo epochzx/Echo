@@ -675,11 +675,11 @@ mod tests {
         assert!(untouched(&small));
     }
 
-    /// A recording and a clip begun in the same second: the recording holds its name from
-    /// when it is asked for, the clip saved meanwhile gets the next, and the recording,
-    /// once whole, never takes the place of a file at its own name.
+    /// Two files begun in the same second under one name: the recording holds its name
+    /// from when it is asked for, the other asked for meanwhile gets the next, and the
+    /// recording, once whole, never takes the place of a file at its own name.
     #[test]
-    fn a_recording_never_takes_the_place_of_a_clip_of_the_same_second() {
+    fn a_recording_never_takes_the_place_of_a_file_of_the_same_second() {
         let folder = scratch(&format!("echo-same-second-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let name = folder.join("Alpha 2026-12-13 20-00-00.mp4");
