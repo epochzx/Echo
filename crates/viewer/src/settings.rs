@@ -1005,34 +1005,36 @@ impl Settings {
                     .child(div().text_sm().text_color(theme::muted()).child(used)),
             )
             .child(
-                // Each part is rounded at both ends, a hair apart, on the track that is
-                // the free part.
+                // On the track that is the free part, everything used as one rounded
+                // bar from the left, and the clips' rounded bar laid over its start.
                 div()
+                    .relative()
                     .w_full()
                     .h(px(8.))
-                    .flex()
-                    .gap(px(2.))
                     .rounded_full()
                     .overflow_hidden()
                     .bg(theme::hover())
+                    .when(clips + others > 0., |bar| {
+                        bar.child(
+                            div()
+                                .h_full()
+                                .w(relative(clips + others))
+                                .min_w(px(8.))
+                                .rounded_full()
+                                .bg(theme::faint()),
+                        )
+                    })
                     .when(clips > 0., |bar| {
                         bar.child(
                             div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
                                 .h_full()
                                 .w(relative(clips))
                                 .min_w(px(8.))
                                 .rounded_full()
                                 .bg(theme::accent()),
-                        )
-                    })
-                    .when(others > 0., |bar| {
-                        bar.child(
-                            div()
-                                .h_full()
-                                .w(relative(others))
-                                .min_w(px(8.))
-                                .rounded_full()
-                                .bg(theme::faint()),
                         )
                     }),
             )
