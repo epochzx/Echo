@@ -14,8 +14,9 @@ use velopack::{UpdateCheck, UpdateManager, VelopackApp};
 
 use crate::{link, system};
 
-/// Where releases are published: public, and holding only what is installed.
-const RELEASES: &str = "https://github.com/epochzx/Echo-Releases";
+/// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
+/// installed copy finds updates only while the repository is public.
+const RELEASES: &str = "https://github.com/epochzx/Echo";
 
 /// How long the recorder is given to stop before an update gives up.
 const STOP_PATIENCE: Duration = Duration::from_secs(10);

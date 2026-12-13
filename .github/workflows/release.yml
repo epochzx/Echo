@@ -1,5 +1,5 @@
 # Builds Echo for the friends it is given to: from a version tag (`v0.2.0`), built, packed
-# and published to the public releases repository; by hand, built and packed only. The
+# and published as a release of this repository; by hand, built and packed only. The
 # viewer is built with the SteamGridDB key baked in (crates/viewer/build.rs), so what this
 # uploads holds the key. See docs/release.md.
 #
@@ -13,14 +13,21 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Write, for the release. The token is handed only to the steps that talk to GitHub.
 permissions:
-  contents: read
+  contents: write
+
+env:
+  REPO_URL: ${{ github.server_url }}/${{ github.repository }}
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
+      # Not left in the checkout, where the build's own steps could read it.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         shell: pwsh
@@ -99,24 +106,25 @@ jobs:
       # A run by hand packs a test version that is never published.
       - name: Pack
         shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = "$version-test.$env:GITHUB_RUN_NUMBER" }
-          vpk download github --repoUrl https://github.com/epochzx/Echo-Releases --outputDir releases
+          vpk download github --repoUrl $env:REPO_URL --token $env:TOKEN --outputDir releases
           vpk pack --packId Echo --packVersion $version --packTitle Echo --packDir dist `
             --mainExe echo-viewer.exe --icon crates/viewer/assets/icon.ico --outputDir releases
           if ($LASTEXITCODE) { throw "vpk pack failed." }
 
-      # ⚠️ What this publishes holds the art key, to a public repository: the user's call
-      # (docs/release.md). Only a tag publishes.
+      # ⚠️ What this publishes holds the art key, and is public once the repository is: the
+      # user's call (docs/release.md). Only a tag publishes.
       - name: Publish
         if: github.ref_type == 'tag'
         shell: pwsh
         env:
-          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TOKEN: ${{ github.token }}
         run: |
-          if (-not $env:RELEASES_TOKEN) { throw "The RELEASES_TOKEN secret is missing: see docs/release.md." }
-          vpk upload github --repoUrl https://github.com/epochzx/Echo-Releases --token $env:RELEASES_TOKEN `
+          vpk upload github --repoUrl $env:REPO_URL --token $env:TOKEN `
             --publish --releaseName "Echo $env:GITHUB_REF_NAME" --tag $env:GITHUB_REF_NAME --outputDir releases
           if ($LASTEXITCODE) { throw "vpk upload failed." }
 
