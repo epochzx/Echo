@@ -103,7 +103,8 @@ jobs:
 
       # The installer (`Echo-win-Setup.exe`) and the packages the installed copies update
       # from. The last release is fetched first, so the update from it can be a small one.
-      # A run by hand packs a test version that is never published.
+      # A run by hand packs a test version that is never published. No portable zip: a copy
+      # that is not installed never updates.
       - name: Pack
         shell: pwsh
         env:
@@ -113,7 +114,8 @@ jobs:
           if ($env:GITHUB_REF_TYPE -ne 'tag') { $version = "$version-test.$env:GITHUB_RUN_NUMBER" }
           vpk download github --repoUrl $env:REPO_URL --token $env:TOKEN --outputDir releases
           vpk pack --packId Echo --packVersion $version --packTitle Echo --packDir dist `
-            --mainExe echo-viewer.exe --icon crates/viewer/assets/icon.ico --outputDir releases
+            --mainExe echo-viewer.exe --icon crates/viewer/assets/icon.ico --outputDir releases `
+            --noPortable
           if ($LASTEXITCODE) { throw "vpk pack failed." }
 
       # ⚠️ What this publishes holds the art key, and is public once the repository is: the
@@ -127,6 +129,17 @@ jobs:
           vpk upload github --repoUrl $env:REPO_URL --token $env:TOKEN `
             --publish --releaseName "Echo $env:GITHUB_REF_NAME" --tag $env:GITHUB_REF_NAME --outputDir releases
           if ($LASTEXITCODE) { throw "vpk upload failed." }
+
+      # `RELEASES` is the old Squirrel feed, for updaters older than Echo's, which reads
+      # `releases.win.json`. vpk always writes and uploads it, so it is taken off after.
+      - name: Drop the old feed
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete-asset $env:GITHUB_REF_NAME RELEASES --repo $env:GITHUB_REPOSITORY --yes
+          if ($LASTEXITCODE) { throw "RELEASES could not be taken off the release." }
 
       - uses: actions/upload-artifact@v4
         with:
