@@ -72,6 +72,11 @@ const CORNERS: (f32, f32, f32) = (14., 5., 1.5);
 /// The crop button's icon: its whole size, how far each line runs past the square, and
 /// how thick, as the corners are.
 const CROP_ICON: (f32, f32, f32) = (16., 3., 1.5);
+/// How tall the full screen bar is, how long it stays after the mouse last moved while
+/// the clip plays, and the side of the knob on its line.
+const FULL_BAR: f32 = 48.;
+const BAR_STAYS: Duration = Duration::from_millis(2500);
+const SEEK_KNOB: f32 = 12.;
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -322,6 +327,17 @@ pub struct Player {
     /// The last press on the picture dragged it, so its click plays nothing.
     panned: bool,
     problem: Option<SharedString>,
+    /// The window is full screen, as last drawn: only the picture shows, with a bar over
+    /// its foot while the mouse moves or the clip stands still.
+    full: bool,
+    /// Where the mouse last moved to over the window, and when.
+    moved: Option<(Point<Pixels>, Instant)>,
+    /// The mouse is over the full screen bar.
+    over_bar: bool,
+    /// Where the full screen bar's line is on the window.
+    seek_line: Rc<Cell<Bounds<Pixels>>>,
+    /// A box (Compress, Save audio) stands over the player, and has the picture's hole.
+    under_box: bool,
     keys: FocusHandle,
     _events: Task<()>,
     _pictures: Task<()>,
@@ -400,6 +416,11 @@ impl Player {
             pan_hold: None,
             panned: false,
             problem: None,
+            full: false,
+            moved: None,
+            over_bar: false,
+            seek_line: Default::default(),
+            under_box: false,
             keys: cx.focus_handle(),
             _events: Task::ready(()),
             _pictures: Task::ready(()),
@@ -835,6 +856,7 @@ impl Player {
     /// sounds list are closed, as the picture has one hole: a failed compress brings its
     /// box back unasked. Once it has gone the picture is made whole again.
     pub fn boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
+        self.under_box = boxed;
         if boxed {
             if self.menu || self.sounds_list {
                 self.menu = false;
@@ -1280,9 +1302,13 @@ impl Player {
         let Some(grip) = self.holding else {
             return;
         };
-        let track = self.track.get();
-        let along = f32::from(x - track.origin.x) / f32::from(track.size.width).max(1.);
-        let time = f64::from(along.clamp(0., 1.)) * self.length;
+        // Full screen, the trim bar is not drawn, and the line held is the bar's.
+        let line = if self.full {
+            self.seek_line.get()
+        } else {
+            self.track.get()
+        };
+        let time = f64::from(along_line(x, line)) * self.length;
         match grip {
             Grip::Start => {
                 self.start = time.min(self.end - SHORTEST).max(0.);
@@ -1295,6 +1321,52 @@ impl Player {
             Grip::Playhead => self.seek(time),
         }
         cx.notify();
+    }
+
+    /// Takes hold of the full screen bar's line: play moves there, and with the mouse as
+    /// it is dragged, as the trim bar's line does. Never a handle, which this bar has not.
+    fn take_seek_line(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.length <= 0. || self.busy() {
+            return;
+        }
+        if self.playing
+            && let Some(video) = &self.video
+        {
+            video.pause();
+            self.playing = false;
+            self.plays_on = true;
+        }
+        self.holding = Some(Grip::Playhead);
+        self.drag_to(event.position.x, cx);
+    }
+
+    /// Whether the full screen bar shows: while the clip stands still or something of it
+    /// is held, the mouse is over it, there is a problem to read, or for a while after
+    /// the mouse last moved.
+    fn bar_up(&self) -> bool {
+        bar_shows(
+            self.playing,
+            self.holding.is_some() || self.plays_on || self.over_bar || self.problem.is_some(),
+            self.moved.map(|(_, at)| at.elapsed()),
+        )
+    }
+
+    /// The window full screen with only the clip in it, or back.
+    fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_fullscreen() {
+            // The bar takes the picture's one hole, and the crop's still would stand in
+            // for the clip.
+            if self.menu {
+                self.show_menu(false, cx);
+            }
+            if self.sounds_list {
+                self.show_sounds(false, cx);
+            }
+            if self.cropping {
+                self.close_crop(cx);
+            }
+        }
+        window.toggle_fullscreen();
     }
 
     /// Lets go of whatever on the bar the mouse had hold of. A clip that was playing when
@@ -1501,7 +1573,7 @@ impl Player {
         cx.notify();
     }
 
-    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name: SharedString = self
             .clip
             .path
@@ -1562,7 +1634,7 @@ impl Player {
             .child(self.zoom_level())
             .children(self.crop_controls(cx))
             .child(self.crop_button(cx))
-            .child(full_screen_button(window.is_fullscreen()))
+            .child(full_screen_button(false, cx))
             .child(self.menu_button(cx))
             .when(self.menu, |header| header.child(self.menu_list(cx)))
     }
@@ -1876,12 +1948,12 @@ impl Player {
             .id("picture")
             .flex_1()
             .min_h_0()
-            .mx_4()
+            // Full screen, it is the whole screen.
+            .when(!self.full, |space| space.mx_4().rounded_md())
             .relative()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
             .bg(gpui::black())
             .text_sm()
             .text_color(theme::muted())
@@ -2266,6 +2338,145 @@ impl Player {
                         }))
                     }),
             )
+    }
+
+    /// Full screen, over the foot of the picture: play, the time, a line to move play
+    /// along, and the way back to the window. The picture is a window of its own, so the
+    /// bar is cut out of it (`Video::cut`) and covers what it lies over.
+    fn full_screen_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let video = self.video.clone();
+        let place = self.seek_line.clone();
+        let along = (self.at / self.length.max(f64::MIN_POSITIVE)).clamp(0., 1.) as f32;
+        let times = format!(
+            "{} / {}",
+            format::moment(self.at),
+            format::moment(self.length)
+        );
+        let held = self.holding.is_some();
+        div()
+            .id("full-screen-bar")
+            .occlude()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(FULL_BAR))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(theme::panel())
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.over_bar = *over;
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if let Some(video) = &video {
+                            video.cut(Some(in_pixels(bounds, 0., window.scale_factor())));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id("full-screen-play")
+                    .size(px(28.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+                    .child(
+                        icon(if self.playing || self.plays_on {
+                            PAUSE
+                        } else {
+                            PLAY
+                        })
+                        .text_size(px(13.)),
+                    ),
+            )
+            .child(div().flex_none().text_sm().child(times))
+            .child(
+                div()
+                    .id("seek-line")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.take_seek_line(event, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(if held || self.over_bar { 5. } else { 3. }))
+                            .rounded_full()
+                            .bg(theme::hover())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(along))
+                                    .rounded_full()
+                                    .bg(theme::accent()),
+                            ),
+                    )
+                    // A knob where play is, while the line can be taken.
+                    .when(held || self.over_bar, |line| {
+                        line.child(
+                            div()
+                                .absolute()
+                                .left(relative(along))
+                                .top(relative(0.5))
+                                .ml(px(-SEEK_KNOB / 2.))
+                                .mt(px(-SEEK_KNOB / 2.))
+                                .size(px(SEEK_KNOB))
+                                .rounded_full()
+                                .bg(theme::text()),
+                        )
+                    }),
+            )
+            // A problem has nowhere else to show: anything drawn outside the bar is under
+            // the picture. A click on it puts it away.
+            .when_some(self.problem.clone(), |bar, problem| {
+                bar.child(
+                    div()
+                        .id("full-screen-problem")
+                        .flex_none()
+                        .max_w(px(420.))
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme::muted())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.problem = None;
+                            cx.notify();
+                        }))
+                        .child(problem),
+                )
+            })
+            .child(full_screen_button(true, cx))
     }
 
     /// The pictures of the clip that lie along the trim bar, side by side at the clip's
@@ -2692,9 +2903,22 @@ fn ticks(length: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Left of the menu's button: the window full screen, and back. Full screen, the window
-/// has no top bar, and leaving the clip leaves it (`Viewer::show`).
-fn full_screen_button(full: bool) -> impl IntoElement {
+/// Whether the full screen bar shows: always while the clip stands still or `kept` up
+/// (something of it held, the mouse over it, a problem on it), and while it plays for
+/// `BAR_STAYS` after the mouse last moved.
+fn bar_shows(playing: bool, kept: bool, since_moved: Option<Duration>) -> bool {
+    !playing || kept || since_moved.is_some_and(|since| since < BAR_STAYS)
+}
+
+/// How far along `line` the mouse at `x` is, from 0 at its left end to 1 at its right,
+/// and no further either way.
+fn along_line(x: Pixels, line: Bounds<Pixels>) -> f32 {
+    (f32::from(x - line.origin.x) / f32::from(line.size.width).max(1.)).clamp(0., 1.)
+}
+
+/// Left of the menu's button, and at the right end of the full screen bar: the window full
+/// screen with only the clip in it, and back. Leaving the clip leaves it (`Viewer::show`).
+fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement {
     div()
         .id("full-screen-button")
         .size(px(28.))
@@ -2705,7 +2929,7 @@ fn full_screen_button(full: bool) -> impl IntoElement {
         .rounded_md()
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .on_click(|_, window, _| window.toggle_fullscreen())
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_full_screen(window, cx)))
         .child(corners(full))
 }
 
@@ -2768,8 +2992,28 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow();
         if self.playing {
-            // Drawn again every frame while it plays, so the line moves with it.
+            // Drawn again every frame while it plays, so the line moves with it, and the
+            // full screen bar goes once the mouse has been still long enough.
             window.request_animation_frame();
+        }
+        // GPUI goes full screen and back on a task of its own, and three things ask it
+        // to: the change is seen here.
+        let full = window.is_fullscreen();
+        if full != self.full {
+            self.full = full;
+            self.over_bar = false;
+            if let Some(video) = self.video.as_ref().filter(|_| !self.under_box) {
+                video.cut(None);
+            }
+        }
+        // The bar takes the picture's one hole only while no box has it.
+        let bar = full && !self.under_box && self.bar_up();
+        if full
+            && !bar
+            && !self.under_box
+            && let Some(video) = &self.video
+        {
+            video.cut(None);
         }
         div()
             .relative()
@@ -2792,6 +3036,16 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                // Windows sends a move with the mouse still when a window's shape changes
+                // under it, as the bar's hole going does: only a move that went somewhere
+                // brings the bar back.
+                if this.full && this.moved.is_none_or(|(at, _)| at != event.position) {
+                    let hidden = !this.bar_up();
+                    this.moved = Some((event.position, Instant::now()));
+                    if hidden {
+                        cx.notify();
+                    }
+                }
                 if this.sliding {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.slide_to(event.position.x, cx);
@@ -2843,12 +3097,16 @@ impl Render for Player {
                     }
                 }),
             )
-            .child(self.header(window, cx))
+            // Full screen, only the picture, and the bar over its foot.
+            .when(!full, |player| player.child(self.header(cx)))
             .child(self.picture(cx))
-            .child(self.controls(cx))
-            .child(self.trim_bar(cx))
+            .when(!full, |player| {
+                player.child(self.controls(cx)).child(self.trim_bar(cx))
+            })
+            .when(bar, |player| player.child(self.full_screen_bar(cx)))
             // Over the trim bar, clear of the picture, which is a window over this one.
-            .when_some(self.problem.clone(), |player, problem| {
+            // Full screen, the bar says it.
+            .when_some(self.problem.clone().filter(|_| !full), |player, problem| {
                 player.child(toast(
                     problem,
                     cx.listener(|this, _, _, cx| {
@@ -2874,6 +3132,31 @@ mod tests {
         assert_eq!(fitted(space, (600, 900), 1.), (210, 20, 400, 600));
         // On a display scaled to 150% every number is in its pixels.
         assert_eq!(fitted(space, (1600, 900), 1.5), (15, 143, 1200, 675));
+    }
+
+    #[test]
+    fn the_full_screen_bar_goes_only_while_the_clip_plays_and_the_mouse_is_still() {
+        let moved = |ms| Some(Duration::from_millis(ms));
+        // Standing still, it always shows.
+        assert!(bar_shows(false, false, None));
+        assert!(bar_shows(false, false, moved(60_000)));
+        // Playing, for a while after the mouse moved.
+        assert!(bar_shows(true, false, moved(100)));
+        assert!(!bar_shows(true, false, moved(2_500)));
+        assert!(!bar_shows(true, false, None));
+        // Held, hovered or saying a problem, it stays.
+        assert!(bar_shows(true, true, moved(60_000)));
+    }
+
+    #[test]
+    fn a_press_on_the_seek_line_is_how_far_along_it_it_lies() {
+        let line = Bounds::new(point(px(100.), px(0.)), size(px(400.), px(48.)));
+        assert_eq!(along_line(px(100.), line), 0.);
+        assert_eq!(along_line(px(300.), line), 0.5);
+        assert_eq!(along_line(px(500.), line), 1.);
+        // Dragged past either end, no further.
+        assert_eq!(along_line(px(40.), line), 0.);
+        assert_eq!(along_line(px(900.), line), 1.);
     }
 
     #[test]
