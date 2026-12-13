@@ -963,8 +963,18 @@ impl Settings {
 
     /// What the clips take, over a bar across the section: of the limit where there is
     /// one, and of their drive, beside what else is on it, where there is none. Under it,
-    /// what the drive has free, and a word when the clips are past the limit.
+    /// a key to the bar's colours on the left, what the drive has free on the right, and
+    /// under those a word when the clips are past the limit.
     fn storage_bar(&self) -> impl IntoElement {
+        // A dot of the bar's colour before what it stands for.
+        let key = |colour: gpui::Rgba, name: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().size(px(8.)).rounded_full().bg(colour))
+                .child(name)
+        };
         let limit = self.draft.storage.limit_gb;
         let usage = self.usage;
         let (clips, others) = usage.map_or((0., 0.), |usage| {
@@ -983,6 +993,11 @@ impl Settings {
         let free = usage
             .and_then(|usage| usage.drive)
             .map(|drive| format::drive_free(drive.free, drive.total, &self.draft.library_dir));
+        let clips_colour = if over {
+            theme::problem()
+        } else {
+            theme::accent()
+        };
         div()
             .flex()
             .flex_col()
@@ -993,44 +1008,71 @@ impl Settings {
                     .items_center()
                     .justify_between()
                     .gap_6()
-                    .child(div().text_sm().child("Space used"))
+                    .child(div().text_sm().child("Storage used"))
                     .child(div().text_sm().text_color(theme::muted()).child(used)),
             )
             .child(
+                // Each part is rounded at both ends, a hair apart, on the track that is
+                // the free part.
                 div()
                     .w_full()
                     .h(px(8.))
                     .flex()
+                    .gap(px(2.))
                     .rounded_full()
                     .overflow_hidden()
                     .bg(theme::hover())
                     .when(clips > 0., |bar| {
-                        bar.child(div().h_full().w(relative(clips)).min_w(px(3.)).bg(if over {
-                            theme::problem()
-                        } else {
-                            theme::accent()
-                        }))
+                        bar.child(
+                            div()
+                                .h_full()
+                                .w(relative(clips))
+                                .min_w(px(8.))
+                                .rounded_full()
+                                .bg(clips_colour),
+                        )
                     })
                     .when(others > 0., |bar| {
-                        bar.child(div().h_full().w(relative(others)).bg(theme::faint()))
+                        bar.child(
+                            div()
+                                .h_full()
+                                .w(relative(others))
+                                .min_w(px(8.))
+                                .rounded_full()
+                                .bg(theme::faint()),
+                        )
                     }),
             )
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
                     .gap_6()
                     .text_xs()
                     .text_color(theme::muted())
-                    .child(div().children(free))
-                    .when(over, |line| {
-                        line.child(
-                            div()
-                                .text_color(theme::problem())
-                                .child("Older clips will be deleted when the next one is saved"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(key(clips_colour, "Echo clips"))
+                            // The rest of the drive is in the bar only without a limit.
+                            .when(limit.is_none(), |keys| {
+                                keys.child(key(theme::faint(), "Others"))
+                            })
+                            .child(key(theme::hover(), "Free")),
+                    )
+                    .child(div().children(free)),
             )
+            .when(over, |bar| {
+                bar.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::problem())
+                        .child("Older clips will be deleted when the next one is saved"),
+                )
+            })
     }
 
     fn limit_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
