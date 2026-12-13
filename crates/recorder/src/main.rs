@@ -135,6 +135,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
     let mut library = Library::new(&config.library_dir);
+    make_folders(&library);
     room::keep(&library, &config.storage);
     // What a recorder that was killed may have left of a long buffer.
     spill::sweep(&config.library_dir);
@@ -248,6 +249,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                     changed.capture != config.capture || changed.audio != config.audio || moved;
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
+                make_folders(&library);
                 // A lower limit deletes nothing now: only once the next file is saved.
                 room::keep(&library, &config.storage);
                 watch.hold(!config.recording.switch);
@@ -384,6 +386,17 @@ fn hotkeys(config: &Config) -> [Option<keys::Heard>; 2] {
         Some((clip, clip.waits_for(record))),
         (record != clip).then_some((record, record.waits_for(clip))),
     ]
+}
+
+/// Makes the clip folder's `Clips` and `Recordings`. One that cannot be made (a drive
+/// unplugged) is made by the first file saved there, or says why that failed.
+fn make_folders(library: &Library) {
+    if let Err(e) = library.make_folders() {
+        eprintln!(
+            "the folders in {} were not made: {e}",
+            library.root().display()
+        );
+    }
 }
 
 fn announce(config: &Config, library: &Library) {
