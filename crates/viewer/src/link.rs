@@ -2,12 +2,13 @@
 //! itself, asking it for things, and hearing what its tray icon asks of the viewer. The
 //! names are in `echo_core::control`.
 
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use echo_core::config::Config;
 use echo_core::control::{
@@ -32,6 +33,12 @@ use windows::core::HSTRING;
 
 /// Starts a program with no console window of its own.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// How long the recorder is given to stop.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long the log grows across recorders started again before it is begun anew.
+const LOG_LIMIT: u64 = 4 << 20;
 
 /// What another program asks of the open viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,12 +221,58 @@ fn begin_log(log: &Path) -> io::Result<File> {
     File::create(log)
 }
 
+/// Opens the log for a recorder started again in another's place, after what that one
+/// wrote: its record is kept whole however often a window is opened. Begun anew only
+/// past [`LOG_LIMIT`].
+fn go_on_log(log: &Path) -> io::Result<File> {
+    if fs::metadata(log).is_ok_and(|file| file.len() > LOG_LIMIT) {
+        return begin_log(log);
+    }
+    if let Some(folder) = log.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(log)?;
+    writeln!(file, "--- started again by the window, to be its own ---")?;
+    Ok(file)
+}
+
 /// Starts the recorder, with no window. It outlives the viewer, which is the point: only
 /// the recorder runs while a game is open. Exit on its tray icon stops it, and so does
 /// closing the viewer's window with Quit on Close on ([`stop`]).
 pub fn start() -> io::Result<()> {
+    spawn(begin_log(&log_path())?)
+}
+
+/// Asks the running recorder to stop and waits until it has. True when none is running.
+pub fn stop_and_wait() -> bool {
+    if !stop() {
+        return look().is_none();
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < STOP_PATIENCE {
+        if look().is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Stops the running recorder and starts another as this viewer's own child: Task Manager
+/// shows a program's children in its row, and shows a recorder started any other way (at
+/// sign-in, by the tray icon's window, by a window since closed) in a row of its own.
+/// Only for a recorder with nothing to lose (`update::may_apply`). `Ok(false)` when the
+/// recorder did not stop in time and is left running.
+pub fn restart() -> io::Result<bool> {
+    if !stop_and_wait() {
+        return Ok(false);
+    }
+    spawn(go_on_log(&log_path())?)?;
+    Ok(true)
+}
+
+fn spawn(log: File) -> io::Result<()> {
     let program = recorder_program(&std::env::current_exe()?);
-    let log = begin_log(&log_path())?;
     Command::new(program)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -255,6 +308,31 @@ mod tests {
             (read(&log), read(&previous)),
             (String::new(), "second".into())
         );
+
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_recorder_started_again_writes_after_the_last_ones_log() {
+        let folder =
+            std::env::temp_dir().join(format!("echo-log-again-test-{}", std::process::id()));
+        let log = folder.join("recorder.log");
+        let previous = folder.join("recorder.previous.log");
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+
+        io::Write::write_all(&mut begin_log(&log).unwrap(), b"first\n").unwrap();
+        io::Write::write_all(&mut go_on_log(&log).unwrap(), b"again\n").unwrap();
+        let both = read(&log);
+        assert!(
+            both.starts_with("first\n") && both.ends_with("again\n"),
+            "{both}"
+        );
+        assert!(!previous.exists());
+        // Past the limit, it is begun anew and the long one kept as the one before.
+        fs::write(&log, vec![b'x'; LOG_LIMIT as usize + 1]).unwrap();
+        io::Write::write_all(&mut go_on_log(&log).unwrap(), b"fresh").unwrap();
+        assert_eq!(read(&log), "fresh");
+        assert_eq!(fs::metadata(&previous).unwrap().len(), LOG_LIMIT + 1);
 
         fs::remove_dir_all(&folder).unwrap();
     }

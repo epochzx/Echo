@@ -6,8 +6,6 @@
 //! nothing but releases. An update is applied only with no game open and no session being
 //! recorded: at sign-in, before the recorder starts, or when the user asks in the window.
 
-use std::time::{Duration, Instant};
-
 use echo_core::control::Status;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateManager, VelopackApp};
@@ -17,9 +15,6 @@ use crate::{link, system};
 /// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
 /// installed copy finds updates only while the repository is public.
 const RELEASES: &str = "https://github.com/epochzx/Echo";
-
-/// How long the recorder is given to stop before an update gives up.
-const STOP_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Does what Velopack started the viewer for, before anything else. Its installer and
 /// updater start it with arguments of their own at install, update and uninstall, and it
@@ -32,7 +27,7 @@ pub fn take_part() {
             // The recorder runs from the folder about to go, and Windows would go on
             // starting a viewer that is not there. ⚠️ The recorder stopped is whichever
             // runs: on a PC that also runs a copy built from source, it may be that one's.
-            stop_recorder();
+            link::stop_and_wait();
             let _ = system::forget_this_viewer();
         })
         .run();
@@ -79,28 +74,13 @@ pub fn apply(again: &[&str]) -> Result<(), String> {
     if !may_apply(link::look().as_ref().map(Option::as_ref)) {
         return Err("Echo updates once no game is open and nothing is being recorded".into());
     }
-    if !stop_recorder() {
+    if !link::stop_and_wait() {
         return Err("the recorder did not stop, so the update waits".into());
     }
     let again: Vec<String> = again.iter().map(|&word| word.to_owned()).collect();
     manager
         .wait_exit_then_apply_updates(&waiting, true, true, again)
         .map_err(|e| format!("the update could not be started: {e}"))
-}
-
-/// Asks the recorder to stop and waits until it has. True when none is running.
-fn stop_recorder() -> bool {
-    if !link::stop() {
-        return link::look().is_none();
-    }
-    let asked = Instant::now();
-    while asked.elapsed() < STOP_PATIENCE {
-        if link::look().is_none() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    false
 }
 
 #[cfg(test)]
