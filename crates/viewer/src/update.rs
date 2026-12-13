@@ -18,7 +18,7 @@
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use echo_core::config::{Config, ConfigError};
 use echo_core::control::Status;
@@ -98,29 +98,59 @@ pub fn fetch() -> Option<String> {
 /// goes on unseen, for [`fetch`] to finish: the window offers the update when it is down,
 /// and the next cold start applies it.
 pub fn fetch_cold() {
+    wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, |_| {});
+}
+
+/// As [`fetch_cold`], for the updating screen (`updating.rs`): `tell` hears what the
+/// releases said and how far the download is, on whichever thread calls this. Blocks.
+pub fn fetch_cold_telling(tell: impl FnMut(Heard)) {
+    wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, tell);
+}
+
+/// What a cold start's look says as it goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// The releases named this newer version, and its download begins.
+    Named(String),
+    /// Nothing newer, or the releases could not be reached.
+    Nothing,
+    /// How much of the download is down, from 0 to 100.
+    Down(i16),
+}
+
+/// Starts a cold start's look on a thread of its own, kept for [`fetch`]: what it says.
+fn look_cold() -> Receiver<Heard> {
     let (said, heard) = mpsc::channel();
     let looking = std::thread::spawn(move || look(Some(said)));
-    wait_cold(&heard, ANSWER_PATIENCE, DOWNLOAD_PATIENCE);
     if let Ok(mut cold) = COLD.lock() {
         *cold = Some(looking);
     }
+    heard
 }
 
-/// [`fetch`]'s work, telling `said` whether the releases named an update to download: its
-/// end, dropped, says the download is over.
-fn look(said: Option<Sender<bool>>) -> Option<String> {
+/// [`fetch`]'s work, telling `said` what the releases named and how its download goes:
+/// its end, dropped, says the download is over.
+fn look(said: Option<Sender<Heard>>) -> Option<String> {
     let manager = manager()?;
     match manager.check_for_updates() {
         Ok(UpdateCheck::UpdateAvailable(update)) => {
-            if let Some(said) = &said {
-                let _ = said.send(true);
-            }
+            let progress = said.map(|said| {
+                let _ = said.send(Heard::Named(update.TargetFullRelease.Version.clone()));
+                let (down, heard) = mpsc::channel();
+                // Passed on until the download drops its end.
+                std::thread::spawn(move || {
+                    for share in heard {
+                        let _ = said.send(Heard::Down(share));
+                    }
+                });
+                down
+            });
             // A failed download leaves nothing waiting, and is tried again next time.
-            let _ = manager.download_updates(&update, None);
+            let _ = manager.download_updates(&update, progress);
         }
         _ => {
             if let Some(said) = &said {
-                let _ = said.send(false);
+                let _ = said.send(Heard::Nothing);
             }
         }
     }
@@ -130,16 +160,32 @@ fn look(said: Option<Sender<bool>>) -> Option<String> {
 }
 
 /// Waits on a look ([`look`]) as a cold start does: for its answer, then for a download it
-/// names. Whether the look ended in time.
-fn wait_cold(heard: &Receiver<bool>, answer: Duration, download: Duration) -> bool {
+/// names, telling `tell` each thing heard. Whether the look ended in time.
+fn wait_cold(
+    heard: &Receiver<Heard>,
+    answer: Duration,
+    download: Duration,
+    mut tell: impl FnMut(Heard),
+) -> bool {
     match heard.recv_timeout(answer) {
         // An update named: its download is over when the look ends.
-        Ok(true) => matches!(
-            heard.recv_timeout(download),
-            Err(RecvTimeoutError::Disconnected)
-        ),
+        Ok(named @ Heard::Named(_)) => {
+            tell(named);
+            let until = Instant::now() + download;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                match heard.recv_timeout(left) {
+                    Ok(heard) => tell(heard),
+                    Err(RecvTimeoutError::Disconnected) => return true,
+                    Err(RecvTimeoutError::Timeout) => return false,
+                }
+            }
+        }
         // Nothing newer, or the releases could not be reached: nothing to wait for.
-        Ok(false) => true,
+        Ok(heard) => {
+            tell(heard);
+            true
+        }
         // Ended without a word: this copy was not installed.
         Err(RecvTimeoutError::Disconnected) => true,
         Err(RecvTimeoutError::Timeout) => false,
@@ -286,42 +332,73 @@ mod tests {
 
     /// A look as a cold start makes it, saying `named` after `answer` and ending after
     /// `download` more.
-    fn looking(named: Option<bool>, answer: Duration, download: Duration) -> Receiver<bool> {
+    /// A look as a cold start makes it, saying `first` after `answer`, then how the
+    /// download goes, and ending after `download` more.
+    fn looking(first: Option<Heard>, answer: Duration, download: Duration) -> Receiver<Heard> {
         let (said, heard) = mpsc::channel();
         std::thread::spawn(move || {
             std::thread::sleep(answer);
-            if let Some(named) = named {
-                let _ = said.send(named);
+            let named = matches!(first, Some(Heard::Named(_)));
+            if let Some(first) = first {
+                let _ = said.send(first);
+            }
+            if named {
+                let _ = said.send(Heard::Down(50));
+                let _ = said.send(Heard::Down(100));
             }
             std::thread::sleep(download);
         });
         heard
     }
 
+    fn named() -> Option<Heard> {
+        Some(Heard::Named("9.9.9".into()))
+    }
+
+    /// Waits, and what was heard on the way.
+    fn wait(heard: &Receiver<Heard>, answer: Duration, download: Duration) -> (bool, Vec<Heard>) {
+        let mut told = Vec::new();
+        let ended = wait_cold(heard, answer, download, |heard| told.push(heard));
+        (ended, told)
+    }
+
     #[test]
     fn a_cold_start_waits_for_an_update_to_download() {
-        let heard = looking(Some(true), SHORT, SHORT);
-        assert!(wait_cold(&heard, LONG, LONG));
+        let (ended, told) = wait(&looking(named(), SHORT, SHORT), LONG, LONG);
+        assert!(ended);
+        // The screen hears the version, then the download's progress.
+        assert_eq!(
+            told,
+            [
+                Heard::Named("9.9.9".into()),
+                Heard::Down(50),
+                Heard::Down(100)
+            ]
+        );
     }
 
     #[test]
     fn a_cold_start_waits_for_nothing_when_nothing_is_newer() {
         // Nothing newer: it goes on at once, not when the look ends.
-        let heard = looking(Some(false), Duration::ZERO, LONG);
-        assert!(wait_cold(&heard, LONG, LONG));
+        let (ended, told) = wait(
+            &looking(Some(Heard::Nothing), Duration::ZERO, LONG),
+            LONG,
+            LONG,
+        );
+        assert!(ended);
+        assert_eq!(told, [Heard::Nothing]);
         // Not installed: the look ends without a word.
-        let heard = looking(None, Duration::ZERO, Duration::ZERO);
-        assert!(wait_cold(&heard, LONG, LONG));
+        let (ended, told) = wait(&looking(None, Duration::ZERO, Duration::ZERO), LONG, LONG);
+        assert!(ended);
+        assert!(told.is_empty());
     }
 
     #[test]
     fn a_cold_start_gives_up_on_slow_releases() {
         // The releases slow to answer.
-        let heard = looking(Some(true), LONG, Duration::ZERO);
-        assert!(!wait_cold(&heard, SHORT, LONG));
-        // An update slow to download.
-        let heard = looking(Some(true), Duration::ZERO, LONG);
-        assert!(!wait_cold(&heard, LONG, SHORT));
+        assert!(!wait(&looking(named(), LONG, Duration::ZERO), SHORT, LONG).0);
+        // An update slow to download, though its progress keeps coming.
+        assert!(!wait(&looking(named(), Duration::ZERO, LONG), LONG, SHORT).0);
     }
 
     /// Run from where it was built, the viewer is no installed copy: nothing is looked
