@@ -29,8 +29,9 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ use echo_core::games;
 use echo_core::library::{ClipTime, Library, claim, free_name};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -261,16 +262,80 @@ fn record() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // The icon goes at once, whatever stopped the recorder.
-    drop(tray);
+    // The icon goes at once, whatever stopped the recorder. Its thread is let go of only
+    // at the end: Windows signing out waits on it until every file is whole.
+    if let Some(tray) = &tray {
+        tray.hide();
+    }
+    // Windows waits only so long for that: a session's file is made whole first.
+    if ENDING.load(Ordering::Acquire) {
+        session.stop();
+        session::finish();
+    }
     // Clips already asked for are written before leaving.
     drop(clips);
     let _ = saver.join();
     session.stop();
     // A session being recorded whole has ended with it, and its file is made whole.
     session::finish();
+    // Windows may end the process from here.
+    FINISHED.tell();
+    drop(tray);
     unsafe { MFShutdown()? };
     Ok(())
+}
+
+/// Whether the recorder is stopping because Windows is signing out or shutting down.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Told once every file is whole, for a thread holding Windows back from ending the process.
+static FINISHED: Finished = Finished::new();
+
+/// How long Windows is held back from ending the process while files are made whole.
+/// Windows offers to end it anyway after a few seconds; this only bounds the wait if the
+/// run loop never gets there.
+const END_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Whether the recorder has finished: every clip and file whole.
+struct Finished {
+    done: Mutex<bool>,
+    told: Condvar,
+}
+
+impl Finished {
+    const fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            told: Condvar::new(),
+        }
+    }
+
+    fn tell(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.told.notify_all();
+    }
+
+    /// Waits until told, or `at_most`. True if told.
+    fn wait(&self, at_most: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, _) = self
+            .told
+            .wait_timeout_while(done, at_most, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        *done
+    }
+}
+
+/// Windows is signing out or shutting down, and ends the process once this returns: has
+/// the run loop stop, and waits until it has made every file whole. A session's file not
+/// finalised is a `.mp4.partial` no player opens. Called on the tray's thread
+/// (`WM_ENDSESSION`) or the console's (closed, signed out, shut down).
+pub fn end_for_windows() {
+    ENDING.store(true, Ordering::Release);
+    let _ = unsafe { SetEvent(HANDLE(STOP.load(Ordering::Acquire) as _)) };
+    if !FINISHED.wait(END_PATIENCE) {
+        eprintln!("Windows ended the recorder before every file was whole");
+    }
 }
 
 /// The sound for a session's file having started or ended since it was last looked at:
@@ -749,9 +814,15 @@ fn pump_messages() {
     }
 }
 
-/// Ctrl+C, or the console window closing.
-unsafe extern "system" fn on_console_signal(_kind: u32) -> BOOL {
-    let _ = unsafe { SetEvent(HANDLE(STOP.load(Ordering::Acquire) as _)) };
+/// Ctrl+C, or the console window closing. Windows ends the process once this returns from
+/// the console closing, or the user signing out or shutting down, so for those it waits
+/// until every file is whole.
+unsafe extern "system" fn on_console_signal(kind: u32) -> BOOL {
+    if kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT {
+        let _ = unsafe { SetEvent(HANDLE(STOP.load(Ordering::Acquire) as _)) };
+    } else {
+        end_for_windows();
+    }
     true.into()
 }
 
@@ -845,6 +916,24 @@ mod tests {
             cue_for(true, false, false),
             Some((Cue::RecordingEnded, false))
         );
+    }
+
+    #[test]
+    fn windows_is_held_back_until_the_recorder_has_finished_and_no_longer() {
+        // Told from another thread, as the run loop tells the tray's: the wait ends then.
+        let finished = std::sync::Arc::new(Finished::new());
+        let began = Instant::now();
+        let teller = std::sync::Arc::clone(&finished);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            teller.tell();
+        });
+        assert!(finished.wait(END_PATIENCE));
+        assert!(began.elapsed() < END_PATIENCE);
+        thread.join().unwrap();
+        // Told already, it does not wait; never told, it gives up.
+        assert!(finished.wait(Duration::ZERO));
+        assert!(!Finished::new().wait(Duration::from_millis(50)));
     }
 
     #[test]

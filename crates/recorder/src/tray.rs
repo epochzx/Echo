@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EndMenu, GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_DESTROY, WM_ENDSESSION, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -97,6 +97,15 @@ impl Tray {
             }
             Err(_) => None,
         }
+    }
+}
+
+impl Tray {
+    /// Takes the icon away now, from any thread, while its window and thread stay until
+    /// this is dropped: that thread may be holding Windows back from ending the process
+    /// (`WM_ENDSESSION`) until the recorder has finished.
+    pub fn hide(&self) {
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(HWND(self.window as _))) };
     }
 }
 
@@ -243,6 +252,13 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // Windows is signing out or shutting down, and ends the process once this returns:
+        // a session's file is finished first. A recorder that loads Windows' window code
+        // is told this way, not through its console.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            crate::end_for_windows();
             LRESULT(0)
         }
         _ => {
