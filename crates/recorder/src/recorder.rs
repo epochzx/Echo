@@ -33,13 +33,24 @@ use crate::spill::{Folder, Held, Spill};
 /// refresh, which never lines up exactly with the capture rate.
 const EARLY: i64 = SECOND / 500;
 
-/// The most slots filled with a repeated picture in one go.
+/// The most repeats of the last picture made in one go.
 const FILL_BURST: i64 = 4;
 
 /// Slots that pass with no new picture before the screen counts as standing still and the
 /// last picture is repeated. At 60 fps that is 67 ms, so anything moving at 15 fps or more
 /// is left to capture alone.
 const STILL_SLOTS: i64 = 4;
+
+/// The fewest slots a repeat stays behind the present, so a new picture stamped a little
+/// before it arrives, or a slot late, still finds its slot empty.
+const LATE_SLOTS: i64 = 2;
+
+/// The slots one repeat of a still screen stands for: 20 repeats a second at 60 fps. A
+/// repeat costs the encoder as much as a new picture (`docs/benchmarks.md`). The most
+/// that keeps the first repeat as late, and the newest frame no older, than one repeat for
+/// each slot did. Only where the encoder makes the keyframes asked for: one that counts
+/// frames to its next keyframe gets a repeat for every slot.
+const STILL_STRIDE: i64 = STILL_SLOTS + 1 - LATE_SLOTS;
 
 /// Looks in a row (one a second) with no new frame after which a recording that has made
 /// frames counts as stopped (`Heartbeat`).
@@ -475,30 +486,47 @@ impl Feed {
     /// Returns how long until it is worth calling again.
     fn fill(&mut self, now: i64) -> Duration {
         let current = (now - self.origin).div_euclid(self.interval);
-        // Only once the screen has really stood still. Stepping in sooner competes with
-        // capture for the encoder: a repeat takes the opening a new picture was about to
-        // use, and the new picture is lost. Measured in a game: 9 pictures in 12 s.
-        self.repeat(current - STILL_SLOTS, 0);
-        let due = (self.next + STILL_SLOTS) * self.interval + self.origin - now;
-        Duration::from_nanos(due.clamp(SECOND / 1000, STILL_SLOTS * self.interval) as u64 * 100)
+        // Only once the screen has really stood still: a repeat's first slot is
+        // `STILL_SLOTS` old. Stepping in sooner competes with capture for the encoder: a
+        // repeat takes the opening a new picture was about to use, and the new picture is
+        // lost. Measured in a game: 9 pictures in 12 s.
+        let stride = self.stride();
+        let behind = (STILL_SLOTS + 1 - stride).max(LATE_SLOTS);
+        self.repeat(current - behind, 0);
+        let wait = stride - 1 + behind;
+        let due = (self.next + wait) * self.interval + self.origin - now;
+        Duration::from_nanos(due.clamp(SECOND / 1000, wait * self.interval) as u64 * 100)
     }
 
-    /// Gives the last picture to every empty slot up to and including `through`, for as
-    /// long as the encoder would take more than `spare` frames. A slot left empty plays as
-    /// the picture before it held a moment longer, which looks the same.
-    fn repeat(&mut self, through: i64, spare: u32) {
-        if through - self.next >= FILL_BURST {
-            // Held up for a while. The slots missed stay empty, as a pause in the video.
-            self.next = through;
+    /// The slots one repeat stands for (`STILL_STRIDE`).
+    fn stride(&self) -> i64 {
+        if self.encoder.makes_keyframes_asked_for() {
+            STILL_STRIDE
+        } else {
+            1
         }
-        while self.next <= through && self.encoder.wanted() > spare {
+    }
+
+    /// Gives the last picture to the empty slots up to and including `through`, a repeat
+    /// for every `stride` of them, for as long as the encoder would take more than `spare`
+    /// frames. Each is stamped at the last slot it stands for: the picture before it plays
+    /// until then, and is the same picture. Fewer slots than a stride wait for more. A slot
+    /// left empty plays as the picture before it held a moment longer, which looks the same.
+    fn repeat(&mut self, through: i64, spare: u32) {
+        let stride = self.stride();
+        if through - self.next >= FILL_BURST * stride {
+            // Held up for a while. The slots missed stay empty, as a pause in the video.
+            self.next = through + 1 - stride;
+        }
+        while self.next + stride - 1 <= through && self.encoder.wanted() > spare {
             let Some(texture) = self.last.clone() else {
                 break;
             };
-            match self.encode(&texture, self.next * self.interval) {
+            let slot = self.next + stride - 1;
+            match self.encode(&texture, slot * self.interval) {
                 Ok(true) => {
                     self.stats.repeated.fetch_add(1, Ordering::Relaxed);
-                    self.next += 1;
+                    self.next = slot + 1;
                 }
                 Ok(false) => break,
                 Err(_) => {
@@ -861,8 +889,14 @@ mod tests {
             (5.0..6.3).contains(&held.as_secs_f64()),
             "the clip holds {held:?}"
         );
-        // The replay buffer went on holding everything since the start.
-        assert!(clip.frames.len() > 200, "{} frames", clip.frames.len());
+        // The replay buffer went on holding everything since the start: the clip, taken
+        // 5.5 s in, starts on the first second's keyframe.
+        let (first, last) = (clip.frames.first().unwrap(), clip.frames.last().unwrap());
+        assert!(
+            last.time - first.time > 4 * SECOND,
+            "{:?}",
+            last.time - first.time
+        );
     }
 
     /// A session's file held off for 0.7 s, then recorded until 3 s after it was asked
@@ -1017,5 +1051,177 @@ mod tests {
             private < 5.0 && gpu < 5.0,
             "each stopped recording left {private:.1} MB private and {gpu:.1} MB on the GPU behind"
         );
+    }
+
+    /// What a recording costs the GPU, over `ECHO_TEST_SECONDS` (30 otherwise): of the main
+    /// display without sound, or, with `ECHO_TEST_PICTURE` set to `moving`, `still` or a
+    /// frame rate, of made-up 1440p pictures given to the frame feed as capture gives
+    /// them, a new one every slot, one alone, or that many a second. The GPU time is Windows' to tell, read from outside
+    /// (`docs/benchmarks.md`), so the process id is printed first and nothing starts for 5 s.
+    #[test]
+    #[ignore = "records the main display, without sound, into memory, unless ECHO_TEST_PICTURE \
+                names made-up pictures"]
+    fn what_a_recording_costs_the_gpu() {
+        start_media_foundation();
+        let seconds: u64 = std::env::var("ECHO_TEST_SECONDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        println!("pid {}", std::process::id());
+        std::thread::sleep(Duration::from_secs(5));
+        let report = |stats: &Stats| {
+            let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            println!(
+                "{} frames in {seconds} s: {} repeated, {} skipped, {} failed",
+                count(&stats.encoded),
+                count(&stats.repeated),
+                count(&stats.skipped),
+                count(&stats.failed),
+            );
+        };
+        if let Ok(picture) = std::env::var("ECHO_TEST_PICTURE") {
+            let every = match picture.as_str() {
+                "still" => None,
+                "moving" => Some(1),
+                rate => Some(60 / rate.parse::<i64>().expect("still, moving or a frame rate")),
+            };
+            return report(&made_up_recording(seconds, every));
+        }
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::Off,
+            mic: false,
+            ..Audio::default()
+        };
+        let recorder =
+            Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
+        println!("recording {}", recorder.describe());
+        std::thread::sleep(Duration::from_secs(seconds));
+        report(recorder.stats());
+        recorder.stop();
+    }
+
+    /// Made-up 1440p pictures through the frame feed, the converter and the encoder for
+    /// `seconds`, with no capture: a new one at the start of `every` so many slots, or with
+    /// `None` one at the start alone, the rest of the time left to the still screen's
+    /// repeats.
+    fn made_up_recording(seconds: u64, every: Option<i64>) -> Arc<Stats> {
+        let gpu = Gpu::new().unwrap();
+        let (width, height) = (2560, 1440);
+        let settings = EncoderSettings {
+            width,
+            height,
+            fps: 60,
+            bitrate: 50_000_000,
+            codec: Codec::H265,
+        };
+        let stats = Arc::new(Stats::default());
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let encoder = {
+            let (stats, made) = (Arc::clone(&stats), Arc::clone(&made));
+            Encoder::start(&gpu, settings, move |frame| {
+                stats.encoded.fetch_add(1, Ordering::Relaxed);
+                made.lock().unwrap().push((frame.time, frame.keyframe));
+            })
+            .unwrap()
+        };
+        let pictures = made_up_pictures(&gpu, width, height);
+        let interval = SECOND / 60;
+        let mut feed = Feed {
+            encoder: Arc::clone(&encoder),
+            converter: Converter::new(&gpu, (width, height), (width, height), 60).unwrap(),
+            interval,
+            next: 0,
+            origin: clock::now(),
+            last: None,
+            stats: Arc::clone(&stats),
+        };
+        let end = feed.origin + seconds as i64 * SECOND;
+        let mut shown = 0;
+        loop {
+            let now = clock::now();
+            if now >= end {
+                break;
+            }
+            let due = feed.origin + shown * every.unwrap_or(1) * interval;
+            if (shown == 0 || every.is_some()) && now >= due {
+                feed.frame(&pictures[shown as usize % pictures.len()], now);
+                shown += 1;
+            }
+            let mut wait = feed.fill(now);
+            if let Some(every) = every {
+                let picture = feed.origin + shown * every * interval - now;
+                wait = wait.min(Duration::from_nanos(picture.max(0) as u64 * 100));
+            }
+            std::thread::sleep(wait);
+        }
+        encoder.stop();
+        let made = made.lock().unwrap();
+        let widest = |times: Vec<i64>| {
+            let gap = times.windows(2).map(|t| t[1] - t[0]).max().unwrap_or(0);
+            gap as f64 / SECOND as f64 * 1000.0
+        };
+        println!(
+            "frames at most {:.0} ms apart, keyframes at most {:.0} ms",
+            widest(made.iter().map(|&(time, _)| time).collect()),
+            widest(made.iter().filter(|f| f.1).map(|&(time, _)| time).collect()),
+        );
+        stats
+    }
+
+    /// 64 pictures of coloured blocks, each the one before moved 8 pixels to the left.
+    fn made_up_pictures(gpu: &Gpu, width: u32, height: u32) -> Vec<ID3D11Texture2D> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        // One picture wider than the screen, each texture a window on it further along.
+        let wide = width as usize + 8 * 64;
+        let mut picture = vec![0u8; wide * height as usize * 4];
+        for y in 0..height as usize {
+            for x in 0..wide {
+                let block =
+                    ((x / 8).wrapping_mul(2_654_435_761) ^ (y / 8).wrapping_mul(40_503)) as u32;
+                let i = (y * wide + x) * 4;
+                picture[i] = (block & 0xff) as u8;
+                picture[i + 1] = ((block >> 8) & 0xff) as u8;
+                picture[i + 2] = (x * 255 / wide) as u8;
+                picture[i + 3] = 255;
+            }
+        }
+        (0..64)
+            .map(|shift| unsafe {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    ..Default::default()
+                };
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: picture[shift * 8 * 4..].as_ptr().cast(),
+                    SysMemPitch: (wide * 4) as u32,
+                    SysMemSlicePitch: 0,
+                };
+                let mut texture = None;
+                gpu.device
+                    .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
+                    .unwrap();
+                texture.unwrap()
+            })
+            .collect()
     }
 }

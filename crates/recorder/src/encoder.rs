@@ -207,6 +207,12 @@ impl Encoder {
         }
     }
 
+    /// Whether a keyframe asked for is made. Until the driver refuses one it is taken to
+    /// be; after, keyframes come by its count of frames alone.
+    pub fn makes_keyframes_asked_for(&self) -> bool {
+        !self.refused.load(Ordering::Acquire)
+    }
+
     /// Has the first frame submitted at or after `time` made a keyframe, beside the ones
     /// the clock asks for: something is to start there, and can only start on one. A
     /// driver that refuses leaves it to start on the next keyframe that comes.
