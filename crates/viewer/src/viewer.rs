@@ -36,6 +36,8 @@ const START_PATIENCE: Duration = Duration::from_secs(4);
 /// How long after another game is picked the recorder is asked what it is clipping, so
 /// the top bar does not wait for the next look to say.
 const SWITCH_WAIT: Duration = Duration::from_millis(300);
+/// How long Check for Updates says Up to date before it is Check again.
+const UP_TO_DATE_FOR: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -309,9 +311,10 @@ impl Viewer {
         self.problem = None;
         self.tell_updates(cx);
         cx.notify();
+        // A press again replaces this task, which drops the wait to undo Up to date.
         self._fetching = cx.spawn(async move |this, cx| {
             let found = cx.background_spawn(async { update::check() }).await;
-            let _ = this.update(cx, |this, cx| {
+            let up_to_date = this.update(cx, |this, cx| {
                 this.checking = false;
                 match found {
                     Ok(waiting) => {
@@ -325,7 +328,17 @@ impl Viewer {
                 }
                 this.tell_updates(cx);
                 cx.notify();
+                this.up_to_date
             });
+            // Up to date says so for a moment, then the button is Check again.
+            if up_to_date.unwrap_or(false) {
+                cx.background_executor().timer(UP_TO_DATE_FOR).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.up_to_date = false;
+                    this.tell_updates(cx);
+                    cx.notify();
+                });
+            }
         });
     }
 

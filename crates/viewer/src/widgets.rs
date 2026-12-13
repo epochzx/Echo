@@ -36,10 +36,35 @@ pub fn button(
     label: impl Into<SharedString>,
     strong: bool,
 ) -> Stateful<Div> {
-    let (fill, over) = if strong {
-        (theme::accent(), theme::accent())
+    let over = if strong {
+        theme::accent()
     } else {
-        (theme::raised(), theme::hover())
+        theme::hover()
+    };
+    button_look(id, label, strong)
+        .cursor_pointer()
+        .hover(move |style| style.bg(over).opacity(if strong { 0.9 } else { 1. }))
+}
+
+/// A button that cannot be pressed now: dimmed, and nothing when pointed at or clicked.
+pub fn button_off(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    strong: bool,
+) -> Stateful<Div> {
+    button_look(id, label, strong).opacity(0.4).cursor_default()
+}
+
+/// How a button looks, before it is pointed at.
+fn button_look(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    strong: bool,
+) -> Stateful<Div> {
+    let fill = if strong {
+        theme::accent()
+    } else {
+        theme::raised()
     };
     div()
         .id(id)
@@ -58,8 +83,6 @@ pub fn button(
         })
         .bg(fill)
         .text_sm()
-        .cursor_pointer()
-        .hover(move |style| style.bg(over).opacity(if strong { 0.9 } else { 1. }))
         .child(label.into())
 }
 

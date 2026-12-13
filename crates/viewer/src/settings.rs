@@ -19,8 +19,8 @@ use gpui::{
 };
 
 use crate::widgets::{
-    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, choice, choice_off, icon,
-    key_cap, list_box, list_line, toggle,
+    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, button_off, choice, choice_off,
+    icon, key_cap, list_box, list_line, toggle,
 };
 use crate::{format, link, system, theme};
 
@@ -1560,10 +1560,10 @@ impl Settings {
     fn updates_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, asked) = self.updates.button();
         let waiting = matches!(self.updates, Updates::Waiting(_));
-        let control = button("check-updates", label, waiting);
         let control = match asked {
-            Some(asked) => control.on_click(cx.listener(move |_, _, _, cx| cx.emit(asked))),
-            None => control.opacity(0.5).cursor_default(),
+            Some(asked) => button("check-updates", label, waiting)
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(asked))),
+            None => button_off("check-updates", label, waiting),
         };
         row("Check for Updates", "", control)
     }

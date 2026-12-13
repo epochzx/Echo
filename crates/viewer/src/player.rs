@@ -26,8 +26,8 @@ use crate::crop::{self, Area, Grip as CropGrip};
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
 use crate::widgets::{
-    ClipAction, Compression, button, checkbox, clip_menu, dots_in, icon, icon_by_words, list_box,
-    toast,
+    ClipAction, Compression, button, button_off, checkbox, clip_menu, dots_in, icon, icon_by_words,
+    list_box, toast,
 };
 use crate::zoom::Zoom;
 use crate::{compress, files, filmstrip, format, original, theme, trim};
@@ -2383,24 +2383,22 @@ impl Player {
                     })
                     .child(div().flex_none().w(px(1.)).h(px(20.)).bg(theme::border()))
             })
-            .child(
-                button("save-copy", "Save copy", false)
-                    .when(!can_save, |button| button.opacity(0.4).cursor_default())
-                    .when(can_save, |button| {
-                        button.on_click(cx.listener(|this, _, window, cx| {
-                            this.save(false, window, cx);
-                        }))
-                    }),
-            )
-            .child(
-                button("save", "Save", true)
-                    .when(!can_save, |button| button.opacity(0.4).cursor_default())
-                    .when(can_save, |button| {
-                        button.on_click(cx.listener(|this, _, window, cx| {
-                            this.save(true, window, cx);
-                        }))
-                    }),
-            )
+            .child(if can_save {
+                button("save-copy", "Save copy", false).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.save(false, window, cx);
+                    },
+                ))
+            } else {
+                button_off("save-copy", "Save copy", false)
+            })
+            .child(if can_save {
+                button("save", "Save", true).on_click(cx.listener(|this, _, window, cx| {
+                    this.save(true, window, cx);
+                }))
+            } else {
+                button_off("save", "Save", true)
+            })
     }
 
     /// Full screen, over the foot of the picture: play, the time, a line to move play
