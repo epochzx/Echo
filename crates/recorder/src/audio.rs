@@ -1886,7 +1886,8 @@ mod tests {
             })
             .collect();
         let path = std::env::temp_dir().join("echo-clip-clicks.mp4");
-        // One left from the last run is not written over: the name it got is the file.
+        // The last run's is not written over: it goes, or this one would be " (2)".
+        let _ = std::fs::remove_file(&path);
         let path = crate::clip::write_mp4(&path, start, &streams, &tracks.held()).unwrap();
         println!(
             "{}: tracks hold {:?} (1 the PC, 2 the microphone, 4 Discord); the PC's click \

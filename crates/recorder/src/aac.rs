@@ -281,11 +281,12 @@ mod tests {
                 .unwrap();
         }
         let path = std::env::temp_dir().join("echo-click.mp4");
+        // The last run's is not written over: it goes, or this one would be " (2)".
+        let _ = std::fs::remove_file(&path);
         let stream = encoder.stream().unwrap();
         // Cut the way a clip is: only frames stamped at or after the start are written.
         let start = time_of(FRAME as i64 * 10);
         let frames: Vec<_> = frames.into_iter().filter(|f| f.time >= start).collect();
-        // One left from the last run is not written over: the name it got is the file.
         let path = write_mp4(
             &path,
             start,
