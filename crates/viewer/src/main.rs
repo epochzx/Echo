@@ -148,9 +148,11 @@ fn main() {
                             }
                         });
                     }
-                    // Exit on the tray icon, which stops the recorder too.
+                    // Exit on the tray icon, which stops the recorder too: a restart under
+                    // way starts no new one.
                     Asked::Close => cx.update(|cx| {
                         place::keep_all(cx);
+                        link::settle_restart(false);
                         cx.quit()
                     }),
                 }
@@ -162,8 +164,13 @@ fn main() {
         // window opened to be looked at never stops the user's recorder.
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
+                // A restart under way finishes first, or the viewer would end between
+                // stopping one recorder and starting the next and leave none.
                 if !looked_at && system::quits_on_close(&Config::load(&Config::path())) {
+                    link::settle_restart(false);
                     link::stop();
+                } else {
+                    link::settle_restart(true);
                 }
                 cx.quit();
             }

@@ -21,6 +21,7 @@ use gpui::{
 use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
+use crate::link::Restarted;
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, hotkey_cap};
@@ -71,6 +72,9 @@ pub struct Viewer {
     recorder_ours: bool,
     /// The recorder is being stopped to be started again as this viewer's own.
     restarting: bool,
+    /// A recorder asked to stop for a restart outlived the wait: one is started when it is
+    /// seen gone.
+    old_stopping: bool,
     /// The list of open games is dropped down from the top bar.
     switching: bool,
     /// Where the button that drops it down is, so a press on it is not taken for a press
@@ -169,6 +173,7 @@ impl Viewer {
             starting: None,
             recorder_ours: false,
             restarting: false,
+            old_stopping: false,
             switching: false,
             switch_button: Rc::default(),
             logo_from: Vec::new(),
@@ -212,37 +217,45 @@ impl Viewer {
         }
         // The recorder is started with the window if it is not already running: it is what
         // watches for games, so there is nothing to press to start it.
-        viewer.adopt_recorder(cx);
         if viewer.recorder.is_none() {
-            viewer.starting = Some(Instant::now());
-            viewer.recorder_ours = true;
-            // Off the window's thread: Windows holds the first start of a newly built
-            // program while it judges it, and the window would open that much later.
-            cx.spawn(async move |this, cx| {
-                let started = cx.background_spawn(async { link::start() }).await;
-                let _ = this.update(cx, |this, cx| {
-                    match started {
-                        // It is given its time to appear from when Windows let it start.
-                        Ok(()) if this.starting.is_some() => this.starting = Some(Instant::now()),
-                        Ok(()) => {}
-                        Err(e) => {
-                            this.starting = None;
-                            this.problem =
-                                Some(format!("The recorder could not be started: {e}").into());
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            viewer.start_recorder(cx);
+        } else {
+            viewer.adopt_recorder(cx);
         }
         viewer
+    }
+
+    /// Starts the recorder, as this viewer's own child.
+    fn start_recorder(&mut self, cx: &mut Context<Self>) {
+        self.starting = Some(Instant::now());
+        self.recorder_ours = true;
+        // Off the window's thread: Windows holds the first start of a newly built program
+        // while it judges it, and the window would open that much later.
+        cx.spawn(async move |this, cx| {
+            let started = cx.background_spawn(async { link::start() }).await;
+            let _ = this.update(cx, |this, cx| {
+                match started {
+                    // It is given its time to appear from when Windows let it start.
+                    Ok(()) if this.starting.is_some() => this.starting = Some(Instant::now()),
+                    Ok(()) => {}
+                    Err(e) => {
+                        this.starting = None;
+                        this.problem =
+                            Some(format!("The recorder could not be started: {e}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Applies the update that is waiting, which ends the window: the updater opens the
     /// new one. Never with a game open or a session being recorded.
     fn apply_update(&mut self, cx: &mut Context<Self>) {
-        if self.updating {
+        // Not while the recorder is being started again: it would start into the folder
+        // the update replaces.
+        if self.updating || self.restarting {
             return;
         }
         if !update::may_apply(self.recorder.as_ref().map(Option::as_ref)) {
@@ -282,16 +295,17 @@ impl Viewer {
     }
 
     /// Starts the running recorder again as this viewer's own child, so Task Manager shows
-    /// the two in one row, if it was started otherwise and has nothing to lose: no game
-    /// open and no session being recorded, as for an update. Opened during a game, it
-    /// waits for the game to close. Tried once per window; never from a window opened to
-    /// be looked at, which leaves the user's recorder alone.
+    /// the two in one row, when `link::may_adopt` says so. Opened during a game, it waits
+    /// for the game to close. Tried once per window, and never during an update.
     fn adopt_recorder(&mut self, cx: &mut Context<Self>) {
-        if self.recorder_ours
-            || self.restarting
-            || self.recorder.is_none()
-            || std::env::var_os("ECHO_SHOW").is_some()
-            || !update::may_apply(self.recorder.as_ref().map(Option::as_ref))
+        let looked_at = std::env::var_os("ECHO_SHOW").is_some();
+        if self.restarting
+            || self.updating
+            || !link::may_adopt(
+                self.recorder.as_ref().map(Option::as_ref),
+                self.recorder_ours,
+                looked_at,
+            )
         {
             return;
         }
@@ -306,9 +320,13 @@ impl Viewer {
                 this.restarting = false;
                 match restarted {
                     // It is given its time to appear from when Windows let it start.
-                    Ok(true) => this.starting = Some(Instant::now()),
-                    // The old one is left running, in a row of its own.
-                    Ok(false) => this.starting = None,
+                    Ok(Restarted::Started) => this.starting = Some(Instant::now()),
+                    // Asked to stop, it may yet: one is started when it is seen gone.
+                    Ok(Restarted::StillRunning) => {
+                        this.starting = None;
+                        this.old_stopping = true;
+                    }
+                    Ok(Restarted::CalledOff) => this.starting = None,
                     Err(e) => {
                         this.starting = None;
                         this.problem =
@@ -323,15 +341,20 @@ impl Viewer {
 
     fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
         let seen = link::look();
-        if seen.is_some() && !self.restarting {
+        if self.restarting {
+            // Being stopped and started: what is seen meanwhile says nothing.
+        } else if seen.is_some() {
             self.starting = None;
-        } else if seen.is_none() && self.starting.is_none() && !self.restarting {
+        } else if self.old_stopping {
+            // The recorder a restart asked to stop has gone at last: one takes its place.
+            self.old_stopping = false;
+            self.start_recorder(cx);
+        } else if self.starting.is_none() {
             // Gone, stopped from elsewhere: one started after is not this viewer's.
             self.recorder_ours = false;
-        } else if !self.restarting
-            && self
-                .starting
-                .is_some_and(|since| since.elapsed() > START_PATIENCE)
+        } else if self
+            .starting
+            .is_some_and(|since| since.elapsed() > START_PATIENCE)
         {
             self.starting = None;
             self.problem = Some(

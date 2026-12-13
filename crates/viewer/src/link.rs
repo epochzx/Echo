@@ -7,7 +7,8 @@ use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use echo_core::config::Config;
@@ -30,6 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::HSTRING;
+
+use crate::update;
 
 /// Starts a program with no console window of its own.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -258,17 +261,60 @@ pub fn stop_and_wait() -> bool {
     false
 }
 
+/// Whether a window should start the running recorder again as its own ([`restart`]): one
+/// it did not start, that has said what it is doing, with nothing a restart would lose
+/// but the desktop kept for clips (`update::may_apply`). Never from a window opened to be
+/// looked at, which leaves the user's recorder alone.
+pub fn may_adopt(recorder: Option<Option<&Status>>, ours: bool, looked_at: bool) -> bool {
+    !ours && !looked_at && matches!(recorder, Some(Some(_))) && update::may_apply(recorder)
+}
+
+/// How a [`restart`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restarted {
+    /// The old recorder stopped and this viewer's own was started.
+    Started,
+    /// The old recorder did not stop in time. It was asked to and may still go; then the
+    /// window starts one when it sees none ([`Viewer::look`](crate::viewer::Viewer)).
+    StillRunning,
+    /// The viewer is ending with the recorder ([`settle_restart`]): none was started.
+    CalledOff,
+}
+
+/// Held for as long as a [`restart`] runs, so the viewer does not end between stopping
+/// one recorder and starting the next, which would leave none.
+static RESTARTING: Mutex<()> = Mutex::new(());
+/// The viewer is ending and the recorder with it (Exit, Quit on Close): a restart under
+/// way starts none.
+static CALLED_OFF: AtomicBool = AtomicBool::new(false);
+
 /// Stops the running recorder and starts another as this viewer's own child: Task Manager
 /// shows a program's children in its row, and shows a recorder started any other way (at
 /// sign-in, by the tray icon's window, by a window since closed) in a row of its own.
-/// Only for a recorder with nothing to lose (`update::may_apply`). `Ok(false)` when the
-/// recorder did not stop in time and is left running.
-pub fn restart() -> io::Result<bool> {
+/// Only when [`may_adopt`] says so. Blocks while the old one stops.
+pub fn restart() -> io::Result<Restarted> {
+    let _held = RESTARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if CALLED_OFF.load(Ordering::Acquire) {
+        return Ok(Restarted::CalledOff);
+    }
     if !stop_and_wait() {
-        return Ok(false);
+        return Ok(Restarted::StillRunning);
+    }
+    if CALLED_OFF.load(Ordering::Acquire) {
+        return Ok(Restarted::CalledOff);
     }
     spawn(go_on_log(&log_path())?)?;
-    Ok(true)
+    Ok(Restarted::Started)
+}
+
+/// Waits for a [`restart`] under way to finish, before the viewer ends: with `recorder`
+/// false (Exit, Quit on Close) it starts no new recorder, and with it true the new one
+/// is running before the viewer goes. Returns at once when none is under way.
+pub fn settle_restart(recorder: bool) {
+    if !recorder {
+        CALLED_OFF.store(true, Ordering::Release);
+    }
+    drop(RESTARTING.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 fn spawn(log: File) -> io::Result<()> {
@@ -310,6 +356,40 @@ mod tests {
         );
 
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn status(game: Option<u32>, session: bool) -> Status {
+        Status {
+            app: if game.is_some() { "Wardogs" } else { "Desktop" }.into(),
+            recording: "2560x1440 60 fps".into(),
+            whole_display: game.is_none(),
+            session,
+            game,
+            logo: Vec::new(),
+            art: String::new(),
+            config: Config::default(),
+            games: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_window_adopts_only_another_idle_recorder() {
+        let idle = status(None, false);
+        // Started otherwise, keeping only the desktop for clips: started again as its own.
+        assert!(may_adopt(Some(Some(&idle)), false, false));
+        // Its own already, or a window opened to be looked at: left alone.
+        assert!(!may_adopt(Some(Some(&idle)), true, false));
+        assert!(!may_adopt(Some(Some(&idle)), false, true));
+        // A game open or a session being written: it waits.
+        assert!(!may_adopt(
+            Some(Some(&status(Some(7), false))),
+            false,
+            false
+        ));
+        assert!(!may_adopt(Some(Some(&status(None, true))), false, false));
+        // None running, or one that has not said what it is doing yet.
+        assert!(!may_adopt(None, false, false));
+        assert!(!may_adopt(Some(None), false, false));
     }
 
     #[test]
