@@ -840,9 +840,11 @@ mod tests {
     /// -i sine=f=2500:d=20 -map 0:v -map 1:a -map 2:a -map 3:a -map 4:a -c:v libx264
     /// -pix_fmt yuv420p -c:a aac -ac 2 four-tones.mp4`, then `ECHO_TEST_CLIP=four-tones.mp4
     /// cargo test -p echo-viewer play_together -- --ignored --nocapture`. Nothing is heard:
-    /// the engine is muted throughout, and what is recorded is this test's own sound, which
-    /// Windows gives as nothing while muted. ⚠️ `ECHO_TEST_NOT_MUTED` plays the tones on
-    /// the speakers, for the recording to hear them: only ever with the user's say.
+    /// the engine is muted throughout, and what is recorded is this test's own sound.
+    /// Muted, the engine's sound session is active and the recording runs its full length,
+    /// every sample of it nothing: Windows records the sound after the mute.
+    /// ⚠️ `ECHO_TEST_NOT_MUTED` plays the tones on the speakers, at `ECHO_TEST_VOLUME`
+    /// (from 0 to 1, 1 otherwise): only ever with the user's say.
     #[test]
     #[ignore = "needs a clip of one tone a sound track named by ECHO_TEST_CLIP"]
     fn sound_tracks_play_together() {
@@ -858,8 +860,13 @@ mod tests {
             IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
             IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
             PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
         };
+        use windows::Win32::Media::Audio::{
+            IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+            eConsole, eRender,
+        };
+        use windows::Win32::System::Com::CLSCTX_ALL;
         use windows_core::Ref;
 
         const RATE: usize = 48_000;
@@ -884,7 +891,11 @@ mod tests {
             data: *const std::ffi::c_void,
         }
 
-        let (_, video, mut happened) = opened(1.);
+        let volume = std::env::var("ECHO_TEST_VOLUME")
+            .ok()
+            .and_then(|volume| volume.parse().ok())
+            .unwrap_or(1.);
+        let (_, video, mut happened) = opened(volume);
         let mut wait = |wanted, at_most| reported(&mut happened, wanted, at_most);
         let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
         assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
@@ -897,7 +908,8 @@ mod tests {
             .collect();
         assert_eq!(sounds.len(), TONES.len(), "sound tracks");
 
-        // What this test plays, as Windows mixes it, 48 kHz 16-bit stereo.
+        // What this test plays, as Windows mixes it, 48 kHz stereo in floats, so that a
+        // tone played very quietly is still more than a step or two of the samples.
         let capture = unsafe {
             let wanted = AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -929,12 +941,12 @@ mod tests {
             outcome.ok().unwrap();
             let client: IAudioClient = made.unwrap().cast().unwrap();
             let format = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM as u16,
+                wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
                 nChannels: 2,
                 nSamplesPerSec: RATE as u32,
-                nAvgBytesPerSec: RATE as u32 * 4,
-                nBlockAlign: 4,
-                wBitsPerSample: 16,
+                nAvgBytesPerSec: RATE as u32 * 8,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
                 cbSize: 0,
             };
             client
@@ -967,11 +979,11 @@ mod tests {
                         break;
                     }
                     let samples =
-                        std::slice::from_raw_parts(data as *const i16, frames as usize * 2);
+                        std::slice::from_raw_parts(data as *const f32, frames as usize * 2);
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                         left.extend(std::iter::repeat_n(0., frames as usize));
                     } else {
-                        left.extend(samples.chunks(2).map(|pair| f32::from(pair[0]) / 32768.));
+                        left.extend(samples.chunks(2).map(|pair| pair[0]));
                     }
                     let _ = capture.1.ReleaseBuffer(frames);
                 }
@@ -1003,11 +1015,37 @@ mod tests {
         wait(Some(Happened::Playing), Duration::from_secs(3));
         for on in [&[0][..], &[1], &[1, 2], &[1, 2, 3], &[0, 1, 2, 3], &[2]] {
             switch_on(on);
-            // Past the change, then a second and a half of it.
+            // Past the change, then a second and a half of it, read as it comes: the
+            // stream holds half a second.
             std::thread::sleep(Duration::from_millis(400));
             take();
-            std::thread::sleep(Duration::from_millis(1500));
-            let left = take();
+            let (began, from) = (Instant::now(), video.position());
+            let mut left = Vec::new();
+            while began.elapsed() < Duration::from_millis(1500) {
+                std::thread::sleep(Duration::from_millis(20));
+                left.extend(take());
+            }
+            let played = video.position() - from;
+            // Whether this test plays anything at all, as Windows' sound settings see it:
+            // the state of each of its sessions on the default playback device.
+            let sessions: Vec<i32> = unsafe {
+                (|| -> Result<Vec<i32>> {
+                    let devices: IMMDeviceEnumerator =
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let speakers = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    let manager: IAudioSessionManager2 = speakers.Activate(CLSCTX_ALL, None)?;
+                    let all = manager.GetSessionEnumerator()?;
+                    let mut ours = Vec::new();
+                    for n in 0..all.GetCount()? {
+                        let session: IAudioSessionControl2 = all.GetSession(n)?.cast()?;
+                        if session.GetProcessId().ok() == Some(std::process::id()) {
+                            ours.push(session.GetState()?.0);
+                        }
+                    }
+                    Ok(ours)
+                })()
+                .unwrap_or_default()
+            };
             let reported: Vec<bool> = video
                 .tracks()
                 .into_iter()
@@ -1017,11 +1055,14 @@ mod tests {
             let level = (left.iter().map(|x| x * x).sum::<f32>() / left.len().max(1) as f32).sqrt();
             let heights: Vec<String> = TONES
                 .iter()
-                .map(|tone| format!("{tone} Hz {:.4}", height(&left, *tone)))
+                .map(|tone| format!("{tone} Hz {:.2e}", height(&left, *tone)))
                 .collect();
             println!(
-                "asked {on:?}, engine says on {reported:?}, {} samples, level {level:.4}: {}",
+                "asked {on:?}, engine says on {reported:?}, {:.2} s played, sessions \
+                 {sessions:?} (1 active), {} samples of {}, level {level:.2e}: {}",
+                played,
                 left.len(),
+                (began.elapsed().as_secs_f64() * RATE as f64) as usize,
                 heights.join(", ")
             );
         }
