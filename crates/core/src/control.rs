@@ -53,10 +53,6 @@ pub const VIEWER_CLOSE: &str = "Local\\Echo.Viewer.Close";
 pub const RECORDER_EXE: &str = "echo-recorder";
 pub const VIEWER_EXE: &str = "echo-viewer";
 
-/// The name Windows knows both programs by as one app (their AppUserModelID), which Task
-/// Manager groups an app's processes by.
-pub const APP_ID: &str = "Echo";
-
 /// True for a program that is part of this app. A clip is never filed under one.
 pub fn is_ours(app: &str) -> bool {
     app.eq_ignore_ascii_case(RECORDER_EXE) || app.eq_ignore_ascii_case(VIEWER_EXE)

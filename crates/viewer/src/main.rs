@@ -34,7 +34,6 @@ mod widgets;
 mod zoom;
 
 use echo_core::config::Config;
-use echo_core::control;
 use futures::StreamExt;
 use gpui::{App, TitlebarOptions, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
@@ -117,7 +116,7 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(place::SMALLEST.0), px(place::SMALLEST.1))),
-                app_id: Some(control::APP_ID.to_owned()),
+                app_id: Some("Echo".to_owned()),
                 ..Default::default()
             },
             move |window, cx| {
