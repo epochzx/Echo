@@ -421,13 +421,12 @@ impl Viewer {
             .is_some_and(|since| since.elapsed() > START_PATIENCE)
         {
             self.starting = None;
-            self.problem = Some(
-                format!(
-                    "The recorder did not start. It says why in {}",
-                    link::log_path().display()
-                )
-                .into(),
-            );
+            let log = link::log_path();
+            let why = std::fs::read_to_string(&log)
+                .ok()
+                .and_then(|text| link::why_not_started(&text))
+                .unwrap_or_else(|| format!("no reason given in {}", log.display()));
+            self.problem = Some(format!("Echo failed to start: {why}").into());
             cx.notify();
         }
         if seen != self.recorder {

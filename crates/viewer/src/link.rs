@@ -213,6 +213,30 @@ pub fn log_path() -> PathBuf {
     Config::folder().join("recorder.log")
 }
 
+/// Why a recorder that did not start did not, on one line, from its `log`. One that ends
+/// at once prints only why (a settings file it cannot read runs to a few lines, with the
+/// file's own line shown under a `|`, which is left out); one that got further prints
+/// what it records first, and why last. `None` when it printed nothing.
+pub fn why_not_started(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        // The settings file's own line, as TOML shows it: `37 | key = value`, `|  ^^^`.
+        .filter(|line| {
+            !line
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start()
+                .starts_with('|')
+        })
+        .collect();
+    match lines.len() {
+        0 => None,
+        1..=3 => Some(lines.join(": ")),
+        _ => lines.last().map(|line| (*line).to_owned()),
+    }
+}
+
 /// Begins the log a recorder about to start writes to, keeping the last one's beside it
 /// (`recorder.previous.log`): a friend's recording that failed is often only reported
 /// after the recorder was started again.
@@ -347,6 +371,29 @@ fn spawn(log: File, arguments: &[&str]) -> io::Result<Child> {
 mod tests {
     use super::*;
     use crate::format;
+
+    #[test]
+    fn why_the_recorder_did_not_start_is_one_line() {
+        // A settings file a recorder from before a setting cannot read.
+        let log = r"C:\Users\x\AppData\Roaming\Echo\config.toml is not valid: TOML parse error at line 37, column 1
+   |
+37 | auto_update = false
+   | ^^^^^^^^^^^
+unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
+";
+        assert_eq!(
+            why_not_started(log).unwrap(),
+            r"C:\Users\x\AppData\Roaming\Echo\config.toml is not valid: TOML parse error at line 37, column 1: unknown field `auto_update`, expected `start_minimized` or `quit_on_close`"
+        );
+        // One that got as far as saying what it records: why is the last line.
+        let log = "F7 saves the last 30 s under D:\\Echo\n\
+                   pc audio: everything\n\
+                   microphone: Mic\n\
+                   discord: discord's own sound\n\
+                   cannot record: no encoder\n";
+        assert_eq!(why_not_started(log).unwrap(), "cannot record: no encoder");
+        assert_eq!(why_not_started("\n  \n"), None);
+    }
 
     #[test]
     fn the_last_recorders_log_is_kept() {
