@@ -17,9 +17,14 @@ No ads, no bloat, just clipping.
 
 Unlike Medal, ShadowPlay or OBS, Echo doesn't inject into, hook or read the memory of any game.
 
+## Not included
+- No share links
+- No cloud storage
+- No auto clipping
+
 ## Install
 
-1. Download `Echo-win-Setup.exe` from the latest [release](../../releases/latest).
+Download `Echo-win-Setup.exe` from the latest [release](../../releases/latest).
 
 The app may be flagged by Windows Defender for not having a signature. Choose
 **More info** then **Run anyway**.
