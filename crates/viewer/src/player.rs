@@ -66,9 +66,9 @@ pub const CROP: &str = "\u{e7a8}";
 /// and how far under the middle of the header it is drawn to sit level with the text.
 const ZOOM: &str = "\u{e8a3}";
 const ZOOM_DROP: f32 = 1.5;
-/// Windows' icons for going full screen and back to a window.
-const FULL_SCREEN: &str = "\u{e740}";
-const BACK_TO_WINDOW: &str = "\u{e73f}";
+/// The full screen button's corners: the side of the square they mark, how long each
+/// arm is and how thick.
+const CORNERS: (f32, f32, f32) = (14., 5., 1.5);
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -2704,7 +2704,36 @@ fn full_screen_button(full: bool) -> impl IntoElement {
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
         .on_click(|_, window, _| window.toggle_fullscreen())
-        .child(icon(if full { BACK_TO_WINDOW } else { FULL_SCREEN }).text_size(px(15.)))
+        .child(corners(full))
+}
+
+/// Four corners of a square, drawn: Windows' icon font has none without a box round them.
+/// Turned in, for full screen, they are the way back to a window.
+fn corners(turned_in: bool) -> impl IntoElement {
+    let (side, arm, thick) = CORNERS;
+    let corner = |top: bool, left: bool| {
+        // Turned in, each corner's arms run along the far sides of its own little square.
+        let (top_arm, left_arm) = (top != turned_in, left != turned_in);
+        div()
+            .absolute()
+            .size(px(arm))
+            .when(top, |c| c.top_0())
+            .when(!top, |c| c.bottom_0())
+            .when(left, |c| c.left_0())
+            .when(!left, |c| c.right_0())
+            .border_color(theme::text())
+            .when(top_arm, |c| c.border_t(px(thick)))
+            .when(!top_arm, |c| c.border_b(px(thick)))
+            .when(left_arm, |c| c.border_l(px(thick)))
+            .when(!left_arm, |c| c.border_r(px(thick)))
+    };
+    div()
+        .relative()
+        .size(px(side))
+        .child(corner(true, true))
+        .child(corner(true, false))
+        .child(corner(false, true))
+        .child(corner(false, false))
 }
 
 impl Render for Player {
