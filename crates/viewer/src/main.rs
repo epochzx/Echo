@@ -60,10 +60,14 @@ fn main() {
     update::take_part();
     let mut page = Page::Clips;
     let mut at_sign_in = false;
-    for argument in std::env::args().skip(1) {
+    // Started by the updater: whatever it was started for, it applies no update.
+    let mut updated = false;
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    for argument in &arguments {
         match argument.as_str() {
             "settings" => page = Page::Settings,
             system::AT_SIGN_IN => at_sign_in = true,
+            update::UPDATED => updated = true,
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -72,7 +76,11 @@ fn main() {
     }
     // At sign-in no game is open and the recorder has not started: an update downloaded
     // before is applied now, and the updater starts the new viewer as Windows would have.
-    if at_sign_in && link::look().is_none() && update::apply(&[system::AT_SIGN_IN]).is_ok() {
+    if at_sign_in
+        && !updated
+        && link::look().is_none()
+        && update::apply(&[system::AT_SIGN_IN]).is_ok()
+    {
         return;
     }
     // Started by Windows as the user signed in, and set to start unseen: the recorder is
@@ -101,6 +109,17 @@ fn main() {
         };
         Some(asked)
     };
+    // Opened with no game open and nothing being recorded, an update downloaded at an
+    // earlier opening is applied before the window shows: the updater opens the new
+    // version's, as this one was asked to open. Only once this is the one open viewer, so a
+    // second opening never stops the recorder under the first's window. Nothing waiting,
+    // a game, a session or a recorder yet to say what it is doing: the window opens as ever.
+    if asked.is_some() && !updated {
+        let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        if update::apply(&again).is_ok() {
+            return;
+        }
+    }
     application().run(move |cx: &mut App| {
         // Where it was last closed, and as big.
         let (display_id, window_bounds) = place::opening(cx);
