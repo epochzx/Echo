@@ -503,12 +503,16 @@ impl Whole {
 const RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// When recordings whose picture stopped were started again, the recent ones.
+/// The least time between two tries at starting such a recording again: a graphics driver
+/// that has reset takes a few seconds to come back, and a try too soon fails.
+const RESTART_GAP: Duration = Duration::from_secs(5);
+
+/// When recordings whose picture stopped were tried again, the recent ones.
 #[derive(Default)]
 struct Restarts(VecDeque<Instant>);
 
 impl Restarts {
-    /// Whether another restart may be made at `now`, which is then counted.
+    /// Whether another try may be made at `now`, which is then counted.
     fn allow(&mut self, now: Instant) -> bool {
         while self
             .0
@@ -517,7 +521,11 @@ impl Restarts {
         {
             self.0.pop_front();
         }
-        let allowed = self.0.len() < RESTARTS;
+        let spaced = self
+            .0
+            .back()
+            .is_none_or(|last| now.saturating_duration_since(*last) >= RESTART_GAP);
+        let allowed = self.0.len() < RESTARTS && spaced;
         if allowed {
             self.0.push_back(now);
         }
@@ -531,6 +539,9 @@ struct Session {
     running: Option<(Recorder, Target)>,
     /// What last refused to start, so it is not tried again every second.
     refused: Option<Target>,
+    /// Whether the recording was stopped for its picture having stopped, and is to be
+    /// started again when `restarts` allows.
+    mending: bool,
     restarts: Restarts,
     whole: Whole,
     /// Whether a file was being written when the sound for one starting or ending was
@@ -632,34 +643,43 @@ impl Session {
     /// Starts the recording over when its picture has stopped coming (`Recorder::stalled`:
     /// a graphics driver that reset, an encoder that failed), as a window that changes
     /// size does: the replay buffer starts empty and a session's file ends and begins
-    /// again. The broken one is stopped first. Past `RESTARTS` in `RESTART_WINDOW`, or
-    /// where the new one will not start, nothing is recorded until what is wanted changes,
-    /// and the note the viewer reads says nothing is. True if what is recorded changed.
+    /// again. The broken one is stopped first, and tried again at once and on later looks
+    /// as `Restarts` allows: at least `RESTART_GAP` apart, at most `RESTARTS` in
+    /// `RESTART_WINDOW`. Meanwhile nothing is recorded, and the note the viewer reads says
+    /// so. Another game or window wanted is started as ever. Asked once a look; true if
+    /// what is recorded changed.
     fn mend(&mut self, watch: &Watch, config: &Config, library: &Library) -> bool {
-        let Some((recorder, target)) = &mut self.running else {
-            return false;
-        };
-        if !recorder.stalled() {
-            return false;
-        }
-        let target = target.clone();
-        self.stop();
-        if !self.restarts.allow(Instant::now()) {
-            eprintln!(
-                "the recording of {} has stopped making pictures again, and is left stopped \
-                 until another game or window is recorded",
-                target.title
-            );
+        let mut changed = false;
+        if let Some((recorder, target)) = &mut self.running {
+            if !recorder.stalled() {
+                self.mending = false;
+                return false;
+            }
+            eprintln!("the recording of {} stopped making pictures", target.title);
+            // Not started again by the look but by the tries below.
+            let target = target.clone();
+            self.stop();
             self.refused = Some(target);
-            return true;
+            self.mending = true;
+            changed = true;
         }
-        eprintln!(
-            "the recording of {} stopped making pictures, and is started again",
-            target.title
-        );
+        if !self.mending {
+            return changed;
+        }
+        // Nothing wanted any longer (the game closed): nothing to start again.
+        if Target::wanted(watch.game(), config.capture.target).is_none() {
+            self.mending = false;
+            return changed;
+        }
+        if !self.restarts.allow(Instant::now()) {
+            return changed;
+        }
+        println!("starting the recording again");
+        self.refused = None;
         if let Err(e) = self.follow(watch, config, library, false) {
             eprintln!("cannot record: {e}");
         }
+        self.mending = self.running.is_none();
         true
     }
 
@@ -942,6 +962,9 @@ mod tests {
         let mut restarts = Restarts::default();
         let minute = Duration::from_secs(60);
         assert!(restarts.allow(start));
+        // A try that failed is tried again, but not at once: the driver needs a moment.
+        assert!(!restarts.allow(start + Duration::from_secs(1)));
+        assert!(!restarts.allow(start + RESTART_GAP - Duration::from_millis(1)));
         assert!(restarts.allow(start + minute));
         assert!(restarts.allow(start + minute * 2));
         assert!(
