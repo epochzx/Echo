@@ -134,10 +134,13 @@ fn look(said: Option<Sender<Heard>>) -> Option<String> {
     let manager = manager()?;
     match manager.check_for_updates() {
         Ok(UpdateCheck::UpdateAvailable(update)) => {
-            let progress = said.map(|said| {
+            let progress = said.as_ref().map(|said| {
                 let _ = said.send(Heard::Named(update.TargetFullRelease.Version.clone()));
                 let (down, heard) = mpsc::channel();
-                // Passed on until the download drops its end.
+                // Passed on until the download drops its end. ⚠️ A copy: Velopack drops
+                // its end before it checks and renames the package, and only `said`
+                // dropped as this look returns says the update is waiting.
+                let said = said.clone();
                 std::thread::spawn(move || {
                     for share in heard {
                         let _ = said.send(Heard::Down(share));
