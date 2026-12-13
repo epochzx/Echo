@@ -1185,18 +1185,16 @@ impl Viewer {
             .flex()
             .flex_none()
             .items_center()
-            .gap_2()
-            .text_sm()
-            .text_color(theme::accent())
+            // Its icon alone, in blue: dimmed once pressed, while the update starts.
+            .text_color(if self.updating {
+                theme::muted()
+            } else {
+                theme::accent()
+            })
             .cursor_pointer()
             .hover(|style| style.text_color(theme::text()))
             .on_click(cx.listener(|this, _, _, cx| this.apply_update(cx)))
             .child(icon_by_words(DOWNLOAD).text_size(px(15.)))
-            .child(if self.updating {
-                "Updating"
-            } else {
-                "Restart to update"
-            })
     }
 
     fn tab(
