@@ -112,6 +112,9 @@ fn signal(event: &str) -> Result<(), Box<dyn Error>> {
 /// Watches for games and records until stopped. `replace` takes the running recorder's
 /// place instead of refusing to start beside it.
 fn record(replace: bool) -> Result<(), Box<dyn Error>> {
+    // Read first, so a settings file this one cannot use leaves the running one running
+    // rather than stopping it for none.
+    Config::load(&Config::path())?;
     let control = if replace {
         // Its log is the one before's, written on: what follows is this one's.
         let Some(control) = Control::replace()? else {

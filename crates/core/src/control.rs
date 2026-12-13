@@ -24,6 +24,8 @@ pub const RECORD: &str = "Local\\Echo.Recorder.Record";
 /// A manual-reset event that calls off an `echo-recorder replace` still waiting for the
 /// recorder it replaces to go: Exit, or the window closed with Quit on Close on.
 pub const REPLACE_CALLED_OFF: &str = "Local\\Echo.Recorder.Replace.CalledOff";
+/// A mutex an `echo-recorder replace` holds while it waits: only one waits at a time.
+pub const REPLACING: &str = "Local\\Echo.Recorder.Replacing";
 /// A block of shared memory holding the recorder's [`Status`].
 pub const STATUS: &str = "Local\\Echo.Recorder.Status";
 
