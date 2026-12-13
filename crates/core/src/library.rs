@@ -44,6 +44,12 @@ impl Library {
         [self.games_dir(), self.recordings_root()]
     }
 
+    /// Makes the `Clips` and `Recordings` folders where they are not there yet, so the
+    /// clip folder shows both before anything is saved in either.
+    pub fn make_folders(&self) -> io::Result<()> {
+        self.kinds().iter().try_for_each(fs::create_dir_all)
+    }
+
     /// The folder holding one game's clips.
     pub fn clips_dir(&self, game: &str) -> PathBuf {
         self.games_dir().join(folder_name(game))
@@ -450,6 +456,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("echo-library-test-{}", std::process::id()));
         let library = Library::new(&root);
         assert!(library.clips().is_empty(), "no library yet");
+        // Both folders are there before anything is saved, and making them again is fine.
+        library.make_folders().unwrap();
+        library.make_folders().unwrap();
+        assert!(root.join("Clips").is_dir() && root.join("Recordings").is_dir());
+        assert!(library.clips().is_empty() && library.games().is_empty());
 
         let old = library.clips_dir("Alpha").join("EchoAlpha1.mp4");
         let new = library.clips_dir("Beta Game").join("EchoBetaGame2.MP4");
