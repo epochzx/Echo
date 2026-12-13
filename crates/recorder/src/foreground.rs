@@ -159,53 +159,84 @@ fn with_drive_letter(by_disk: &str) -> Option<PathBuf> {
 /// The product a program file says it is part of and what it says it is, either of which
 /// may be missing. Read from the file on disk.
 pub fn names_in(file: &Path) -> (Option<String>, Option<String>) {
+    let Some(details) = version_details(file) else {
+        return (None, None);
+    };
+    // The names are kept per language; the file lists which it has. US English in
+    // Unicode is tried last, for a file that lists none.
+    let mut languages = languages_in(&details);
+    languages.push((0x0409, 1200));
+    let named = |name: &str| {
+        languages.iter().find_map(|(language, code_page)| {
+            let said = version_value(
+                &details,
+                &format!("\\StringFileInfo\\{language:04x}{code_page:04x}\\{name}"),
+                Counted::Letters,
+            )?;
+            let end = said.iter().position(|&c| c == 0).unwrap_or(said.len());
+            let said = String::from_utf16_lossy(&said[..end]);
+            (!said.trim().is_empty()).then_some(said)
+        })
+    };
+    (named("ProductName"), named("FileDescription"))
+}
+
+/// A program file's version details, as Windows reads them from the file on disk.
+fn version_details(file: &Path) -> Option<Vec<u8>> {
     let path = HSTRING::from(file.as_os_str());
     unsafe {
         let size = GetFileVersionInfoSizeW(&path, None);
         if size == 0 {
-            return (None, None);
+            return None;
         }
         let mut details = vec![0u8; size as usize];
-        if GetFileVersionInfoW(&path, None, size, details.as_mut_ptr().cast()).is_err() {
-            return (None, None);
-        }
-        let query = |what: &str| -> Option<&[u16]> {
-            let mut value = std::ptr::null_mut::<c_void>();
-            let mut length = 0u32;
-            let found = VerQueryValueW(
-                details.as_ptr().cast(),
-                &HSTRING::from(what),
-                &mut value,
-                &mut length,
-            );
-            (found.as_bool() && !value.is_null() && length > 0)
-                .then(|| std::slice::from_raw_parts(value.cast::<u16>(), length as usize))
-        };
-        // The names are kept per language; the file lists which it has. US English in
-        // Unicode is tried last, for a file that lists none.
-        let mut languages: Vec<(u16, u16)> = query("\\VarFileInfo\\Translation")
-            .map(|pairs| {
-                pairs
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| (p[0], p[1]))
-                    .collect()
-            })
-            .unwrap_or_default();
-        languages.push((0x0409, 1200));
-        let named = |name: &str| {
-            languages.iter().find_map(|(language, code_page)| {
-                let said = query(&format!(
-                    "\\StringFileInfo\\{language:04x}{code_page:04x}\\{name}"
-                ))?;
-                let end = said.iter().position(|&c| c == 0).unwrap_or(said.len());
-                let said = String::from_utf16_lossy(&said[..end]);
-                (!said.trim().is_empty()).then_some(said)
-            })
-        };
-        (named("ProductName"), named("FileDescription"))
+        GetFileVersionInfoW(&path, None, size, details.as_mut_ptr().cast()).ok()?;
+        Some(details)
     }
+}
+
+/// What the length `VerQueryValueW` gives counts: letters for the text of a name, bytes
+/// for anything else, such as the list of languages.
+#[derive(Clone, Copy)]
+enum Counted {
+    Letters,
+    Bytes,
+}
+
+/// One value of a file's version details, as 16-bit units.
+fn version_value<'a>(details: &'a [u8], what: &str, counted: Counted) -> Option<&'a [u16]> {
+    let mut value = std::ptr::null_mut::<c_void>();
+    let mut length = 0u32;
+    let found = unsafe {
+        VerQueryValueW(
+            details.as_ptr().cast(),
+            &HSTRING::from(what),
+            &mut value,
+            &mut length,
+        )
+    };
+    let units = match counted {
+        Counted::Letters => length as usize,
+        Counted::Bytes => length as usize / 2,
+    };
+    // The value lies inside `details`, which Windows read it into.
+    (found.as_bool() && !value.is_null() && units > 0)
+        .then(|| unsafe { std::slice::from_raw_parts(value.cast::<u16>(), units) })
+}
+
+/// The languages and code pages a file's names are kept in, as the file lists them.
+fn languages_in(details: &[u8]) -> Vec<(u16, u16)> {
+    version_value(details, "\\VarFileInfo\\Translation", Counted::Bytes).map_or_else(
+        Vec::new,
+        |pairs| {
+            pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| (p[0], p[1]))
+                .collect()
+        },
+    )
 }
 
 /// Where Steam is installed, by its own note in the registry.
@@ -414,6 +445,20 @@ mod tests {
             Some(30)
         );
         assert_eq!(first_of_discord(&listed(&[(4, 1, "explorer")])), None);
+    }
+
+    #[test]
+    fn a_files_languages_are_read_as_long_as_the_list_is() {
+        // Windows' own programs keep their names in one language: US English, Unicode.
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let notepad = system.join(r"System32\notepad.exe");
+        let details = version_details(&notepad).expect("notepad's version details");
+        // The list's length is in bytes, four to a language: read as letters it was two.
+        assert_eq!(languages_in(&details), [(0x0409, 1200)]);
+        let (product, described) = names_in(&notepad);
+        assert!(product.is_some_and(|product| product.contains("Windows")));
+        assert!(described.is_some());
     }
 
     #[test]
