@@ -246,8 +246,12 @@ impl Viewer {
             return;
         }
         if !update::may_apply(self.recorder.as_ref().map(Option::as_ref)) {
-            self.problem =
-                Some("Echo updates once no game is open and nothing is being recorded.".into());
+            let game_open = matches!(&self.recorder, Some(Some(status)) if status.game.is_some());
+            self.problem = Some(if game_open {
+                "Can't update when a game is open, close your game and try again".into()
+            } else {
+                "Echo updates once no game is open and nothing is being recorded.".into()
+            });
             cx.notify();
             return;
         }
