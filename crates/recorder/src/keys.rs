@@ -18,6 +18,7 @@ use echo_core::hotkey::{Hotkey, MOUSE_BUTTONS, Tracker};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
     RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -271,16 +272,31 @@ fn mouse_buttons(flags: u16) -> impl Iterator<Item = (u16, bool)> {
         })
 }
 
+/// Whether Windows says the key is down now, for a tracker to catch up with a modifier
+/// whose coming up was never heard (`Tracker::catch_up`). Read only: nothing is sent.
+fn down_now(code: u16) -> bool {
+    /// The left and the right Windows keys. Win has no code for either; the tracker counts
+    /// both as the left one.
+    const LEFT_WIN: u16 = 0x5B;
+    const RIGHT_WIN: u16 = 0x5C;
+    let down = |code: u16| unsafe { GetAsyncKeyState(i32::from(code)) } < 0;
+    match code {
+        LEFT_WIN => down(LEFT_WIN) || down(RIGHT_WIN),
+        other => down(other),
+    }
+}
+
 /// One key went down, or up.
 fn heard(code: u16, pressed: bool) {
     let now = Instant::now();
     // Every tracker is told of every key: each keeps its own count of what is held.
     for (index, listener) in LISTENERS.lock().unwrap().iter_mut().enumerate() {
         let was_due = listener.due();
-        if let Some(tracker) = &mut listener.tracker
-            && tracker.key(code, pressed, now)
-        {
-            let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
+        if let Some(tracker) = &mut listener.tracker {
+            tracker.catch_up(code, pressed, now, down_now);
+            if tracker.key(code, pressed, now) {
+                let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
+            }
         }
         // A hold has begun, or ended: early, or heard here before its timer ran out.
         if listener.due() != was_due {

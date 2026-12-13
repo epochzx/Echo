@@ -33,6 +33,25 @@ const SHIFT: u16 = 0x10;
 const CONTROL: u16 = 0x11;
 const ALT: u16 = 0x12;
 const WIN: u16 = 0x5B;
+/// The modifiers, in the order a tracker keeps when each went down.
+const MODIFIERS: [u16; 4] = [CONTROL, ALT, SHIFT, WIN];
+
+/// How long a modifier must have been counted as down before Windows' own word that it is
+/// up is taken over what was heard (`Tracker::catch_up`). One let go a moment ago may still
+/// be on its way to the recorder; one whose coming up was never heard (the lock screen,
+/// Ctrl+Alt+Del) has been down far longer.
+const STUCK: Duration = Duration::from_secs(2);
+
+/// A key's code with the left and right variants of a modifier counted as the one modifier.
+fn one_modifier(code: u16) -> u16 {
+    match code {
+        0xA0 | 0xA1 => SHIFT,
+        0xA2 | 0xA3 => CONTROL,
+        0xA4 | 0xA5 => ALT,
+        0x5C => WIN,
+        other => other,
+    }
+}
 
 /// The mouse's middle button, and its two on the side: back, then forward. Windows has
 /// no others: a mouse's further buttons reach it as keys of the keyboard, if at all. The
@@ -203,6 +222,8 @@ pub struct Tracker {
     /// Whether the hotkey, pressed, acts only as its key comes up (`Hotkey::waits_for`).
     waits: bool,
     down: [bool; 256],
+    /// When each modifier went down, in `MODIFIERS`' order, while it is counted as down.
+    went_down: [Option<Instant>; 4],
     /// When the keys of a hotkey that is held went down. None once they are let go, a
     /// modifier is changed, or the hold has been heard.
     since: Option<Instant>,
@@ -218,6 +239,7 @@ impl Tracker {
             hotkey,
             waits,
             down: [false; 256],
+            went_down: [None; 4],
             since: None,
             armed: None,
         }
@@ -247,17 +269,19 @@ impl Tracker {
         // Kept down long enough before this key was heard, whatever this key is.
         let held = self.held(now);
         // Left and right variants count as the one modifier.
-        let code = match code {
-            0xA0 | 0xA1 => SHIFT,
-            0xA2 | 0xA3 => CONTROL,
-            0xA4 | 0xA5 => ALT,
-            0x5C => WIN,
-            other => other,
-        };
+        let code = one_modifier(code);
         let Some(slot) = self.down.get_mut(usize::from(code)) else {
             return held;
         };
         let was_down = std::mem::replace(slot, pressed);
+        if let Some(modifier) = MODIFIERS.iter().position(|&modifier| modifier == code) {
+            let went_down = &mut self.went_down[modifier];
+            if !pressed {
+                *went_down = None;
+            } else if !was_down {
+                *went_down = Some(now);
+            }
+        }
         let modifiers = self.down(CONTROL) == self.hotkey.ctrl
             && self.down(ALT) == self.hotkey.alt
             && self.down(SHIFT) == self.hotkey.shift
@@ -290,6 +314,36 @@ impl Tracker {
             return true;
         }
         held
+    }
+
+    /// Lets go of each modifier counted as down that Windows says is up, as the hotkey's
+    /// own key goes down at `now`, before `key` is told of it. A modifier whose coming up
+    /// was never heard (Win+L, Ctrl+Alt+Del: the lock screen takes it) would otherwise keep
+    /// the hotkey from matching until that modifier was pressed again. `down_now` is
+    /// Windows' own word on whether a key is down, read as this runs.
+    ///
+    /// It is taken only when it says the hotkey's own key is down, which it has just been
+    /// heard to be: a reading that says otherwise is no reading. And only for a modifier
+    /// counted as down for `STUCK`: one let go a moment ago, while this key's going down
+    /// was on its way, was down with it. A modifier is never counted as down by it.
+    pub fn catch_up(
+        &mut self,
+        code: u16,
+        pressed: bool,
+        now: Instant,
+        down_now: impl Fn(u16) -> bool,
+    ) {
+        let code = one_modifier(code);
+        if !pressed || code != self.hotkey.key || self.down(code) || !down_now(code) {
+            return;
+        }
+        for (modifier, went_down) in MODIFIERS.into_iter().zip(&mut self.went_down) {
+            let stuck = went_down.is_some_and(|at| now.saturating_duration_since(at) >= STUCK);
+            if stuck && !down_now(modifier) {
+                self.down[usize::from(modifier)] = false;
+                *went_down = None;
+            }
+        }
     }
 
     /// Ends the press of a hotkey that waits. True when it was let go soon enough to be
@@ -693,5 +747,70 @@ mod tests {
         let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap(), false);
         assert!(!tracker.key(u16::from(b'W'), true, now));
         assert!(!tracker.key(0x1FF, true, now), "code outside the table");
+    }
+
+    /// Windows' word on which keys are down: these, and no others.
+    fn windows_says(down: &[u16]) -> impl Fn(u16) -> bool {
+        move |code| down.contains(&code)
+    }
+
+    #[test]
+    fn a_modifier_whose_coming_up_was_never_heard_is_let_go() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(30);
+        // Win+L: Win and L go down, and the lock screen takes both coming up.
+        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap(), false);
+        tracker.key(0x5C, true, start);
+        tracker.key(u16::from(b'L'), true, start);
+        let mut unheard = Tracker::new(Hotkey::parse("F7").unwrap(), false);
+        unheard.key(0x5C, true, start);
+        assert!(!unheard.key(F7, true, later), "stuck without Windows' word");
+        // Back from the lock screen, F7 is pressed: Windows says only F7 is down.
+        tracker.catch_up(F7, true, later, windows_says(&[F7]));
+        assert!(tracker.key(F7, true, later));
+        // And a hotkey with that modifier no longer matches without it.
+        let mut with_win = Tracker::new(Hotkey::parse("Win+F7").unwrap(), false);
+        with_win.key(WIN, true, start);
+        with_win.catch_up(F7, true, later, windows_says(&[F7]));
+        assert!(!with_win.key(F7, true, later));
+    }
+
+    #[test]
+    fn windows_is_not_taken_at_its_word_where_it_could_be_wrong() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(30);
+        // A reading that says the key just heard going down is up is no reading.
+        let mut tracker = Tracker::new(Hotkey::parse("F7").unwrap(), false);
+        tracker.key(ALT, true, start);
+        tracker.catch_up(F7, true, later, windows_says(&[]));
+        assert!(!tracker.key(F7, true, later));
+        // Alt+F7 pressed and Alt let go before the recorder heard F7: Alt was down with it.
+        let soon = start + Duration::from_millis(300);
+        let (mut clip, mut record) = (
+            Tracker::new(Hotkey::parse("F7").unwrap(), false),
+            Tracker::new(Hotkey::parse("Alt+F7").unwrap(), false),
+        );
+        for tracker in [&mut clip, &mut record] {
+            tracker.key(ALT, true, start);
+            tracker.catch_up(F7, true, soon, windows_says(&[F7]));
+        }
+        assert_eq!(
+            (clip.key(F7, true, soon), record.key(F7, true, soon)),
+            (false, true)
+        );
+        // Only the hotkey's own key going down asks, and never to add a modifier.
+        let mut combo = Tracker::new(Hotkey::parse("Ctrl+F7").unwrap(), false);
+        combo.catch_up(F7, true, later, windows_says(&[CONTROL, F7]));
+        assert!(!combo.key(F7, true, later), "Ctrl was never heard");
+        let mut other = Tracker::new(Hotkey::parse("F7").unwrap(), false);
+        other.key(SHIFT, true, start);
+        other.catch_up(
+            u16::from(b'W'),
+            true,
+            later,
+            windows_says(&[u16::from(b'W')]),
+        );
+        other.catch_up(F7, false, later, windows_says(&[]));
+        assert!(!other.key(F7, true, later), "Shift is still counted");
     }
 }
