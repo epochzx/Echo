@@ -3,6 +3,7 @@
 //! app's own and are kept with its settings, out of the clip folder.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -131,15 +132,73 @@ impl Library {
 /// " (2)", " (3)" and on after it.
 pub fn free_name(clip: &Path) -> PathBuf {
     let taken = |path: &Path| path.exists() || unfinished(path).exists();
-    if !taken(clip) {
-        return clip.to_path_buf();
-    }
-    let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = clip.extension().unwrap_or_default().to_string_lossy();
-    (2..)
-        .map(|n| clip.with_file_name(format!("{stem} ({n}).{extension}")))
+    names_for(clip)
         .find(|path| !taken(path))
         .expect("some number is free")
+}
+
+/// `clip`, then the same name with " (2)", " (3)" and on after it.
+fn names_for(clip: &Path) -> impl Iterator<Item = PathBuf> {
+    let stem = clip.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = clip.extension().unwrap_or_default().to_string_lossy();
+    let numbered = (2..).map(move |n| clip.with_file_name(format!("{stem} ({n}).{extension}")));
+    std::iter::once(clip.to_path_buf()).chain(numbered)
+}
+
+/// Holds a name for a file about to be written: `clip`, or the first free one after it as
+/// `free_name` gives them, with its unfinished file made at once, empty, for the writer to
+/// write over. Made only where none is there (`create_new`), so a name is held by one
+/// writer however close together two ask: a clip and a recording begun in the same second
+/// each get their own. The folder is made too.
+pub fn claim(clip: &Path) -> io::Result<PathBuf> {
+    if let Some(folder) = clip.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    for name in names_for(clip) {
+        if name.exists() {
+            continue;
+        }
+        match fs::File::create_new(unfinished(&name)) {
+            Ok(_) => return Ok(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("some number is free")
+}
+
+/// Gives the finished file written as `unfinished(clip)` its name, never over a file
+/// already there: one that is (put there by something else since the name was claimed)
+/// sends it to the next free name instead. Gives the name it got.
+pub fn complete(clip: &Path) -> io::Result<PathBuf> {
+    let partial = unfinished(clip);
+    for name in names_for(clip) {
+        if name != clip && unfinished(&name).exists() {
+            continue;
+        }
+        match move_without_replacing(&partial, &name) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("some number is free")
+}
+
+/// Renames `from` to `to`, failing with `AlreadyExists` where `to` is there:
+/// `fs::rename` replaces it on Windows.
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(to.as_os_str()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(io::Error::from)
 }
 
 /// The local wall-clock moment a clip was saved, to the second.
@@ -239,6 +298,44 @@ mod tests {
             free_name(&clip),
             folder.join("Alpha 2026-12-11 23-13-07 (3).mp4")
         );
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_held_from_when_it_is_claimed_and_never_written_over() {
+        let folder = std::env::temp_dir().join(format!("echo-claim-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let clip = folder.join("Alpha 2026-12-11 23-13-07.mp4");
+        let second = folder.join("Alpha 2026-12-11 23-13-07 (2).mp4");
+        // The folder is made, and the name held by its unfinished file at once.
+        assert_eq!(claim(&clip).unwrap(), clip);
+        assert_eq!(fs::read(unfinished(&clip)).unwrap(), b"");
+        assert_eq!(free_name(&clip), second, "held for any other writer");
+        assert_eq!(claim(&clip).unwrap(), second);
+
+        // Finished, each takes its own name.
+        fs::write(unfinished(&clip), b"recording").unwrap();
+        assert_eq!(complete(&clip).unwrap(), clip);
+        fs::write(unfinished(&second), b"clip").unwrap();
+        assert_eq!(complete(&second).unwrap(), second);
+        assert_eq!(fs::read(&clip).unwrap(), b"recording");
+        assert_eq!(fs::read(&second).unwrap(), b"clip");
+        assert!(!unfinished(&clip).exists() && !unfinished(&second).exists());
+
+        // A file put at a name since it was held is left alone: the finished one goes to
+        // the next name no one holds.
+        assert_eq!(
+            claim(&clip).unwrap(),
+            folder.join("Alpha 2026-12-11 23-13-07 (3).mp4")
+        );
+        let late = folder.join("Late.mp4");
+        assert_eq!(claim(&late).unwrap(), late);
+        fs::write(&late, b"there first").unwrap();
+        fs::write(unfinished(&late), b"late").unwrap();
+        fs::write(unfinished(&folder.join("Late (2).mp4")), b"held").unwrap();
+        assert_eq!(complete(&late).unwrap(), folder.join("Late (3).mp4"));
+        assert_eq!(fs::read(&late).unwrap(), b"there first");
+        assert_eq!(fs::read(folder.join("Late (3).mp4")).unwrap(), b"late");
         fs::remove_dir_all(&folder).unwrap();
     }
 

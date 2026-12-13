@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use echo_core::library::unfinished;
+use echo_core::library::{complete, unfinished};
 use echo_core::mp4::{self, Bookmark};
 use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
@@ -202,6 +202,8 @@ struct Open {
 
 /// What a finished file came out as.
 struct Finished {
+    /// Where it was put: its name, or the next free one where a file was there.
+    path: PathBuf,
     /// In 100 ns units.
     length: i64,
     bookmarks: usize,
@@ -243,16 +245,20 @@ impl Writer {
         match self.finish() {
             Ok(Some(finished)) => println!(
                 "recorded {} ({}, {} MB, {})",
-                path.display(),
+                finished.path.display(),
                 length_in_words(finished.length),
-                std::fs::metadata(&path).map_or(0, |file| file.len() / 1_000_000),
+                std::fs::metadata(&finished.path).map_or(0, |file| file.len() / 1_000_000),
                 match finished.bookmarks {
                     0 => "no bookmarks".to_owned(),
                     1 => "1 bookmark".to_owned(),
                     bookmarks => format!("{bookmarks} bookmarks"),
                 },
             ),
-            Ok(None) => println!("nothing was recorded to {}", path.display()),
+            Ok(None) => {
+                // The name was held with an empty file, which nothing was written into.
+                let _ = std::fs::remove_file(&partial);
+                println!("nothing was recorded to {}", path.display());
+            }
             Err(e) => {
                 // Without its last part the file is frames no player can find.
                 let _ = std::fs::remove_file(&partial);
@@ -410,8 +416,9 @@ impl Writer {
         {
             eprintln!("what the recording's sound tracks hold was not written into it: {e}");
         }
-        std::fs::rename(&partial, &self.path)?;
         Ok(Some(Finished {
+            // Never over a file already there, which a clip of the same second may be.
+            path: complete(&self.path)?,
             length,
             bookmarks: bookmarks.len(),
         }))
@@ -496,6 +503,15 @@ mod tests {
             .all(|(position, byte)| *byte == filler(position))
     }
 
+    /// Held by each test that writes a file: `finish` waits for every file ended so far,
+    /// so one test's `finish` could take another's file and return before its own is whole.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static FILES: Mutex<()> = Mutex::new(());
+        FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn scratch(name: &str) -> PathBuf {
         std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, PathBuf::from)
@@ -510,6 +526,7 @@ mod tests {
     #[ignore = "writes a large file to ECHO_TEST_FOLDER, or the temporary folder"]
     fn a_long_session_is_a_file_the_viewer_reads() {
         const FRAMES: i64 = 4000;
+        let _alone = one_at_a_time();
         start_media_foundation();
         let gigabytes: f64 = std::env::var("ECHO_TEST_GB")
             .ok()
@@ -615,13 +632,23 @@ mod tests {
     /// How long a file of 200 frames of picture and sound comes out, in frames, started
     /// with `from`: every picture a keyframe, so only `from` decides where it starts.
     fn frames_kept(name: &str, from: Option<i64>) -> f64 {
-        start_media_foundation();
         let path = scratch(name);
         let _ = std::fs::remove_file(&path);
+        write_session(&path, from);
+        let length = mp4::about(&path).duration.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        length.as_secs_f64() * SECOND as f64 / FRAME_TIME as f64
+    }
+
+    /// Writes 200 frames of picture and sound to a file at `path`, as `frames_kept`
+    /// describes, and waits until it is whole.
+    fn write_session(path: &Path, from: Option<i64>) {
+        let _alone = one_at_a_time();
+        start_media_foundation();
         let kind = || Aac::new(192_000).unwrap().stream().unwrap();
         let picture = Agile(kind());
         let file = SessionFile::start(
-            &path,
+            path,
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind())],
             Vec::new(),
@@ -643,9 +670,52 @@ mod tests {
         collected.recv_timeout(Duration::from_secs(30)).unwrap();
         finish();
         assert!(untouched(&small));
-        let length = mp4::about(&path).duration.unwrap();
-        std::fs::remove_file(&path).unwrap();
-        length.as_secs_f64() * SECOND as f64 / FRAME_TIME as f64
+    }
+
+    /// A recording and a clip begun in the same second: the recording holds its name from
+    /// when it is asked for, the clip saved meanwhile gets the next, and the recording,
+    /// once whole, never takes the place of a file at its own name.
+    #[test]
+    fn a_recording_never_takes_the_place_of_a_clip_of_the_same_second() {
+        let folder = scratch(&format!("echo-same-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let name = folder.join("Alpha 2026-12-13 20-00-00.mp4");
+        let recording = echo_core::library::claim(&name).unwrap();
+        assert_eq!(recording, name);
+        let clip = echo_core::library::claim(&name).unwrap();
+        assert_eq!(clip, folder.join("Alpha 2026-12-13 20-00-00 (2).mp4"));
+        // Something else puts a file at the recording's name while it is written.
+        std::fs::write(&name, b"not the recording").unwrap();
+        write_session(&recording, None);
+        assert_eq!(std::fs::read(&name).unwrap(), b"not the recording");
+        // The clip's name was held, so the recording went to the one after it, and the
+        // empty file it was held with was written over.
+        let third = folder.join("Alpha 2026-12-13 20-00-00 (3).mp4");
+        let length = mp4::about(&third).duration.unwrap().as_secs_f64();
+        assert!((length * SECOND as f64 / FRAME_TIME as f64 - 200.).abs() < 2.);
+        assert!(!unfinished(&name).exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_recording_given_no_picture_lets_its_name_go() {
+        let folder = scratch(&format!("echo-no-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let name = echo_core::library::claim(&folder.join("Alpha.mp4")).unwrap();
+        let _alone = one_at_a_time();
+        start_media_foundation();
+        let kind = Agile(Aac::new(192_000).unwrap().stream().unwrap());
+        drop(SessionFile::start(
+            &name,
+            move || Ok(Agile::clone(&kind).0),
+            Vec::new(),
+            Vec::new(),
+            FRAME_TIME,
+            None,
+        ));
+        finish();
+        assert!(!unfinished(&name).exists() && !name.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -669,6 +739,7 @@ mod tests {
     fn a_sound_track_that_stops_does_not_hold_the_file_up() {
         const FRAMES: i64 = 2000;
         const BYTES: u32 = 100_000;
+        let _alone = one_at_a_time();
         start_media_foundation();
         let path = scratch("echo-starved-test.mp4");
         let partial = path.with_extension("mp4.partial");

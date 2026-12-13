@@ -2,7 +2,7 @@
 //! the replay buffer happens here, with sound running beside it on the same clock; saving a
 //! clip reads the buffers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -362,6 +362,8 @@ pub struct Clip {
 }
 
 pub struct Written {
+    /// Where it was written: `path`, or the next free name where a file was there.
+    pub path: PathBuf,
     /// Length of the clip in 100 ns units.
     pub duration: i64,
     pub sound_tracks: usize,
@@ -371,6 +373,7 @@ impl Clip {
     pub fn write(&self, path: &Path) -> Result<Written> {
         let (Some(first), Some(last)) = (self.frames.first(), self.frames.last()) else {
             return Ok(Written {
+                path: path.to_owned(),
                 duration: 0,
                 sound_tracks: 0,
             });
@@ -396,8 +399,8 @@ impl Clip {
             Some(tracks) if !sound.is_empty() => tracks.held(),
             _ => Vec::new(),
         };
-        write_mp4(path, start, &streams, &held)?;
         Ok(Written {
+            path: write_mp4(path, start, &streams, &held)?,
             duration: end - start,
             sound_tracks: sound.len(),
         })
@@ -667,7 +670,8 @@ mod tests {
         drop(clip);
         let left = library.join(crate::spill::FOLDER).exists();
 
-        let about = echo_core::mp4::about(&path);
+        let path = &written.path;
+        let about = echo_core::mp4::about(path);
         println!(
             "{}: {} sound tracks, runs {:?} ({:.2} s by its frames), {on_drive} frames read \
              from the drive",

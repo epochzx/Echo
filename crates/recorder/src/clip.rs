@@ -1,7 +1,7 @@
 //! Writes buffered frames to an MP4, picture and sound. The frames are already compressed,
 //! so they are copied into the file as they are: nothing is decoded or encoded again.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::{
@@ -11,7 +11,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::{Result, implement};
 
-use echo_core::library::unfinished;
+use echo_core::library::{complete, unfinished};
 use echo_core::writer::{add_copied, mp4_writer};
 use echo_core::{mp4, tracks};
 
@@ -171,8 +171,9 @@ fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
 /// holds (`echo_core::tracks`), written into the file; nothing for a file not to say it.
 ///
 /// The file is written under a temporary name and renamed when complete, so a half-written
-/// clip never appears in the library, nor one without its marks.
-pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Result<()> {
+/// clip never appears in the library, nor one without its marks. The name is never taken
+/// from a file already there (`library::complete`): gives the one it got.
+pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Result<PathBuf> {
     let partial = unfinished(path);
 
     // A file plays back best with its tracks interleaved, so frames are written in the order
@@ -223,7 +224,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Re
         // The clip is whole and plays; only muting one of its sounds is lost.
         eprintln!("what the clip's sound tracks hold was not written into it: {e}");
     }
-    std::fs::rename(&partial, path).map_err(|e| {
+    complete(path).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
         windows::core::Error::from(e)
     })

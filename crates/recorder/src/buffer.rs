@@ -441,7 +441,7 @@ mod tests {
             .filter(|frame| matches!(frame.payload, Held::Disk(_)))
             .count();
         let kind = Aac::new(192_000).unwrap().stream().unwrap();
-        let path = library.join("echo-long-clip.mp4");
+        let mut path = library.join("echo-long-clip.mp4");
         let writing = Instant::now();
         let mut while_written = 0.0_f64;
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -458,7 +458,7 @@ mod tests {
                 frames: Frames::Held(&clip),
                 last_duration: SECOND / FPS,
             }];
-            write_mp4(&path, first, &streams, &[]).unwrap();
+            path = write_mp4(&path, first, &streams, &[]).unwrap();
             done.store(true, std::sync::atomic::Ordering::Release);
         });
         let took = writing.elapsed();
