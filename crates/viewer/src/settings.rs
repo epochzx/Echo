@@ -246,6 +246,8 @@ pub struct Settings {
     problem: Option<SharedString>,
     /// Whether the recorder's graphics card can make H.265. Until that is known, it can.
     h265: bool,
+    /// Where Echo's updates stand, as the viewer last said.
+    updates: Updates,
     _devices: Task<()>,
     _games: Task<()>,
     _codecs: Task<()>,
@@ -256,6 +258,30 @@ pub struct Settings {
 pub struct Saved(pub Config);
 
 impl EventEmitter<Saved> for Settings {}
+
+/// Where Echo's updates stand, as the viewer has them: Check for Updates shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Updates {
+    /// Not looked for since the window opened, and none waiting.
+    #[default]
+    Unchecked,
+    Checking,
+    /// Looked for, and there is nothing newer.
+    UpToDate,
+    /// This version is downloaded and waiting to be applied.
+    Waiting(SharedString),
+    /// Being applied: the window is about to go.
+    Updating,
+}
+
+/// A press on Check for Updates, for the viewer, which looks and applies.
+#[derive(Clone, Copy)]
+pub enum UpdateAsked {
+    Check,
+    Apply,
+}
+
+impl EventEmitter<UpdateAsked> for Settings {}
 
 impl Settings {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -322,6 +348,7 @@ impl Settings {
             startup: system::starts_with_windows(),
             problem: None,
             h265: true,
+            updates: Updates::Unchecked,
             _devices: Task::ready(()),
             _games: Task::ready(()),
             _codecs: Task::ready(()),
@@ -332,6 +359,14 @@ impl Settings {
         settings.read_codecs(cx);
         settings.read_usage(cx);
         settings
+    }
+
+    /// Where Echo's updates stand now: the viewer says, as they change.
+    pub fn show_updates(&mut self, updates: Updates, cx: &mut Context<Self>) {
+        if self.updates != updates {
+            self.updates = updates;
+            cx.notify();
+        }
     }
 
     /// Adds up what the clips take and asks how full their drive is, off the window's
@@ -1481,6 +1516,28 @@ impl Settings {
         )
     }
 
+    /// Looks for an update when pressed, and applies the one it finds: the viewer does both
+    /// ([`UpdateAsked`]), and says where they stand ([`Settings::show_updates`]).
+    fn updates_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (label, asked): (SharedString, Option<UpdateAsked>) = match &self.updates {
+            Updates::Unchecked => ("Check".into(), Some(UpdateAsked::Check)),
+            Updates::Checking => ("Checking\u{2026}".into(), None),
+            Updates::UpToDate => ("Up to date".into(), None),
+            Updates::Waiting(version) => (
+                format!("Restart to update (v{version})").into(),
+                Some(UpdateAsked::Apply),
+            ),
+            Updates::Updating => ("Updating\u{2026}".into(), None),
+        };
+        let waiting = matches!(self.updates, Updates::Waiting(_));
+        let control = button("check-updates", label, waiting);
+        let control = match asked {
+            Some(asked) => control.on_click(cx.listener(move |_, _, _, cx| cx.emit(asked))),
+            None => control.opacity(0.5).cursor_default(),
+        };
+        row("Check for Updates", "", control)
+    }
+
     fn startup_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.startup;
         row(
@@ -1745,7 +1802,20 @@ impl Render for Settings {
                                 system.quit_on_close,
                                 |draft| draft.system.quit_on_close = !draft.system.quit_on_close,
                                 cx,
-                            )),
+                            ))
+                            .child(self.toggle_row(
+                                "Automatic Updates",
+                                "Automatic Updates",
+                                if system.auto_update {
+                                    UPDATES_ON
+                                } else {
+                                    UPDATES_OFF
+                                },
+                                system.auto_update,
+                                |draft| draft.system.auto_update = !draft.system.auto_update,
+                                cx,
+                            ))
+                            .child(self.updates_row(cx)),
                     ))
                     // The page's foot: which version of Echo this is, and the air under it.
                     .child(
@@ -2061,6 +2131,14 @@ fn placed(section: gpui::Div) -> gpui::Div {
         .pt_4()
         .child(section)
 }
+
+/// What Automatic Updates says under its name, on and off.
+const UPDATES_ON: &str = "Echo will automatically update on launch";
+const UPDATES_OFF: &str = concat!(
+    "You will stay on v",
+    env!("CARGO_PKG_VERSION"),
+    " until you choose to update"
+);
 
 /// Which version of Echo this is, as the page's foot says it.
 fn version() -> String {

@@ -83,6 +83,11 @@ pub struct System {
     pub start_minimized: bool,
     /// Closing the viewer's window stops the recorder too.
     pub quit_on_close: bool,
+    /// The viewer looks for Echo's updates and applies them on its own. Off, it never looks
+    /// until asked in the settings. Left out of the file while on, so a viewer or recorder
+    /// from before there was one still reads it.
+    #[serde(skip_serializing_if = "is_on")]
+    pub auto_update: bool,
 }
 
 impl Default for System {
@@ -90,8 +95,13 @@ impl Default for System {
         Self {
             start_minimized: true,
             quit_on_close: false,
+            auto_update: true,
         }
     }
+}
+
+fn is_on(on: &bool) -> bool {
+    *on
 }
 
 /// Recording a whole session to one file, beside the clips cut from it.
@@ -889,6 +899,19 @@ mod tests {
         assert!(text.contains("[system]"), "{text}");
         // Starting with Windows is not the file's to say.
         assert!(Config::parse("[system]\nstartup = true\n").is_err());
+    }
+
+    #[test]
+    fn it_updates_itself_until_told_not_to() {
+        assert!(Config::default().system.auto_update);
+        // Written only when off, so a copy from before the setting still reads the file.
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("auto_update"), "{text}");
+        let mut off = Config::default();
+        off.system.auto_update = false;
+        let text = toml::to_string(&off).unwrap();
+        assert!(text.contains("auto_update = false"), "{text}");
+        assert!(!Config::parse(&text).unwrap().system.auto_update);
     }
 
     #[test]

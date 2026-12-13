@@ -23,7 +23,7 @@ use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
-use crate::settings::{Saved, Settings, hotkey_cap};
+use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
 use crate::widgets::{icon, icon_by_words, list_box, list_line, toast};
 use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
@@ -90,6 +90,8 @@ pub struct Viewer {
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
+    /// Check for Updates pressed in the settings.
+    _update_asked: Subscription,
     _opened: Subscription,
     _compress: Subscription,
     _save_audio: Subscription,
@@ -103,6 +105,11 @@ pub struct Viewer {
     update: Option<SharedString>,
     /// The update is being applied: the recorder is stopping, then the window goes.
     updating: bool,
+    /// Releases are being looked at and what is found downloaded: on its own as the window
+    /// opens, with Automatic Updates on, or because Check for Updates was pressed.
+    checking: bool,
+    /// Check for Updates found nothing newer.
+    up_to_date: bool,
     _fetching: Task<()>,
 }
 
@@ -143,6 +150,15 @@ impl Viewer {
                 .update(cx, |gallery, cx| gallery.set_library(library, cx));
             cx.notify();
         });
+        let update_asked = cx.subscribe(
+            &settings,
+            |this: &mut Self, _, asked: &UpdateAsked, cx| match asked {
+                UpdateAsked::Check => this.check_update(cx),
+                UpdateAsked::Apply => this.apply_update(cx),
+            },
+        );
+        let automatic = settings.read(cx).saved().system.auto_update;
+        let looked_at = std::env::var_os("ECHO_SHOW").is_some();
         let looking = cx.spawn(async move |this, cx| {
             let mut looks = 0u32;
             loop {
@@ -190,20 +206,35 @@ impl Viewer {
             _saving_audio: None,
             update: None,
             updating: false,
-            // Once a window opens, off its thread: it goes online, and downloads what it
-            // finds. A window opened to be looked at does neither.
-            _fetching: if std::env::var_os("ECHO_SHOW").is_some() {
+            checking: automatic && !looked_at,
+            up_to_date: false,
+            // Once a window opens, off its thread: with Automatic Updates on, it goes
+            // online and downloads what it finds; off, it only reads whether one downloaded
+            // before is waiting. A window opened to be looked at does neither.
+            _fetching: if looked_at {
                 Task::ready(())
             } else {
                 cx.spawn(async move |this, cx| {
-                    let waiting = cx.background_spawn(async { update::fetch() }).await;
+                    let waiting = cx
+                        .background_spawn(async move {
+                            if automatic {
+                                update::fetch()
+                            } else {
+                                update::waiting()
+                            }
+                        })
+                        .await;
                     let _ = this.update(cx, |this, cx| {
+                        this.checking = false;
                         this.update = waiting.map(SharedString::from);
+                        this.tell_updates(cx);
                         cx.notify();
                     });
                 })
             },
+            _update_asked: update_asked,
         };
+        viewer.tell_updates(cx);
         viewer.find_logo(cx);
         viewer.find_art(cx);
         viewer.show_recording(cx);
@@ -245,6 +276,57 @@ impl Viewer {
         .detach();
     }
 
+    /// Where Echo's updates stand, for Check for Updates in the settings.
+    fn updates(&self) -> Updates {
+        if self.updating {
+            Updates::Updating
+        } else if self.checking {
+            Updates::Checking
+        } else if let Some(version) = &self.update {
+            Updates::Waiting(version.clone())
+        } else if self.up_to_date {
+            Updates::UpToDate
+        } else {
+            Updates::Unchecked
+        }
+    }
+
+    fn tell_updates(&self, cx: &mut Context<Self>) {
+        let updates = self.updates();
+        self.settings
+            .update(cx, |settings, cx| settings.show_updates(updates, cx));
+    }
+
+    /// Check for Updates: looks for a newer release and downloads it, whatever Automatic
+    /// Updates says. Not while it is already looking, as the window opens.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        if self.checking || self.updating {
+            return;
+        }
+        self.checking = true;
+        self.problem = None;
+        self.tell_updates(cx);
+        cx.notify();
+        self._fetching = cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async { update::check() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking = false;
+                match found {
+                    Ok(waiting) => {
+                        this.up_to_date = waiting.is_none();
+                        this.update = waiting.map(SharedString::from);
+                    }
+                    Err(e) => {
+                        this.problem =
+                            Some(format!("Echo could not check for updates: {e}.").into());
+                    }
+                }
+                this.tell_updates(cx);
+                cx.notify();
+            });
+        });
+    }
+
     /// Applies the update that is waiting, which ends the window: the updater opens the
     /// new one. With a game open too, since the user asked, but never with a session being
     /// recorded (`update::may_apply_asked`).
@@ -262,6 +344,7 @@ impl Viewer {
         }
         self.updating = true;
         self.problem = None;
+        self.tell_updates(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             // Off the window's thread: it waits for the recorder to stop.
@@ -281,6 +364,7 @@ impl Viewer {
                 Err(e) => {
                     this.updating = false;
                     this.problem = Some(format!("Echo could not update: {e}.").into());
+                    this.tell_updates(cx);
                     cx.notify();
                 }
             });
@@ -1064,9 +1148,11 @@ impl Viewer {
                             .child(div().text_color(theme::muted()).child(mic)),
                     ),
             )
-            .when(self.update.is_some(), |bar| {
-                bar.child(self.update_button(cx))
-            })
+            // With Automatic Updates off, a waiting update is only in the settings.
+            .when(
+                self.update.is_some() && self.settings.read(cx).saved().system.auto_update,
+                |bar| bar.child(self.update_button(cx)),
+            )
             .child(self.tab("Clips", CLIPS, Page::Clips, cx))
             .child(self.tab("Settings", GEAR, Page::Settings, cx))
             .child(div().w_3())

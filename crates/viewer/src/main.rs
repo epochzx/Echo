@@ -75,9 +75,13 @@ fn main() {
             }
         }
     }
+    let settings = Config::load(&Config::path());
+    // With Automatic Updates off, nothing below looks for an update or applies one.
+    let automatic = update::automatic(&settings);
     // At sign-in no game is open and the recorder has not started: an update downloaded
     // before is applied now, and the updater starts the new viewer as Windows would have.
     if at_sign_in
+        && automatic
         && !updated
         && link::look().is_none()
         && update::apply(&[system::AT_SIGN_IN], false).is_ok()
@@ -87,13 +91,15 @@ fn main() {
     // Started by Windows as the user signed in, and set to start unseen: the recorder is
     // started and the window never opens. The viewer stays only to look for an update,
     // which waits for the next sign-in, and goes.
-    if at_sign_in && system::starts_unseen(&Config::load(&Config::path())) {
+    if at_sign_in && system::starts_unseen(&settings) {
         if link::look().is_none()
             && let Err(e) = link::start()
         {
             eprintln!("the recorder could not be started: {e}");
         }
-        update::fetch();
+        if automatic {
+            update::fetch();
+        }
         return;
     }
 
@@ -115,7 +121,7 @@ fn main() {
     // version's, as this one was asked to open. Only once this is the one open viewer, so a
     // second opening never stops the recorder under the first's window. Nothing waiting,
     // a game, a session or a recorder yet to say what it is doing: the window opens as ever.
-    if asked.is_some() && !updated {
+    if asked.is_some() && automatic && !updated {
         let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
         if update::apply(&again, false).is_ok() {
             return;

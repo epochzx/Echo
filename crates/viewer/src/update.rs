@@ -7,7 +7,12 @@
 //! own it waits for no game to be open too: at sign-in, before the recorder starts, and as
 //! the viewer is opened, before its window shows. Asked for in the window, it goes ahead
 //! with a game open, and the replay buffer starts again empty.
+//!
+//! With Automatic Updates off (`System::auto_update`), none of that happens on its own:
+//! Echo looks only when Check for Updates is pressed in the settings, and applies only
+//! when Restart to Update is.
 
+use echo_core::config::{Config, ConfigError};
 use echo_core::control::Status;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateManager, VelopackApp};
@@ -45,6 +50,15 @@ fn manager() -> Option<UpdateManager> {
     UpdateManager::new(GithubSource::new(RELEASES, None, false), None, None).ok()
 }
 
+/// Whether updates are looked for and applied on their own: Automatic Updates in the
+/// settings. A settings file that cannot be read counts as on, as a missing one does: an
+/// update may be what reads it again.
+pub fn automatic(settings: &Result<Config, ConfigError>) -> bool {
+    settings
+        .as_ref()
+        .map_or(true, |config| config.system.auto_update)
+}
+
 /// Looks for a newer release and downloads it, to be applied later. The version now
 /// waiting, if any: one downloaded before counts. `None` too when this copy was not
 /// installed or the releases cannot be reached. Blocks while it downloads.
@@ -55,6 +69,30 @@ pub fn fetch() -> Option<String> {
         let _ = manager.download_updates(&update, None);
     }
     manager
+        .get_update_pending_restart()
+        .map(|waiting| waiting.Version)
+}
+
+/// As [`fetch`], for Check for Updates: why nothing was found, when it was not that there
+/// is nothing newer. Blocks while it downloads.
+pub fn check() -> Result<Option<String>, String> {
+    let manager = manager().ok_or("this copy of Echo was not installed")?;
+    let found = manager
+        .check_for_updates()
+        .map_err(|e| format!("the releases could not be reached: {e}"))?;
+    if let UpdateCheck::UpdateAvailable(update) = found {
+        manager
+            .download_updates(&update, None)
+            .map_err(|e| format!("the update could not be downloaded: {e}"))?;
+    }
+    Ok(manager
+        .get_update_pending_restart()
+        .map(|waiting| waiting.Version))
+}
+
+/// The version downloaded and waiting to be applied, if any, without going online.
+pub fn waiting() -> Option<String> {
+    manager()?
         .get_update_pending_restart()
         .map(|waiting| waiting.Version)
 }
@@ -119,8 +157,6 @@ fn started_with(again: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use echo_core::config::Config;
-
     use super::*;
 
     fn status(game: Option<u32>, session: bool) -> Status {
@@ -174,7 +210,23 @@ mod tests {
     fn a_copy_that_was_not_installed_never_updates() {
         assert!(manager().is_none());
         assert_eq!(fetch(), None);
+        assert_eq!(waiting(), None);
+        // Asked for, it says why rather than that Echo is up to date.
+        assert!(check().is_err());
         assert!(apply(&[], false).is_err());
         assert!(apply(&[], true).is_err());
+    }
+
+    #[test]
+    fn updates_are_automatic_until_turned_off() {
+        assert!(automatic(&Ok(Config::default())));
+        let mut off = Config::default();
+        off.system.auto_update = false;
+        assert!(!automatic(&Ok(off)));
+        // A file that cannot be read does not keep the update that may fix it away.
+        assert!(automatic(&Err(ConfigError::Read {
+            path: Default::default(),
+            source: std::io::Error::other("locked"),
+        })));
     }
 }
