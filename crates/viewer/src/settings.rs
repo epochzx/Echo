@@ -961,10 +961,10 @@ impl Settings {
         )
     }
 
-    /// What the clips take, over a bar across the section: of the limit where there is
-    /// one, and of their drive, beside what else is on it, where there is none. Under it,
-    /// a key to the bar's colours on the left, what the drive has free on the right, and
-    /// under those a word when the clips are past the limit.
+    /// What the clips take, over a bar across the section that is their drive: the clips,
+    /// what else is on it, and what is free, whatever the limit. Under it, a key to the
+    /// bar's colours on the left, what the drive has free on the right, and under those a
+    /// word when the clips are past the limit.
     fn storage_bar(&self) -> impl IntoElement {
         // A dot of the bar's colour before what it stands for.
         let key = |colour: gpui::Rgba, name: &'static str| {
@@ -977,9 +977,7 @@ impl Settings {
         };
         let limit = self.draft.storage.limit_gb;
         let usage = self.usage;
-        let (clips, others) = usage.map_or((0., 0.), |usage| {
-            bar_parts(usage.clips, self.draft.storage.limit_bytes(), usage.drive)
-        });
+        let (clips, others) = usage.map_or((0., 0.), |usage| bar_parts(usage.clips, usage.drive));
         let over = usage.is_some_and(|usage| {
             self.draft
                 .storage
@@ -993,11 +991,6 @@ impl Settings {
         let free = usage
             .and_then(|usage| usage.drive)
             .map(|drive| format::drive_free(drive.free, drive.total, &self.draft.library_dir));
-        let clips_colour = if over {
-            theme::problem()
-        } else {
-            theme::accent()
-        };
         div()
             .flex()
             .flex_col()
@@ -1029,7 +1022,7 @@ impl Settings {
                                 .w(relative(clips))
                                 .min_w(px(8.))
                                 .rounded_full()
-                                .bg(clips_colour),
+                                .bg(theme::accent()),
                         )
                     })
                     .when(others > 0., |bar| {
@@ -1056,11 +1049,8 @@ impl Settings {
                             .flex()
                             .items_center()
                             .gap_4()
-                            .child(key(clips_colour, "Echo clips"))
-                            // The rest of the drive is in the bar only without a limit.
-                            .when(limit.is_none(), |keys| {
-                                keys.child(key(theme::faint(), "Others"))
-                            })
+                            .child(key(theme::accent(), "Echo clips"))
+                            .child(key(theme::faint(), "Others"))
                             .child(key(theme::hover(), "Free")),
                     )
                     .child(div().children(free)),
@@ -1924,20 +1914,17 @@ fn typed(text: &str, key: &str) -> Typed {
     }
 }
 
-/// How much of the storage bar is the clips, and how much the rest of their drive's
-/// files, each from 0 to 1. With a limit the bar is the limit, and the clips alone fill
-/// it, all of it once past it; with none it is the drive. Neither without a drive.
-fn bar_parts(clips: u64, limit: Option<u64>, drive: Option<Drive>) -> (f32, f32) {
-    let part = |of: u64, whole: u64| (of as f64 / whole.max(1) as f64).min(1.) as f32;
-    match (limit, drive) {
-        (Some(limit), _) => (part(clips, limit), 0.),
-        (None, Some(drive)) => {
-            let used = drive.total.saturating_sub(drive.free);
-            let clips = clips.min(used);
-            (part(clips, drive.total), part(used - clips, drive.total))
-        }
-        (None, None) => (0., 0.),
-    }
+/// How much of the storage bar, which is the clips' drive, is the clips, and how much the
+/// rest of what is on it, each from 0 to 1. The storage limit has no part in it. Neither
+/// without a drive.
+fn bar_parts(clips: u64, drive: Option<Drive>) -> (f32, f32) {
+    let Some(drive) = drive else {
+        return (0., 0.);
+    };
+    let part = |of: u64| (of as f64 / drive.total.max(1) as f64).min(1.) as f32;
+    let used = drive.total.saturating_sub(drive.free);
+    let clips = clips.min(used);
+    (part(clips), part(used - clips))
 }
 
 /// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
@@ -2286,21 +2273,18 @@ mod tests {
     }
 
     #[test]
-    fn the_storage_bar_is_the_limit_or_else_the_drive() {
+    fn the_storage_bar_is_the_drive() {
         const GB: u64 = 1_000_000_000;
         let drive = Some(Drive {
             total: 1000 * GB,
             free: 400 * GB,
         });
-        // Of a limit, the clips alone, full once past it.
-        assert_eq!(bar_parts(100 * GB, Some(500 * GB), drive), (0.2, 0.));
-        assert_eq!(bar_parts(600 * GB, Some(500 * GB), drive), (1., 0.));
-        // Of the drive, the clips and then the rest of what is on it.
-        assert_eq!(bar_parts(100 * GB, None, drive), (0.1, 0.5));
-        assert_eq!(bar_parts(0, None, drive), (0., 0.6));
-        assert_eq!(bar_parts(100 * GB, None, None), (0., 0.));
+        // The clips and then the rest of what is on the drive, whatever the limit.
+        assert_eq!(bar_parts(100 * GB, drive), (0.1, 0.5));
+        assert_eq!(bar_parts(0, drive), (0., 0.6));
+        assert_eq!(bar_parts(100 * GB, None), (0., 0.));
         // Clips that count for more than the drive says is used fill no more than that.
-        assert_eq!(bar_parts(900 * GB, None, drive), (0.6, 0.));
+        assert_eq!(bar_parts(900 * GB, drive), (0.6, 0.));
     }
 
     #[test]
