@@ -69,6 +69,9 @@ const ZOOM_DROP: f32 = 1.5;
 /// The full screen button's corners: the side of the square they mark, how long each
 /// arm is and how thick.
 const CORNERS: (f32, f32, f32) = (14., 5., 1.5);
+/// The crop button's icon: its whole size, how far each line runs past the square, and
+/// how thick, as the corners are.
+const CROP_ICON: (f32, f32, f32) = (16., 3., 1.5);
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
 /// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
@@ -1644,9 +1647,7 @@ impl Player {
                         }
                     }))
             })
-            // Its square is under two thirds of the glyph, the rest the arms past it: this
-            // big, it sits beside the full screen button's corners at much their size.
-            .child(icon(CROP).text_size(px(19.)))
+            .child(crop_icon())
     }
 
     /// Beside the crop's button while a crop is asked for or the crop is open: the size
@@ -2707,6 +2708,32 @@ fn full_screen_button(full: bool) -> impl IntoElement {
         .hover(|style| style.bg(theme::hover()))
         .on_click(|_, window, _| window.toggle_fullscreen())
         .child(corners(full))
+}
+
+/// Windows' crop icon drawn in the full screen button's lines, which sits beside it: the
+/// font's, made big enough to match, has thicker lines than the icons round it. Two
+/// angles, each running on past the square they make.
+fn crop_icon() -> impl IntoElement {
+    let (side, arm, thick) = CROP_ICON;
+    let line = |left: f32, top: f32, wide: f32, high: f32| {
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(wide))
+            .h(px(high))
+            .bg(theme::text())
+    };
+    let far = side - arm;
+    div()
+        .relative()
+        .size(px(side))
+        // Down the left from above the square, then along its foot and on past it.
+        .child(line(arm, 0., thick, far))
+        .child(line(arm, far - thick, far, thick))
+        // Along the top from left of the square, then down its right and on below it.
+        .child(line(0., arm, far, thick))
+        .child(line(far - thick, arm, thick, far))
 }
 
 /// Four corners of a square, drawn: Windows' icon font has none without a box round them.
