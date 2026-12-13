@@ -7,6 +7,8 @@
 # folder, since a cached `target` would keep the baked key.
 
 name: release
+# Titled by its tag, which a tag pushed alone gives no commit message to title it by.
+run-name: ${{ github.event_name == 'push' && format('release {0}', github.ref_name) || format('test build of {0}', github.ref_name) }}
 
 on:
   push:
