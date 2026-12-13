@@ -666,9 +666,8 @@ fn header_duration(header: &[u8]) -> Option<Duration> {
     if ticks_per_second == 0 {
         return None;
     }
-    Some(Duration::from_secs_f64(
-        ticks as f64 / ticks_per_second as f64,
-    ))
+    // A length past what a `Duration` holds is no length.
+    Duration::try_from_secs_f64(ticks as f64 / ticks_per_second as f64).ok()
 }
 
 #[cfg(test)]
@@ -732,6 +731,24 @@ mod tests {
         assert_eq!(read(file.clone()), Some(Duration::from_secs(1)));
         let length = file.len() as u64;
         assert!(!each_box(&mut Cursor::new(file), length, |_, _, _| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn a_length_past_what_can_be_held_is_no_length() {
+        // The newer header: a second of one tick, and every bit of the length set.
+        let mut header = vec![1, 0, 0, 0];
+        header.extend([0; 16]);
+        header.extend(1u32.to_be_bytes());
+        header.extend(u64::MAX.to_be_bytes());
+        header.extend([0; 80]);
+        assert_eq!(header_duration(&header), None);
+        let mut file = boxed(b"ftyp", b"isom");
+        file.extend(boxed(b"moov", &boxed(b"mvhd", &header)));
+        assert_eq!(read(file), None);
+        // An ordinary one is read as before.
+        header[20..24].copy_from_slice(&600u32.to_be_bytes());
+        header[24..32].copy_from_slice(&1200u64.to_be_bytes());
+        assert_eq!(header_duration(&header), Some(Duration::from_secs(2)));
     }
 
     #[test]
