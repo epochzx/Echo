@@ -71,7 +71,7 @@ const ZOOM_DROP: f32 = 1.5;
 const CORNERS: (f32, f32, f32) = (14., 5., 1.5);
 /// The crop button's icon: its whole size, how far each line runs past the square, and
 /// how thick, as the corners are.
-const CROP_ICON: (f32, f32, f32) = (16., 3., 1.5);
+const CROP_ICON: (f32, f32, f32) = (17., 3., 1.5);
 /// How tall the full screen bar is, how long it stays after the mouse last moved while
 /// the clip plays, and the side of the knob on its line.
 const FULL_BAR: f32 = 48.;
