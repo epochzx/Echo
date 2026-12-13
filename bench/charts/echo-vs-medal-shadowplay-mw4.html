@@ -68,7 +68,7 @@
     { title: 'CPU usage', u: '%', word: 'LOWER', v: [6.5, 16.5, 10.0], d: 1 },
     { title: 'Memory usage', u: 'MB', word: 'LESS', v: [251, 883, 485], d: 0 },
     { title: 'GPU usage', u: '%', word: 'LOWER', v: [10.3, 20.7, 18.0], d: 1 },
-    { title: 'Threads', u: '', word: 'FEWER', v: [30, 333, 485], d: 0 },
+    { title: 'VRAM usage', u: 'MB', word: 'LESS', v: [133, 522, 4148], d: 0 },
   ];
   const apps = ['Echo', 'Medal', 'ShadowPlay'];
   const ratio = (a, b) => { const r = a / b; return r >= 10 ? Math.round(r) + '×' : r.toFixed(1) + '×'; };
