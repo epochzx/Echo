@@ -243,17 +243,20 @@ impl Writer {
         }
         let (path, partial) = (self.path.clone(), self.partial());
         match self.finish() {
-            Ok(Some(finished)) => println!(
-                "recorded {} ({}, {} MB, {})",
-                finished.path.display(),
-                length_in_words(finished.length),
-                std::fs::metadata(&finished.path).map_or(0, |file| file.len() / 1_000_000),
-                match finished.bookmarks {
-                    0 => "no bookmarks".to_owned(),
-                    1 => "1 bookmark".to_owned(),
-                    bookmarks => format!("{bookmarks} bookmarks"),
-                },
-            ),
+            Ok(Some(finished)) => {
+                println!(
+                    "recorded {} ({}, {} MB, {})",
+                    finished.path.display(),
+                    length_in_words(finished.length),
+                    std::fs::metadata(&finished.path).map_or(0, |file| file.len() / 1_000_000),
+                    match finished.bookmarks {
+                        0 => "no bookmarks".to_owned(),
+                        1 => "1 bookmark".to_owned(),
+                        bookmarks => format!("{bookmarks} bookmarks"),
+                    },
+                );
+                crate::room::make_room(&finished.path);
+            }
             Ok(None) => {
                 // The name was held with an empty file, which nothing was written into.
                 let _ = std::fs::remove_file(&partial);

@@ -42,6 +42,36 @@ pub struct Config {
     pub sounds: Sounds,
     pub system: System,
     pub games: Games,
+    /// Left out of the file while there is no limit, so a recorder or viewer from before
+    /// there was one still reads it, and the recorder's note.
+    #[serde(skip_serializing_if = "Storage::is_unlimited")]
+    pub storage: Storage,
+}
+
+/// How much room the clip folder's clips may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    /// Gigabytes (a thousand million bytes, as sizes are shown) every clip and recording
+    /// may take together. Past it, the oldest are deleted for good each time one is saved
+    /// (`Library::make_room`). None for no limit, which is what a file that says nothing
+    /// has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_gb: Option<u32>,
+}
+
+impl Storage {
+    /// The most a limit may be: a thousand terabytes.
+    pub const MOST_GB: u32 = 1_000_000;
+
+    pub fn is_unlimited(&self) -> bool {
+        self.limit_gb.is_none()
+    }
+
+    /// The limit in bytes, if there is one.
+    pub fn limit_bytes(&self) -> Option<u64> {
+        self.limit_gb.map(|gb| u64::from(gb) * 1_000_000_000)
+    }
 }
 
 /// How the app starts and ends. Whether Windows starts it as the user signs in is not
@@ -272,6 +302,7 @@ impl Default for Config {
             sounds: Sounds::default(),
             system: System::default(),
             games: Games::default(),
+            storage: Storage::default(),
         }
     }
 }
@@ -467,6 +498,9 @@ impl Config {
         within("capture.bitrate_mbps", self.capture.bitrate_mbps, 1..=300)?;
         within("capture.clip_seconds", self.capture.clip_seconds, 5..=1800)?;
         within("audio.mic_volume", self.audio.mic_volume, 0..=200)?;
+        if let Some(limit) = self.storage.limit_gb {
+            within("storage.limit_gb", limit, 1..=Storage::MOST_GB)?;
+        }
         within("sounds.volume", self.sounds.volume, 0..=100)
     }
 
@@ -873,6 +907,24 @@ mod tests {
         let text = toml::to_string(&named).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), named);
         assert!(Config::parse("[games]\nexclude = []\n").is_err());
+    }
+
+    #[test]
+    fn there_is_no_storage_limit_until_one_is_set() {
+        assert_eq!(Config::default().storage.limit_gb, None);
+        assert_eq!(Config::default().storage.limit_bytes(), None);
+        // No limit is not written at all, so an Echo from before there was one reads it.
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("storage"), "{text}");
+        let set = Config::parse("[storage]\nlimit_gb = 500\n").unwrap();
+        assert_eq!(set.storage.limit_gb, Some(500));
+        assert_eq!(set.storage.limit_bytes(), Some(500_000_000_000));
+        let text = toml::to_string(&set).unwrap();
+        assert!(text.contains("[storage]\nlimit_gb = 500"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), set);
+        assert!(Config::parse("[storage]\nlimit_gb = 0\n").is_err());
+        assert!(Config::parse("[storage]\nlimit_gb = 1000001\n").is_err());
+        assert!(Config::parse("[storage]\nlimit = 5\n").is_err());
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod listen;
 #[cfg(test)]
 mod memory;
 mod recorder;
+mod room;
 mod session;
 mod spill;
 mod timeline;
@@ -115,6 +116,7 @@ fn record() -> Result<(), Box<dyn Error>> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
 
     let mut library = Library::new(&config.library_dir);
+    room::keep(&library, &config.storage);
     // What a recorder that was killed may have left of a long buffer.
     spill::sweep(&config.library_dir);
     let [clip_key, record_key] = hotkeys(&config);
@@ -227,6 +229,8 @@ fn record() -> Result<(), Box<dyn Error>> {
                     changed.capture != config.capture || changed.audio != config.audio || moved;
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
+                // A lower limit deletes nothing now: only once the next file is saved.
+                room::keep(&library, &config.storage);
                 watch.hold(!config.recording.switch);
                 // A game excluded is let go of at once, and one no longer excluded is seen
                 // now if it is the one in front.
@@ -866,7 +870,10 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
             com::enter_apartment();
             for (path, clip) in receiver {
                 match save(&path, &clip) {
-                    Ok(line) => println!("{line}"),
+                    Ok((line, saved)) => {
+                        println!("{line}");
+                        room::make_room(&saved);
+                    }
                     Err(e) => eprintln!("clip not saved to {}: {e}", path.display()),
                 }
             }
@@ -877,13 +884,13 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
 
 /// The name is held here (`claim`), when the clip before it is already written, so two
 /// clips saved in the same second, or a clip and a recording begun in it, do not take the
-/// same one.
-fn save(path: &Path, clip: &Clip) -> Result<String, Box<dyn Error>> {
+/// same one. Gives what to print, and where the clip was put.
+fn save(path: &Path, clip: &Clip) -> Result<(String, PathBuf), Box<dyn Error>> {
     if clip.frames.is_empty() {
         return Err("nothing recorded".into());
     }
     let written = clip.write(&claim(path)?)?;
-    Ok(format!(
+    let line = format!(
         "saved {} ({:.1} s, {} MB, {})",
         written.path.display(),
         written.duration as f64 / SECOND as f64,
@@ -893,7 +900,8 @@ fn save(path: &Path, clip: &Clip) -> Result<String, Box<dyn Error>> {
             1 => "1 sound track".to_owned(),
             tracks => format!("{tracks} sound tracks"),
         },
-    ))
+    );
+    Ok((line, written.path))
 }
 
 fn local_time() -> ClipTime {

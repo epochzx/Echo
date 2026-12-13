@@ -8,7 +8,7 @@ use echo_core::hotkey::Hotkey;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-/// A file size: `640 KB`, `129.2 MB`, `1.25 GB`.
+/// A file size: `640 KB`, `129.2 MB`, `1.25 GB`, and a drive's `1.82 TB`.
 pub fn size(bytes: u64) -> String {
     const KB: f64 = 1000.;
     let bytes = bytes as f64;
@@ -16,9 +16,48 @@ pub fn size(bytes: u64) -> String {
         format!("{:.0} KB", bytes / KB)
     } else if bytes < KB * KB * KB {
         format!("{:.1} MB", bytes / (KB * KB))
-    } else {
+    } else if bytes < KB * KB * KB * KB {
         format!("{:.2} GB", bytes / (KB * KB * KB))
+    } else {
+        format!("{:.2} TB", bytes / (KB * KB * KB * KB))
     }
+}
+
+/// A storage limit as its list names it: `No limit`, `250 GB`, `1 TB`, `1.5 TB`.
+pub fn storage_limit(gb: Option<u32>) -> String {
+    match gb {
+        None => "No limit".to_owned(),
+        Some(gb) if gb >= 1000 && gb.is_multiple_of(100) => {
+            let tenths = gb / 100;
+            if tenths.is_multiple_of(10) {
+                format!("{} TB", tenths / 10)
+            } else {
+                format!("{}.{} TB", tenths / 10, tenths % 10)
+            }
+        }
+        Some(gb) => format!("{gb} GB"),
+    }
+}
+
+/// How much the clips take, over the storage bar: `182.40 GB of 500 GB`, or the size
+/// alone with no limit.
+pub fn storage_used(clips: u64, limit_gb: Option<u32>) -> String {
+    match limit_gb {
+        Some(_) => format!("{} of {}", size(clips), storage_limit(limit_gb)),
+        None => size(clips),
+    }
+}
+
+/// What is left on the clip folder's drive, under the storage bar: `400.12 GB free of
+/// 2.00 TB on D:`. The drive is named by its letter where the folder has one.
+pub fn drive_free(free: u64, total: u64, folder: &std::path::Path) -> String {
+    let on = match folder.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            format!(" on {}", prefix.as_os_str().to_string_lossy())
+        }
+        _ => String::new(),
+    };
+    format!("{} free of {}{on}", size(free), size(total))
 }
 
 /// How long a clip runs, to the nearest second: `0:30`, `2:05`, `1:02:03`.
@@ -271,6 +310,33 @@ mod tests {
         assert_eq!(size(640_400), "640 KB");
         assert_eq!(size(129_249_018), "129.2 MB");
         assert_eq!(size(1_250_000_000), "1.25 GB");
+        assert_eq!(size(2_000_398_934_016), "2.00 TB");
+    }
+
+    #[test]
+    fn storage_reads_in_gigabytes_and_terabytes() {
+        assert_eq!(storage_limit(None), "No limit");
+        assert_eq!(storage_limit(Some(50)), "50 GB");
+        assert_eq!(storage_limit(Some(1000)), "1 TB");
+        assert_eq!(storage_limit(Some(1500)), "1.5 TB");
+        assert_eq!(storage_limit(Some(1234)), "1234 GB");
+        assert_eq!(
+            storage_used(182_400_000_000, Some(500)),
+            "182.40 GB of 500 GB"
+        );
+        assert_eq!(storage_used(182_400_000_000, None), "182.40 GB");
+        assert_eq!(
+            drive_free(
+                400_120_000_000,
+                2_000_000_000_000,
+                std::path::Path::new(r"D:\Echo")
+            ),
+            "400.12 GB free of 2.00 TB on D:"
+        );
+        assert_eq!(
+            drive_free(1, 2, std::path::Path::new("Echo")),
+            "0 KB free of 0 KB"
+        );
     }
 
     #[test]

@@ -9,13 +9,13 @@ use std::time::Instant;
 use echo_core::config::{ClipTarget, Codec, Config, Height, Hotkeys, PcAudio};
 use echo_core::displays::{self, Display};
 use echo_core::hotkey::{self, Hotkey};
-use echo_core::library::Library;
+use echo_core::library::{self, Drive, Library};
 use echo_core::sound::{self, Devices, Kind};
 use echo_core::{encoders, games};
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
-    Subscription, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px,
+    Subscription, Task, Window, anchored, canvas, deferred, div, point, prelude::*, px, relative,
 };
 
 use crate::widgets::{
@@ -34,6 +34,10 @@ const FRAME_RATES: [u32; 2] = [30, 60];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
 const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
 const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, ClipTarget::Desktop];
+/// Gigabytes the storage limit offers, after No limit and before Custom.
+const STORAGE_LIMITS: [u32; 6] = [50, 100, 250, 500, 1000, 2000];
+/// The most digits a custom limit is typed with: up to 999,999 GB.
+const LIMIT_DIGITS: usize = 6;
 /// Megabits per second: the slider's ends and the steps between them.
 const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
@@ -108,6 +112,30 @@ enum List {
     Input,
     /// Not a setting picked but the games that can be added to those excluded.
     Exclude,
+    /// The storage limit, whose last line has a size typed instead.
+    Limit,
+}
+
+/// How much of the clip folder's drive the clips take, as last read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    /// Bytes every clip and recording takes together.
+    clips: u64,
+    /// The drive, where Windows could say.
+    drive: Option<Drive>,
+}
+
+/// A key pressed in the box a custom limit is typed in.
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+    /// What the box now holds.
+    Text(String),
+    /// Enter: the limit is what the box holds.
+    Done,
+    /// Escape: the box goes and nothing changes.
+    Cancel,
+    /// A key that types nothing here.
+    Ignored,
 }
 
 /// One line of such a list: how it reads, whether it is the one picked, and what picking
@@ -124,11 +152,13 @@ enum Section {
     Audio,
     Sounds,
     Excluded,
+    Storage,
     System,
 }
 
-/// The sections in the order they are down the page, which is the sidebar's.
-const SECTIONS: [Section; 8] = [
+/// The sections in the order they are down the page, which is the sidebar's. ⚠️ The same
+/// order as `Section`'s: a section is gone to by its number (`go_to`).
+const SECTIONS: [Section; 9] = [
     Section::Capture,
     Section::Clips,
     Section::Recording,
@@ -136,6 +166,7 @@ const SECTIONS: [Section; 8] = [
     Section::Audio,
     Section::Sounds,
     Section::Excluded,
+    Section::Storage,
     Section::System,
 ];
 
@@ -149,6 +180,7 @@ impl Section {
             Self::Audio => "Audio",
             Self::Sounds => "Sounds",
             Self::Excluded => "Excluded",
+            Self::Storage => "Storage",
             Self::System => "System",
         }
     }
@@ -190,7 +222,14 @@ pub struct Settings {
     listing: Option<List>,
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
-    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 6],
+    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 7],
+    /// What the clips take of their drive, once read.
+    usage: Option<Usage>,
+    /// What a custom storage limit is being typed as, in gigabytes, while its box is up.
+    typing: Option<String>,
+    /// What hears the keys typed into that box, and its losing them, which puts it away.
+    limit_box: FocusHandle,
+    _limit_blurred: Subscription,
     /// How far down the page is, and where each of its boxes lies in it.
     scroll: ScrollHandle,
     /// The scrollbar's handle being dragged.
@@ -210,6 +249,7 @@ pub struct Settings {
     _devices: Task<()>,
     _games: Task<()>,
     _codecs: Task<()>,
+    _usage: Task<()>,
 }
 
 /// The settings file was written.
@@ -237,6 +277,14 @@ impl Settings {
                 }
             })
         });
+        // Clicking away from the box a limit is typed in gives the typing up: what is
+        // typed only counts once Enter is pressed, so a limit half typed is never set.
+        let limit_box = cx.focus_handle();
+        let _limit_blurred = cx.on_blur(&limit_box, window, |this, _, cx| {
+            if this.typing.take().is_some() {
+                cx.notify();
+            }
+        });
         let mut settings = Self {
             path,
             draft: saved.clone(),
@@ -263,6 +311,10 @@ impl Settings {
             .into_iter()
             .find_map(|(name, list)| crate::shown(name).then_some(list)),
             list_buttons: Default::default(),
+            usage: None,
+            typing: None,
+            limit_box,
+            _limit_blurred,
             scroll: ScrollHandle::new(),
             drag: None,
             autoscroll: None,
@@ -273,11 +325,36 @@ impl Settings {
             _devices: Task::ready(()),
             _games: Task::ready(()),
             _codecs: Task::ready(()),
+            _usage: Task::ready(()),
         };
         settings.read_devices(cx);
         settings.read_games(cx);
         settings.read_codecs(cx);
+        settings.read_usage(cx);
         settings
+    }
+
+    /// Adds up what the clips take and asks how full their drive is, off the window's
+    /// thread: the clip folder's disk may be asleep. The bar shows what it knew until the
+    /// answer comes.
+    fn read_usage(&mut self, cx: &mut Context<Self>) {
+        let library = Library::new(&self.draft.library_dir);
+        self._usage = cx.spawn(async move |this, cx| {
+            let usage = cx
+                .background_spawn(async move {
+                    Usage {
+                        clips: library.clips().iter().map(|clip| clip.size).sum(),
+                        drive: library::drive(library.root()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.usage != Some(usage) {
+                    this.usage = Some(usage);
+                    cx.notify();
+                }
+            });
+        });
     }
 
     /// Asks the graphics card's driver whether it makes H.265, off the window's thread.
@@ -325,6 +402,8 @@ impl Settings {
         self.picked = None;
         self.startup = system::starts_with_windows();
         self.read_devices(cx);
+        // Clips saved or deleted since change what they take.
+        self.read_usage(cx);
     }
 
     /// Has Windows start the viewer as the user signs in, or no longer. The switch then
@@ -363,7 +442,7 @@ impl Settings {
             Some(List::Monitor) => self.displays = displays::connected(),
             Some(List::Output | List::Input) => self.read_devices(cx),
             Some(List::Exclude) => self.read_games(cx),
-            Some(List::Length | List::Quality) | None => {}
+            Some(List::Length | List::Quality | List::Limit) | None => {}
         }
         cx.notify();
     }
@@ -661,6 +740,7 @@ impl Settings {
             {
                 let _ = this.update(cx, |this, cx| {
                     this.change(cx, |draft| draft.library_dir = folder);
+                    this.read_usage(cx);
                 });
             }
         })
@@ -881,6 +961,134 @@ impl Settings {
         )
     }
 
+    /// What the clips take, over a bar across the section: of the limit where there is
+    /// one, and of their drive, beside what else is on it, where there is none. Under it,
+    /// what the drive has free, and a word when the clips are past the limit.
+    fn storage_bar(&self) -> impl IntoElement {
+        let limit = self.draft.storage.limit_gb;
+        let usage = self.usage;
+        let (clips, others) = usage.map_or((0., 0.), |usage| {
+            bar_parts(usage.clips, self.draft.storage.limit_bytes(), usage.drive)
+        });
+        let over = usage.is_some_and(|usage| {
+            self.draft
+                .storage
+                .limit_bytes()
+                .is_some_and(|limit| usage.clips > limit)
+        });
+        let used = usage.map_or_else(
+            || "Counting\u{2026}".to_owned(),
+            |usage| format::storage_used(usage.clips, limit),
+        );
+        let free = usage
+            .and_then(|usage| usage.drive)
+            .map(|drive| format::drive_free(drive.free, drive.total, &self.draft.library_dir));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .child(div().text_sm().child("Space used"))
+                    .child(div().text_sm().text_color(theme::muted()).child(used)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(8.))
+                    .flex()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(theme::hover())
+                    .when(clips > 0., |bar| {
+                        bar.child(div().h_full().w(relative(clips)).min_w(px(3.)).bg(if over {
+                            theme::problem()
+                        } else {
+                            theme::accent()
+                        }))
+                    })
+                    .when(others > 0., |bar| {
+                        bar.child(div().h_full().w(relative(others)).bg(theme::faint()))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_6()
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(div().children(free))
+                    .when(over, |line| {
+                        line.child(
+                            div()
+                                .text_color(theme::problem())
+                                .child("Older clips will be deleted when the next one is saved"),
+                        )
+                    }),
+            )
+    }
+
+    fn limit_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.storage.limit_gb;
+        let control = if let Some(text) = &self.typing {
+            self.limit_box(text, cx).into_any_element()
+        } else {
+            let lines = limits(current)
+                .into_iter()
+                .map(|limit| {
+                    let set: Rc<dyn Fn(&mut Config)> =
+                        Rc::new(move |draft| draft.storage.limit_gb = limit);
+                    (format::storage_limit(limit).into(), limit == current, set)
+                })
+                .collect();
+            self.list_with(List::Limit, format::storage_limit(current), lines, true, cx)
+                .into_any_element()
+        };
+        row(
+            "Storage limit",
+            "Automatically delete older clips when this limit is reached",
+            control,
+        )
+    }
+
+    /// The box a storage limit is typed in, in gigabytes, where the list's button was.
+    fn limit_box(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let caret = div().w(px(1.)).h(px(16.)).bg(theme::text());
+        let typed = div().flex().items_center();
+        let typed = if text.is_empty() {
+            typed
+                .child(caret)
+                .child(div().pl_1().text_color(theme::faint()).child("Type a size"))
+        } else {
+            typed.child(text.to_owned()).child(caret)
+        };
+        div()
+            .id("limit-typed")
+            .track_focus(&self.limit_box)
+            .h(px(30.))
+            .w(px(LIST_BUTTON_WIDTH))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::accent())
+            .bg(theme::raised())
+            .text_sm()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.limit_key(event, cx);
+            }))
+            .child(typed)
+            .child(div().text_color(theme::muted()).child("GB"))
+    }
+
     fn resolution_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.height;
         let lines = qualities(current)
@@ -942,7 +1150,21 @@ impl Settings {
         lines: Vec<Line>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.list_with(which, label, lines, false, cx)
+    }
+
+    /// A list that drops down, as `list` makes one, with a last line "Custom…" when
+    /// `custom`: picking it puts up the box a storage limit is typed in.
+    fn list_with(
+        &self,
+        which: List,
+        label: String,
+        lines: Vec<Line>,
+        custom: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let open = self.listing == Some(which);
+        let custom_line = lines.len();
         let place = self.list_buttons[which as usize].clone();
         let button = place.get();
         let button_place = place.clone();
@@ -1014,10 +1236,49 @@ impl Settings {
                                             }))
                                             .child(div().min_w_0().truncate().child(label))
                                     },
-                                )),
+                                ))
+                                .when(custom, |list| {
+                                    list.child(
+                                        list_line(("choice", custom_line), false)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.type_limit(window, cx);
+                                            }))
+                                            .child("Custom\u{2026}"),
+                                    )
+                                }),
                         ),
                 ))
             })
+    }
+
+    /// Puts up the box a storage limit is typed in, in the list's place, empty and
+    /// taking the keys.
+    fn type_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.listing = None;
+        self.typing = Some(String::new());
+        window.focus(&self.limit_box, cx);
+        cx.notify();
+    }
+
+    /// A key pressed in the box a storage limit is typed in (`typed`). Enter sets the
+    /// limit to what is typed; Enter with nothing typed, or Escape, puts the box away.
+    fn limit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(text) = &self.typing else {
+            return;
+        };
+        cx.stop_propagation();
+        match typed(text, &event.keystroke.key) {
+            Typed::Text(text) => self.typing = Some(text),
+            Typed::Done => {
+                let limit = self.typing.take().and_then(|text| text.parse::<u32>().ok());
+                if let Some(limit) = limit.filter(|limit| *limit > 0) {
+                    self.change(cx, |draft| draft.storage.limit_gb = Some(limit));
+                }
+            }
+            Typed::Cancel => self.typing = None,
+            Typed::Ignored => return,
+        }
+        cx.notify();
     }
 
     fn monitor_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1327,8 +1588,7 @@ impl Render for Settings {
                                 switch,
                                 |draft| draft.recording.switch = !draft.recording.switch,
                                 cx,
-                            ))
-                            .child(self.folder_row(cx)),
+                            )),
                     ))
                     .child(placed(
                         section(Section::Clips)
@@ -1422,6 +1682,12 @@ impl Render for Settings {
                         section(Section::Excluded)
                             .child(self.exclude_row(cx))
                             .children(excluded),
+                    ))
+                    .child(placed(
+                        section(Section::Storage)
+                            .child(self.folder_row(cx))
+                            .child(self.storage_bar())
+                            .child(self.limit_row(cx)),
                     ))
                     .child(placed(
                         section(Section::System)
@@ -1579,6 +1845,57 @@ fn offered(usual: &[u32], current: u32) -> Vec<u32> {
         all.sort_unstable();
     }
     all
+}
+
+/// The storage limits the list offers: No limit, the usual sizes, and one typed or
+/// written into the file by hand among them. "Custom…" follows them (`list_with`).
+fn limits(current: Option<u32>) -> Vec<Option<u32>> {
+    let sizes = match current {
+        Some(gb) => offered(&STORAGE_LIMITS, gb),
+        None => STORAGE_LIMITS.to_vec(),
+    };
+    std::iter::once(None)
+        .chain(sizes.into_iter().map(Some))
+        .collect()
+}
+
+/// What a key, as the window names it, does in the box a storage limit is typed in,
+/// which holds `text`: digits only, no more than `LIMIT_DIGITS`, never a 0 first.
+fn typed(text: &str, key: &str) -> Typed {
+    match key {
+        "enter" => Typed::Done,
+        "escape" => Typed::Cancel,
+        "backspace" => {
+            let mut text = text.to_owned();
+            text.pop();
+            Typed::Text(text)
+        }
+        digit
+            if digit.len() == 1
+                && digit.chars().all(|c| c.is_ascii_digit())
+                && text.len() < LIMIT_DIGITS
+                && !(text.is_empty() && digit == "0") =>
+        {
+            Typed::Text(format!("{text}{digit}"))
+        }
+        _ => Typed::Ignored,
+    }
+}
+
+/// How much of the storage bar is the clips, and how much the rest of their drive's
+/// files, each from 0 to 1. With a limit the bar is the limit, and the clips alone fill
+/// it, all of it once past it; with none it is the drive. Neither without a drive.
+fn bar_parts(clips: u64, limit: Option<u64>, drive: Option<Drive>) -> (f32, f32) {
+    let part = |of: u64, whole: u64| (of as f64 / whole.max(1) as f64).min(1.) as f32;
+    match (limit, drive) {
+        (Some(limit), _) => (part(clips, limit), 0.),
+        (None, Some(drive)) => {
+            let used = drive.total.saturating_sub(drive.free);
+            let clips = clips.min(used);
+            (part(clips, drive.total), part(used - clips, drive.total))
+        }
+        (None, None) => (0., 0.),
+    }
 }
 
 /// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
@@ -1884,6 +2201,64 @@ mod tests {
         }
         assert_eq!(SECTIONS[0], Section::Capture);
         assert_eq!(Section::System.title(), "System");
+        // Storage comes just before System, which stays last.
+        assert_eq!(SECTIONS[SECTIONS.len() - 2], Section::Storage);
+        assert_eq!(Section::Storage.title(), "Storage");
+    }
+
+    #[test]
+    fn the_storage_limit_offers_no_limit_the_sizes_and_one_set_by_hand() {
+        let sizes = |current| limits(current).into_iter().map(format::storage_limit);
+        assert_eq!(
+            sizes(None).collect::<Vec<_>>(),
+            [
+                "No limit", "50 GB", "100 GB", "250 GB", "500 GB", "1 TB", "2 TB"
+            ]
+        );
+        assert_eq!(limits(Some(500)), limits(None));
+        // A size typed or written by hand is shown in its place, so it can be seen.
+        assert_eq!(
+            sizes(Some(300)).collect::<Vec<_>>(),
+            [
+                "No limit", "50 GB", "100 GB", "250 GB", "300 GB", "500 GB", "1 TB", "2 TB"
+            ]
+        );
+        assert_eq!(limits(Some(5000)).last(), Some(&Some(5000)));
+    }
+
+    #[test]
+    fn a_limit_is_typed_in_digits_and_set_by_enter() {
+        assert_eq!(typed("", "5"), Typed::Text("5".into()));
+        assert_eq!(typed("5", "0"), Typed::Text("50".into()));
+        assert_eq!(typed("50", "backspace"), Typed::Text("5".into()));
+        assert_eq!(typed("", "backspace"), Typed::Text(String::new()));
+        assert_eq!(typed("50", "enter"), Typed::Done);
+        assert_eq!(typed("50", "escape"), Typed::Cancel);
+        // Nothing but digits, never a 0 first, never past six.
+        assert_eq!(typed("", "0"), Typed::Ignored);
+        assert_eq!(typed("5", "a"), Typed::Ignored);
+        assert_eq!(typed("5", "f5"), Typed::Ignored);
+        assert_eq!(typed("5", "."), Typed::Ignored);
+        assert_eq!(typed("999999", "9"), Typed::Ignored);
+        assert_eq!(typed("99999", "9"), Typed::Text("999999".into()));
+    }
+
+    #[test]
+    fn the_storage_bar_is_the_limit_or_else_the_drive() {
+        const GB: u64 = 1_000_000_000;
+        let drive = Some(Drive {
+            total: 1000 * GB,
+            free: 400 * GB,
+        });
+        // Of a limit, the clips alone, full once past it.
+        assert_eq!(bar_parts(100 * GB, Some(500 * GB), drive), (0.2, 0.));
+        assert_eq!(bar_parts(600 * GB, Some(500 * GB), drive), (1., 0.));
+        // Of the drive, the clips and then the rest of what is on it.
+        assert_eq!(bar_parts(100 * GB, None, drive), (0.1, 0.5));
+        assert_eq!(bar_parts(0, None, drive), (0., 0.6));
+        assert_eq!(bar_parts(100 * GB, None, None), (0., 0.));
+        // Clips that count for more than the drive says is used fill no more than that.
+        assert_eq!(bar_parts(900 * GB, None, drive), (0.6, 0.));
     }
 
     #[test]

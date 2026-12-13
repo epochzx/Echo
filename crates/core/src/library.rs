@@ -91,6 +91,70 @@ impl Library {
         clips.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.path.cmp(&b.path)));
         clips
     }
+
+    /// Deletes clips, for good and the oldest first, until every clip and recording left
+    /// takes no more than `limit` bytes, and their pictures with them. Never `kept`, the
+    /// file just saved, even where it alone is past the limit. A file that cannot be
+    /// deleted (open in the viewer's player, being compressed) is passed over for the
+    /// next. Gives what was deleted.
+    pub fn make_room(&self, limit: u64, kept: &Path) -> Vec<ClipFile> {
+        to_fit(self.clips(), limit, kept, |clip| {
+            fs::remove_file(&clip.path).is_ok() && {
+                let _ = fs::remove_file(self.thumbnail_path(&clip.path));
+                true
+            }
+        })
+    }
+}
+
+/// The clips `delete` took, the oldest first, for the rest of `clips` (newest first, as
+/// `Library::clips` gives them) to take no more than `limit` bytes. Never `kept`. One
+/// `delete` could not take still counts, and the next oldest is tried.
+fn to_fit(
+    clips: Vec<ClipFile>,
+    limit: u64,
+    kept: &Path,
+    mut delete: impl FnMut(&ClipFile) -> bool,
+) -> Vec<ClipFile> {
+    let mut taken: u64 = clips.iter().map(|clip| clip.size).sum();
+    let mut deleted = Vec::new();
+    for clip in clips.into_iter().rev() {
+        if taken <= limit {
+            break;
+        }
+        if clip.path != kept && delete(&clip) {
+            taken -= clip.size;
+            deleted.push(clip);
+        }
+    }
+    deleted
+}
+
+/// The drive a folder is on, in bytes: how big it is and how much of it is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drive {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// The drive `folder` is on, asked of the nearest folder up from it that is there: a
+/// clip folder not made yet is on its parent's drive. None where Windows cannot say.
+pub fn drive(folder: &Path) -> Option<Drive> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+
+    let there = folder.ancestors().find(|folder| folder.is_dir())?;
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(there.as_os_str()),
+            Some(&raw mut free),
+            Some(&raw mut total),
+            None,
+        )
+    }
+    .ok()?;
+    Some(Drive { total, free })
 }
 
 /// One clip as the folders describe it.
@@ -376,6 +440,85 @@ mod tests {
         // Its games are the folders, and not the file that lies among them.
         assert_eq!(library.games(), ["Alpha", "Beta Game"]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_oldest_go_until_the_rest_fit() {
+        // Newest first, as the library lists them: 1 GB each, but the newest at 3.
+        let clips: Vec<ClipFile> = (0..6u64)
+            .map(|age| ClipFile {
+                path: PathBuf::from(format!("{age}.mp4")),
+                game: "Alpha".into(),
+                size: if age == 0 { 3 } else { 1 },
+                saved: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 - age),
+            })
+            .collect();
+        let names = |gone: Vec<ClipFile>| -> Vec<String> {
+            gone.iter()
+                .map(|clip| clip.path.display().to_string())
+                .collect()
+        };
+        let newest = Path::new("0.mp4");
+        // 8 in all: down to 5 takes the three oldest.
+        assert_eq!(
+            names(to_fit(clips.clone(), 5, newest, |_| true)),
+            ["5.mp4", "4.mp4", "3.mp4"]
+        );
+        // Within the limit, nothing goes.
+        assert!(to_fit(clips.clone(), 8, newest, |_| true).is_empty());
+        // One that cannot be deleted is passed over for the next.
+        let held = |clip: &ClipFile| clip.path != Path::new("5.mp4");
+        assert_eq!(
+            names(to_fit(clips.clone(), 6, newest, held)),
+            ["4.mp4", "3.mp4"]
+        );
+        // The file just saved stays, even past the limit alone.
+        assert_eq!(names(to_fit(clips.clone(), 1, newest, |_| true)).len(), 5);
+        assert!(
+            !names(to_fit(clips.clone(), 0, Path::new("3.mp4"), |_| true))
+                .contains(&"3.mp4".to_owned())
+        );
+    }
+
+    #[test]
+    fn making_room_deletes_the_oldest_files() {
+        let root = std::env::temp_dir().join(format!("echo-room-test-{}", std::process::id()));
+        let library = Library::new(&root);
+        let folder = library.clips_dir("Alpha");
+        fs::create_dir_all(&folder).unwrap();
+        let now = SystemTime::now();
+        let made: Vec<PathBuf> = (0..4u64)
+            .map(|age| {
+                let clip = folder.join(format!("echo-room-test-{}-{age}.mp4", std::process::id()));
+                fs::write(&clip, [0u8; 10]).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&clip)
+                    .unwrap()
+                    .set_modified(now - std::time::Duration::from_secs(age * 60))
+                    .unwrap();
+                clip
+            })
+            .collect();
+        // A recording still being written is no clip and is never touched.
+        fs::write(unfinished(&folder.join("Writing.mp4")), [0u8; 100]).unwrap();
+        let gone = library.make_room(25, &made[0]);
+        assert_eq!(
+            gone.iter().map(|clip| &clip.path).collect::<Vec<_>>(),
+            [&made[3], &made[2]]
+        );
+        assert!(made[0].exists() && made[1].exists());
+        assert!(!made[2].exists() && !made[3].exists());
+        assert!(unfinished(&folder.join("Writing.mp4")).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_drive_is_found_for_a_folder_not_made_yet() {
+        let here = drive(&std::env::temp_dir()).unwrap();
+        assert!(here.total > 0 && here.free <= here.total);
+        let later = std::env::temp_dir().join("echo-not-made").join("Clips");
+        assert_eq!(drive(&later).map(|drive| drive.total), Some(here.total));
     }
 
     #[test]
