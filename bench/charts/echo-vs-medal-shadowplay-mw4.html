@@ -65,10 +65,10 @@
 
 <script>
   const cards = [
-    { title: 'CPU usage', u: '%', word: 'LOWER', v: [6.5, 16.5, 10.0], d: 1 },
-    { title: 'Memory usage', u: 'MB', word: 'LESS', v: [251, 883, 485], d: 0 },
-    { title: 'GPU usage', u: '%', word: 'LOWER', v: [10.3, 20.7, 18.0], d: 1 },
-    { title: 'VRAM usage', u: 'MB', word: 'LESS', v: [133, 522, 4148], d: 0 },
+    { title: 'CPU usage', u: '%', v: [6.5, 16.5, 10.0], d: 1 },
+    { title: 'Memory usage', u: 'MB', v: [251, 883, 485], d: 0 },
+    { title: 'GPU usage', u: '%', v: [10.3, 20.7, 18.0], d: 1 },
+    { title: 'VRAM usage', u: 'MB', v: [133, 522, 4148], d: 0 },
   ];
   const apps = ['Echo', 'Medal', 'ShadowPlay'];
   const ratio = (a, b) => { const r = a / b; return r >= 10 ? Math.round(r) + '×' : r.toFixed(1) + '×'; };
@@ -86,8 +86,8 @@
         <div class="top">
           <h2>${c.title}</h2>
           <div class="ratios">
-            <div class="ratio"><b>${ratio(c.v[1], c.v[0])}</b><span>${c.word} THAN MEDAL</span></div>
-            <div class="ratio"><b>${ratio(c.v[2], c.v[0])}</b><span>${c.word} THAN SHADOWPLAY</span></div>
+            <div class="ratio"><b>${ratio(c.v[1], c.v[0])}</b><span>VS MEDAL</span></div>
+            <div class="ratio"><b>${ratio(c.v[2], c.v[0])}</b><span>VS SHADOWPLAY</span></div>
           </div>
         </div>
         <div class="bars">${rows}</div>
