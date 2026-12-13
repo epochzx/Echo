@@ -501,6 +501,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_hole_with_square_corners_is_all_of_its_box() {
+        // The full screen bar's.
+        assert_eq!(
+            rounded((0, 1032, 1920, 1080), 0),
+            vec![(0, 1032, 1920, 1080)]
+        );
+    }
+
     /// The clip named by `ECHO_TEST_CLIP`, open at `volume` with no window on screen, and
     /// what the engine reports of it from then on.
     fn opened(volume: f64) -> (PathBuf, Video, mpsc::UnboundedReceiver<Happened>) {

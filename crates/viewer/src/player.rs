@@ -1340,6 +1340,69 @@ impl Player {
         self.drag_to(event.position.x, cx);
     }
 
+    /// The mouse moved over the player: whatever it has hold of follows it. Heard on the
+    /// player and on the full screen bar, which keeps the mouse from what lies under it.
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Windows sends a move with the mouse still when a window's shape changes under
+        // it, as the bar's hole going does: only a move that went somewhere brings the
+        // bar back.
+        if self.full && self.moved.is_none_or(|(at, _)| at != event.position) {
+            let hidden = !self.bar_up();
+            self.moved = Some((event.position, Instant::now()));
+            if hidden {
+                cx.notify();
+            }
+        }
+        let pressed = event.pressed_button == Some(MouseButton::Left);
+        // Each not pressed is let go somewhere the window did not see.
+        if self.sliding {
+            if pressed {
+                self.slide_to(event.position.x, cx);
+            } else {
+                self.stop_sliding(cx);
+            }
+        }
+        if self.holding.is_some() {
+            if pressed {
+                self.drag_to(event.position.x, cx);
+            } else {
+                self.let_go(cx);
+            }
+        }
+        if self.pan_hold.is_some() {
+            if pressed {
+                self.drag_picture(event.position, cx);
+            } else {
+                self.pan_hold = None;
+                cx.notify();
+            }
+        }
+        if self.crop_hold.is_some() {
+            if pressed {
+                self.drag_crop(event.position, cx);
+            } else {
+                self.crop_hold = None;
+                cx.notify();
+            }
+        } else if self.cropping {
+            let over = self.crop_grip_at(event.position);
+            if over != self.crop_over {
+                self.crop_over = over;
+                cx.notify();
+            }
+        }
+    }
+
+    /// The left button let go over the player or the full screen bar: whatever it had
+    /// hold of is let go.
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.stop_sliding(cx);
+        self.let_go(cx);
+        if self.crop_hold.take().is_some() | self.pan_hold.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Whether the full screen bar shows: while the clip stands still or something of it
     /// is held, the mouse is over it, there is a problem to read, or for a while after
     /// the mouse last moved.
@@ -2370,6 +2433,16 @@ impl Player {
                 this.over_bar = *over;
                 cx.notify();
             }))
+            // ⚠️ The bar keeps the mouse from the picture under it, so a click on it plays
+            // nothing twice, and from the player round both: it hears the moves and the
+            // let go the player would.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.mouse_moved(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.mouse_up(cx)),
+            )
             .child(
                 canvas(
                     move |bounds, window, _| {
@@ -3002,12 +3075,18 @@ impl Render for Player {
         if full != self.full {
             self.full = full;
             self.over_bar = false;
+            // Going full screen shows the bar a while, as a move of the mouse does.
+            self.moved = full.then(|| (window.mouse_position(), Instant::now()));
             if let Some(video) = self.video.as_ref().filter(|_| !self.under_box) {
                 video.cut(None);
             }
         }
         // The bar takes the picture's one hole only while no box has it.
         let bar = full && !self.under_box && self.bar_up();
+        // A bar taken away under the mouse never hears it leave.
+        if !bar {
+            self.over_bar = false;
+        }
         if full
             && !bar
             && !self.under_box
@@ -3036,66 +3115,11 @@ impl Render for Player {
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                // Windows sends a move with the mouse still when a window's shape changes
-                // under it, as the bar's hole going does: only a move that went somewhere
-                // brings the bar back.
-                if this.full && this.moved.is_none_or(|(at, _)| at != event.position) {
-                    let hidden = !this.bar_up();
-                    this.moved = Some((event.position, Instant::now()));
-                    if hidden {
-                        cx.notify();
-                    }
-                }
-                if this.sliding {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.slide_to(event.position.x, cx);
-                    } else {
-                        // Let go somewhere the window did not see.
-                        this.stop_sliding(cx);
-                    }
-                }
-                if this.holding.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_to(event.position.x, cx);
-                    } else {
-                        // Let go somewhere the window did not see.
-                        this.let_go(cx);
-                    }
-                }
-                if this.pan_hold.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_picture(event.position, cx);
-                    } else {
-                        // Let go somewhere the window did not see.
-                        this.pan_hold = None;
-                        cx.notify();
-                    }
-                }
-                if this.crop_hold.is_some() {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        this.drag_crop(event.position, cx);
-                    } else {
-                        // Let go somewhere the window did not see.
-                        this.crop_hold = None;
-                        cx.notify();
-                    }
-                } else if this.cropping {
-                    let over = this.crop_grip_at(event.position);
-                    if over != this.crop_over {
-                        this.crop_over = over;
-                        cx.notify();
-                    }
-                }
+                this.mouse_moved(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.stop_sliding(cx);
-                    this.let_go(cx);
-                    if this.crop_hold.take().is_some() | this.pan_hold.take().is_some() {
-                        cx.notify();
-                    }
-                }),
+                cx.listener(|this, _, _, cx| this.mouse_up(cx)),
             )
             // Full screen, only the picture, and the bar over its foot.
             .when(!full, |player| player.child(self.header(cx)))
