@@ -2,7 +2,7 @@
 
 A lightweight game clipper for Windows. Echo keeps the last 30 seconds of the game you're
 playing, saves them as a clip when you press a key, and gives you a fast place to watch,
-trim and share them. It runs quietly in the background and costs a fraction of what the
+trim and compress them. It runs quietly in the background and costs a fraction of what the
 big clippers do.
 
 ![Echo vs Medal and ShadowPlay while clipping Call of Duty: Modern Warfare 4](bench/charts/echo-vs-medal-shadowplay-mw4.png)
@@ -46,12 +46,19 @@ big clippers do.
 
 ## Lightweight, measured
 
-The chart above is five minutes of each app buffering Call of Duty: Modern Warfare 4 at the
-same settings (1440p, 60 fps, 50 Mbps, 30 second clips, PC and microphone audio), sampled
-once a second by the benchmark in [`bench/`](bench/). It reads only Windows' performance
-counters and never touches the game. CPU is the share of one core, memory is the
-private working set, GPU is the load each app puts on the graphics card, and VRAM is the
-graphics memory each app holds. All are averages over the run.
+The chart above is each app alone, buffering Call of Duty: Modern Warfare 4 for five
+minutes, one after another, at 1440p, 60 fps, 50 Mbps, 30 second clips, with PC and
+microphone audio. The benchmark in [`bench/`](bench/) samples once a second from Windows'
+performance counters and never touches the game. Each figure is the whole app's mean over
+its run: CPU as a share of one core, memory as the private working set, GPU as the video
+encoder's load, and VRAM as dedicated graphics memory.
+
+Not everything is equal between them:
+- ShadowPlay records H.264 at these settings where Echo and Medal record H.265.
+- ShadowPlay keeps its buffer on disk, writing about 6 MB/s the whole time.
+- ShadowPlay's VRAM includes the NVIDIA overlay, whose memory climbs whether Instant Replay
+  is on or not, so read that bar loosely.
+- Each run was a different match.
 
 The recorder is the only part running while you play. The viewer is a separate program
 that costs nothing until you open it.
@@ -81,14 +88,12 @@ stay where they are.
 
 ## Privacy and anti-cheat
 
-- **Nothing is sent anywhere.** Echo has no account, no telemetry and no cloud. Your clips
-  never leave your PC unless you share them.
+- **Your clips never leave your PC.** Echo has no account, no telemetry and no cloud.
 - Only the viewer goes online, for two things: art of your games from
-  [SteamGridDB](https://www.steamgriddb.com/), and checking this repository for a new
-  version. The recorder never connects to anything.
+  [SteamGridDB](https://www.steamgriddb.com/), which is sent the game's name, and checking
+  this repository for a new version. The recorder never connects to anything.
 - **Echo never touches a game.** It doesn't inject into, hook or read the memory of any
-  game, and sees the screen only through Windows' own capture interface. It is
-  safe alongside kernel anti-cheat.
+  game, and sees the screen only through Windows' own capture interface.
 
 ## Requirements
 
@@ -108,7 +113,7 @@ cargo test --workspace
 ```
 
 The ordinary build is optimised; run `echo-viewer.exe` and it starts the recorder for you.
-Compress and Save audio need `ffmpeg.exe` beside the viewer or on your `PATH`.
+Compress, Crop and Save audio need `ffmpeg.exe` beside the viewer or on your `PATH`.
 
 For art of games, put a [SteamGridDB API key](https://www.steamgriddb.com/profile/preferences/api)
 in `%APPDATA%\Echo\steamgriddb.key`. A build bakes in the key file of whoever builds it, so
@@ -129,7 +134,7 @@ Releases are built, packed and published by GitHub Actions from a version tag
 ## Credits
 
 - [FFmpeg](https://ffmpeg.org/), the GPL build by [gyan.dev](https://www.gyan.dev/ffmpeg/builds/),
-  ships beside the viewer for Compress and Save audio. Its licence and where its source is
+  ships beside the viewer for Compress, Crop and Save audio. Its licence and where its source is
   come with it.
 - [Velopack](https://velopack.io/) installs and updates Echo.
 - [GPUI](https://www.gpui.rs/) draws the viewer.
