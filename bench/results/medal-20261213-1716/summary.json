@@ -1,0 +1,608 @@
+{
+  "label": "medal",
+  "started": "2026-12-13T17:16:33",
+  "ended": "2026-12-13T17:21:38",
+  "seconds": 300.0,
+  "samples": 300,
+  "failed_reads": 0,
+  "counters_unavailable": [],
+  "machine": {
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_processors": 16,
+    "ram_gb": 31.9,
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "gpu_driver": "32.0.16.2147",
+    "os": "Microsoft Windows 11 Pro 10.0.26300"
+  },
+  "conditions": {
+    "overlay": "off",
+    "game": "cod",
+    "fps": "60 VFR",
+    "encoder": "GPU, H265, NVIDIA GeForce RTX 5070 Ti",
+    "data and cache, MB": 1357.0,
+    "recorder version": "2650.4361.1",
+    "clip length, s": "30",
+    "resolution": "QHD",
+    "state (intended)": "buffering in the background",
+    "program files, MB": 1942.0,
+    "audio": "allPcAudio, mic on",
+    "app version": "2650.738.1",
+    "bitrate": "50M"
+  },
+  "measured": {
+    "paths": [
+      "*\\AppData\\Local\\Medal\\*"
+    ],
+    "names": [],
+    "excluded": [],
+    "ui": "^Medal$"
+  },
+  "cpu_check": {
+    "processes_checked": 11,
+    "cpu_seconds": 51.1,
+    "wall_seconds": 301.0,
+    "cpu_core_pct_from_os": 16.98,
+    "cpu_core_pct_from_samples": 16.45
+  },
+  "stats": {
+    "ui_procs": {
+      "mean": 6.0,
+      "median": 6.0,
+      "p95": 6.0,
+      "max": 6.0,
+      "min": 6.0,
+      "n": 300
+    },
+    "ui_cpu_core_pct": {
+      "mean": 0.41,
+      "median": 0.0,
+      "p95": 1.58,
+      "max": 29.49,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_private_mb": {
+      "mean": 622.89,
+      "median": 622.0,
+      "p95": 636.7,
+      "max": 641.7,
+      "min": 616.4,
+      "n": 300
+    },
+    "ui_ws_mb": {
+      "mean": 873.46,
+      "median": 877.3,
+      "p95": 895.3,
+      "max": 900.5,
+      "min": 848.4,
+      "n": 300
+    },
+    "ui_ws_private_mb": {
+      "mean": 372.81,
+      "median": 372.4,
+      "p95": 386.7,
+      "max": 391.9,
+      "min": 364.9,
+      "n": 300
+    },
+    "ui_threads": {
+      "mean": 184.57,
+      "median": 185.0,
+      "p95": 185.0,
+      "max": 186.0,
+      "min": 181.0,
+      "n": 300
+    },
+    "ui_handles": {
+      "mean": 4046.16,
+      "median": 4059.0,
+      "p95": 4075.0,
+      "max": 4081.0,
+      "min": 3991.0,
+      "n": 300
+    },
+    "ui_io_read_kbs": {
+      "mean": 164.58,
+      "median": 0.0,
+      "p95": 4.2,
+      "max": 46114.8,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_io_write_kbs": {
+      "mean": 29.53,
+      "median": 0.0,
+      "p95": 82.2,
+      "max": 3018.6,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_3d_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_videoencode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_dedicated_mb": {
+      "mean": 164.76,
+      "median": 164.5,
+      "p95": 166.4,
+      "max": 166.4,
+      "min": 164.5,
+      "n": 300
+    },
+    "ui_gpu_shared_mb": {
+      "mean": 12.9,
+      "median": 17.1,
+      "p95": 17.7,
+      "max": 17.7,
+      "min": 6.8,
+      "n": 300
+    },
+    "recorder_procs": {
+      "mean": 4.9,
+      "median": 5.0,
+      "p95": 5.0,
+      "max": 5.0,
+      "min": 3.0,
+      "n": 300
+    },
+    "recorder_cpu_core_pct": {
+      "mean": 16.04,
+      "median": 15.56,
+      "p95": 26.34,
+      "max": 91.64,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_private_mb": {
+      "mean": 999.75,
+      "median": 1000.5,
+      "p95": 1008.8,
+      "max": 1008.8,
+      "min": 941.1,
+      "n": 300
+    },
+    "recorder_ws_mb": {
+      "mean": 692.71,
+      "median": 695.0,
+      "p95": 700.5,
+      "max": 700.6,
+      "min": 620.9,
+      "n": 300
+    },
+    "recorder_ws_private_mb": {
+      "mean": 509.78,
+      "median": 511.4,
+      "p95": 516.9,
+      "max": 517.0,
+      "min": 451.5,
+      "n": 300
+    },
+    "recorder_threads": {
+      "mean": 148.6,
+      "median": 149.0,
+      "p95": 151.0,
+      "max": 152.0,
+      "min": 139.0,
+      "n": 300
+    },
+    "recorder_handles": {
+      "mean": 2794.93,
+      "median": 2803.0,
+      "p95": 2820.0,
+      "max": 2856.0,
+      "min": 2614.0,
+      "n": 300
+    },
+    "recorder_io_read_kbs": {
+      "mean": 611.21,
+      "median": 0.0,
+      "p95": 0.2,
+      "max": 183347.5,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_io_write_kbs": {
+      "mean": 1222.56,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 366758.4,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_gpu_3d_pct": {
+      "mean": 1.58,
+      "median": 1.58,
+      "p95": 1.65,
+      "max": 2.93,
+      "min": 0.91,
+      "n": 300
+    },
+    "recorder_gpu_videoencode_pct": {
+      "mean": 20.71,
+      "median": 20.65,
+      "p95": 21.51,
+      "max": 31.36,
+      "min": 11.85,
+      "n": 300
+    },
+    "recorder_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_gpu_dedicated_mb": {
+      "mean": 356.8,
+      "median": 356.8,
+      "p95": 356.8,
+      "max": 356.8,
+      "min": 356.8,
+      "n": 300
+    },
+    "recorder_gpu_shared_mb": {
+      "mean": 59.4,
+      "median": 59.5,
+      "p95": 59.6,
+      "max": 59.6,
+      "min": 58.9,
+      "n": 300
+    },
+    "all_procs": {
+      "mean": 10.9,
+      "median": 11.0,
+      "p95": 11.0,
+      "max": 11.0,
+      "min": 9.0,
+      "n": 300
+    },
+    "all_cpu_core_pct": {
+      "mean": 16.45,
+      "median": 15.72,
+      "p95": 26.43,
+      "max": 91.64,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_private_mb": {
+      "mean": 1622.63,
+      "median": 1623.2,
+      "p95": 1630.6,
+      "max": 1632.4,
+      "min": 1582.6,
+      "n": 300
+    },
+    "all_ws_mb": {
+      "mean": 1566.17,
+      "median": 1572.8,
+      "p95": 1579.0,
+      "max": 1580.6,
+      "min": 1521.3,
+      "n": 300
+    },
+    "all_ws_private_mb": {
+      "mean": 882.59,
+      "median": 884.2,
+      "p95": 890.3,
+      "max": 891.9,
+      "min": 843.3,
+      "n": 300
+    },
+    "all_threads": {
+      "mean": 333.17,
+      "median": 334.0,
+      "p95": 336.0,
+      "max": 337.0,
+      "min": 320.0,
+      "n": 300
+    },
+    "all_handles": {
+      "mean": 6841.09,
+      "median": 6856.0,
+      "p95": 6882.0,
+      "max": 6895.0,
+      "min": 6687.0,
+      "n": 300
+    },
+    "all_io_read_kbs": {
+      "mean": 775.79,
+      "median": 0.0,
+      "p95": 4.2,
+      "max": 229462.3,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_io_write_kbs": {
+      "mean": 1252.1,
+      "median": 0.0,
+      "p95": 82.2,
+      "max": 367041.4,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_gpu_3d_pct": {
+      "mean": 1.58,
+      "median": 1.58,
+      "p95": 1.65,
+      "max": 2.93,
+      "min": 0.91,
+      "n": 300
+    },
+    "all_gpu_videoencode_pct": {
+      "mean": 20.71,
+      "median": 20.65,
+      "p95": 21.51,
+      "max": 31.36,
+      "min": 11.85,
+      "n": 300
+    },
+    "all_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_gpu_dedicated_mb": {
+      "mean": 521.6,
+      "median": 521.4,
+      "p95": 523.2,
+      "max": 523.2,
+      "min": 521.3,
+      "n": 300
+    },
+    "all_gpu_shared_mb": {
+      "mean": 72.36,
+      "median": 76.6,
+      "p95": 77.4,
+      "max": 77.4,
+      "min": 65.8,
+      "n": 300
+    },
+    "ctx_cod_cpu_core_pct": null,
+    "ctx_cod_private_mb": null,
+    "ctx_cod_gpu_3d_pct": null,
+    "sys_cpu_utility_pct": {
+      "mean": 57.78,
+      "median": 53.01,
+      "p95": 75.74,
+      "max": 114.15,
+      "min": 49.51,
+      "n": 300
+    },
+    "sys_cpu_time_pct": {
+      "mean": 41.93,
+      "median": 40.04,
+      "p95": 55.91,
+      "max": 89.55,
+      "min": 23.54,
+      "n": 298
+    },
+    "sys_gpu_3d_pct": {
+      "mean": 96.07,
+      "median": 96.37,
+      "p95": 97.81,
+      "max": 137.97,
+      "min": 18.38,
+      "n": 300
+    },
+    "sys_gpu_videoencode_pct": {
+      "mean": 10.59,
+      "median": 10.43,
+      "p95": 11.21,
+      "max": 15.98,
+      "min": 9.57,
+      "n": 300
+    },
+    "sampler_cpu_core_pct": {
+      "mean": 9.65,
+      "median": 3.11,
+      "p95": 72.63,
+      "max": 147.58,
+      "min": 0.0,
+      "n": 300
+    }
+  },
+  "processes": [
+    {
+      "name": "MedalEncoder",
+      "pid": 30860,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 15.99,
+      "cpu_core_pct_max": 91.64,
+      "private_mb_mean": 925.9,
+      "ws_private_mb_mean": 491.4,
+      "gpu_dedicated_mb_mean": 356.8,
+      "gpu_videoencode_pct_mean": 20.71,
+      "gpu_3d_pct_mean": 1.58
+    },
+    {
+      "name": "Medal",
+      "pid": 34224,
+      "role": "main",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.17,
+      "cpu_core_pct_max": 6.19,
+      "private_mb_mean": 184.7,
+      "ws_private_mb_mean": 133.4,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "Medal",
+      "pid": 23680,
+      "role": "renderer",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.12,
+      "cpu_core_pct_max": 29.49,
+      "private_mb_mean": 142.8,
+      "ws_private_mb_mean": 127.3,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "Medal",
+      "pid": 19996,
+      "role": "gpu-process",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.09,
+      "cpu_core_pct_max": 5.98,
+      "private_mb_mean": 250.9,
+      "ws_private_mb_mean": 81.4,
+      "gpu_dedicated_mb_mean": 164.8,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "MedalSteamUtils",
+      "pid": 26832,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.05,
+      "cpu_core_pct_max": 1.58,
+      "private_mb_mean": 69.8,
+      "ws_private_mb_mean": 15.7,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "Medal",
+      "pid": 15144,
+      "role": "utility (NetworkService)",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.03,
+      "cpu_core_pct_max": 1.58,
+      "private_mb_mean": 24.9,
+      "ws_private_mb_mean": 20.0,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "crashpad_handler",
+      "pid": 8612,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 1.6,
+      "ws_private_mb_mean": 1.1,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "conhost",
+      "pid": 25432,
+      "role": "main",
+      "group": "recorder",
+      "samples": 285,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 1.2,
+      "ws_private_mb_mean": 0.8,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "Medal",
+      "pid": 34704,
+      "role": "utility (AudioService)",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 10.3,
+      "ws_private_mb_mean": 5.9,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "Medal",
+      "pid": 9812,
+      "role": "crashpad-handler",
+      "group": "ui",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 9.3,
+      "ws_private_mb_mean": 4.8,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "conhost",
+      "pid": 17272,
+      "role": "main",
+      "group": "recorder",
+      "samples": 285,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 1.2,
+      "ws_private_mb_mean": 0.8,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    }
+  ]
+}

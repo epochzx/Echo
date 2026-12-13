@@ -1,0 +1,634 @@
+{
+  "label": "shadowplay-on-mw4",
+  "started": "2026-12-13T17:32:39",
+  "ended": "2026-12-13T17:37:43",
+  "seconds": 300.0,
+  "samples": 300,
+  "failed_reads": 0,
+  "counters_unavailable": [],
+  "machine": {
+    "cpu": "AMD Ryzen 7 5700X 8-Core Processor",
+    "logical_processors": 16,
+    "ram_gb": 31.9,
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "gpu_driver": "32.0.16.2147",
+    "os": "Microsoft Windows 11 Pro 10.0.26300"
+  },
+  "conditions": {},
+  "measured": {
+    "paths": [
+      "*\\NVIDIA Corporation\\*"
+    ],
+    "names": [
+      "^nvcontainer$",
+      "^NVDisplay\\.Container$"
+    ],
+    "excluded": [
+      "*\\NVIDIA Broadcast\\*"
+    ],
+    "ui": ""
+  },
+  "cpu_check": {
+    "processes_checked": 8,
+    "cpu_seconds": 25.5,
+    "wall_seconds": 301.0,
+    "cpu_core_pct_from_os": 8.48,
+    "cpu_core_pct_from_samples": 9.97
+  },
+  "stats": {
+    "ui_procs": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_cpu_core_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_private_mb": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_ws_mb": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_ws_private_mb": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_threads": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_handles": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_io_read_kbs": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_io_write_kbs": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_3d_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_videoencode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_dedicated_mb": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "ui_gpu_shared_mb": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_procs": {
+      "mean": 11.95,
+      "median": 12.0,
+      "p95": 12.0,
+      "max": 12.0,
+      "min": 11.0,
+      "n": 300
+    },
+    "recorder_cpu_core_pct": {
+      "mean": 9.97,
+      "median": 7.84,
+      "p95": 18.89,
+      "max": 90.92,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_private_mb": {
+      "mean": 1226.64,
+      "median": 1212.8,
+      "p95": 1242.4,
+      "max": 1471.5,
+      "min": 1212.5,
+      "n": 300
+    },
+    "recorder_ws_mb": {
+      "mean": 1043.47,
+      "median": 1092.2,
+      "p95": 1093.6,
+      "max": 1096.3,
+      "min": 975.5,
+      "n": 300
+    },
+    "recorder_ws_private_mb": {
+      "mean": 485.34,
+      "median": 533.4,
+      "p95": 534.2,
+      "max": 551.1,
+      "min": 416.7,
+      "n": 300
+    },
+    "recorder_threads": {
+      "mean": 485.11,
+      "median": 486.0,
+      "p95": 491.0,
+      "max": 491.0,
+      "min": 476.0,
+      "n": 300
+    },
+    "recorder_handles": {
+      "mean": 9522.18,
+      "median": 9534.0,
+      "p95": 9557.0,
+      "max": 9568.0,
+      "min": 9204.0,
+      "n": 300
+    },
+    "recorder_io_read_kbs": {
+      "mean": 709.04,
+      "median": 0.0,
+      "p95": 11.3,
+      "max": 207188.3,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_io_write_kbs": {
+      "mean": 7300.56,
+      "median": 6215.9,
+      "p95": 11019.7,
+      "max": 215661.7,
+      "min": 2892.3,
+      "n": 300
+    },
+    "recorder_gpu_3d_pct": {
+      "mean": 0.66,
+      "median": 0.65,
+      "p95": 0.77,
+      "max": 1.52,
+      "min": 0.49,
+      "n": 300
+    },
+    "recorder_gpu_videoencode_pct": {
+      "mean": 17.95,
+      "median": 17.7,
+      "p95": 19.85,
+      "max": 31.07,
+      "min": 8.45,
+      "n": 300
+    },
+    "recorder_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.02,
+      "min": 0.0,
+      "n": 300
+    },
+    "recorder_gpu_dedicated_mb": {
+      "mean": 4148.45,
+      "median": 3908.9,
+      "p95": 4882.2,
+      "max": 4897.2,
+      "min": 3878.8,
+      "n": 300
+    },
+    "recorder_gpu_shared_mb": {
+      "mean": 39.31,
+      "median": 45.3,
+      "p95": 45.8,
+      "max": 46.2,
+      "min": 22.6,
+      "n": 300
+    },
+    "all_procs": {
+      "mean": 11.95,
+      "median": 12.0,
+      "p95": 12.0,
+      "max": 12.0,
+      "min": 11.0,
+      "n": 300
+    },
+    "all_cpu_core_pct": {
+      "mean": 9.97,
+      "median": 7.84,
+      "p95": 18.89,
+      "max": 90.92,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_private_mb": {
+      "mean": 1226.64,
+      "median": 1212.8,
+      "p95": 1242.4,
+      "max": 1471.5,
+      "min": 1212.5,
+      "n": 300
+    },
+    "all_ws_mb": {
+      "mean": 1043.47,
+      "median": 1092.2,
+      "p95": 1093.6,
+      "max": 1096.3,
+      "min": 975.5,
+      "n": 300
+    },
+    "all_ws_private_mb": {
+      "mean": 485.34,
+      "median": 533.4,
+      "p95": 534.2,
+      "max": 551.1,
+      "min": 416.7,
+      "n": 300
+    },
+    "all_threads": {
+      "mean": 485.11,
+      "median": 486.0,
+      "p95": 491.0,
+      "max": 491.0,
+      "min": 476.0,
+      "n": 300
+    },
+    "all_handles": {
+      "mean": 9522.18,
+      "median": 9534.0,
+      "p95": 9557.0,
+      "max": 9568.0,
+      "min": 9204.0,
+      "n": 300
+    },
+    "all_io_read_kbs": {
+      "mean": 709.04,
+      "median": 0.0,
+      "p95": 11.3,
+      "max": 207188.3,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_io_write_kbs": {
+      "mean": 7300.56,
+      "median": 6215.9,
+      "p95": 11019.7,
+      "max": 215661.7,
+      "min": 2892.3,
+      "n": 300
+    },
+    "all_gpu_3d_pct": {
+      "mean": 0.66,
+      "median": 0.65,
+      "p95": 0.77,
+      "max": 1.52,
+      "min": 0.49,
+      "n": 300
+    },
+    "all_gpu_videoencode_pct": {
+      "mean": 17.95,
+      "median": 17.7,
+      "p95": 19.85,
+      "max": 31.07,
+      "min": 8.45,
+      "n": 300
+    },
+    "all_gpu_videodecode_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_gpu_copy_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.02,
+      "min": 0.0,
+      "n": 300
+    },
+    "all_gpu_dedicated_mb": {
+      "mean": 4148.45,
+      "median": 3908.9,
+      "p95": 4882.2,
+      "max": 4897.2,
+      "min": 3878.8,
+      "n": 300
+    },
+    "all_gpu_shared_mb": {
+      "mean": 39.31,
+      "median": 45.3,
+      "p95": 45.8,
+      "max": 46.2,
+      "min": 22.6,
+      "n": 300
+    },
+    "ctx_cod_cpu_core_pct": {
+      "mean": 2.27,
+      "median": 1.59,
+      "p95": 5.23,
+      "max": 5.23,
+      "min": 0.0,
+      "n": 3
+    },
+    "ctx_cod_private_mb": {
+      "mean": 353.1,
+      "median": 353.1,
+      "p95": 353.1,
+      "max": 353.1,
+      "min": 353.1,
+      "n": 3
+    },
+    "ctx_cod_gpu_3d_pct": {
+      "mean": 0.0,
+      "median": 0.0,
+      "p95": 0.0,
+      "max": 0.0,
+      "min": 0.0,
+      "n": 3
+    },
+    "sys_cpu_utility_pct": {
+      "mean": 59.65,
+      "median": 56.83,
+      "p95": 79.14,
+      "max": 113.64,
+      "min": 46.06,
+      "n": 300
+    },
+    "sys_cpu_time_pct": {
+      "mean": 43.06,
+      "median": 40.95,
+      "p95": 57.05,
+      "max": 94.32,
+      "min": 9.39,
+      "n": 300
+    },
+    "sys_gpu_3d_pct": {
+      "mean": 94.56,
+      "median": 96.77,
+      "p95": 98.25,
+      "max": 136.89,
+      "min": 7.06,
+      "n": 300
+    },
+    "sys_gpu_videoencode_pct": {
+      "mean": 9.16,
+      "median": 8.97,
+      "p95": 10.0,
+      "max": 20.73,
+      "min": 6.88,
+      "n": 300
+    },
+    "sampler_cpu_core_pct": {
+      "mean": 10.65,
+      "median": 3.14,
+      "p95": 86.38,
+      "max": 146.98,
+      "min": 0.0,
+      "n": 300
+    }
+  },
+  "processes": [
+    {
+      "name": "nvcontainer",
+      "pid": 26736,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 7.97,
+      "cpu_core_pct_max": 90.92,
+      "private_mb_mean": 419.6,
+      "ws_private_mb_mean": 87.2,
+      "gpu_dedicated_mb_mean": 228.8,
+      "gpu_videoencode_pct_mean": 17.95,
+      "gpu_3d_pct_mean": 0.66
+    },
+    {
+      "name": "nvcontainer",
+      "pid": 10836,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.72,
+      "cpu_core_pct_max": 71.33,
+      "private_mb_mean": 87.8,
+      "ws_private_mb_mean": 64.4,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVDisplay.Container",
+      "pid": 3088,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.42,
+      "cpu_core_pct_max": 36.49,
+      "private_mb_mean": 40.8,
+      "ws_private_mb_mean": 8.9,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVIDIA Overlay",
+      "pid": 22092,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.28,
+      "cpu_core_pct_max": 17.28,
+      "private_mb_mean": 176.8,
+      "ws_private_mb_mean": 90.7,
+      "gpu_dedicated_mb_mean": 3795.8,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVIDIA Overlay",
+      "pid": 20284,
+      "role": "gpu-process",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.19,
+      "cpu_core_pct_max": 12.57,
+      "private_mb_mean": 187.8,
+      "ws_private_mb_mean": 59.9,
+      "gpu_dedicated_mb_mean": 123.9,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "nvcontainer",
+      "pid": 10792,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.17,
+      "cpu_core_pct_max": 4.96,
+      "private_mb_mean": 26.2,
+      "ws_private_mb_mean": 9.4,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVIDIA Overlay",
+      "pid": 31824,
+      "role": "renderer",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.11,
+      "cpu_core_pct_max": 14.14,
+      "private_mb_mean": 83.9,
+      "ws_private_mb_mean": 70.6,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVDisplay.Container",
+      "pid": 6908,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.05,
+      "cpu_core_pct_max": 4.87,
+      "private_mb_mean": 163.4,
+      "ws_private_mb_mean": 72.0,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "nvcontainer",
+      "pid": 4584,
+      "role": "main",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.04,
+      "cpu_core_pct_max": 1.6,
+      "private_mb_mean": 16.0,
+      "ws_private_mb_mean": 8.6,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVIDIA Overlay",
+      "pid": 32656,
+      "role": "utility (NetworkService)",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.01,
+      "cpu_core_pct_max": 1.57,
+      "private_mb_mean": 11.3,
+      "ws_private_mb_mean": 6.2,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "NVIDIA Overlay",
+      "pid": 8028,
+      "role": "utility (StorageService)",
+      "group": "recorder",
+      "samples": 300,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 9.1,
+      "ws_private_mb_mean": 4.3,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    },
+    {
+      "name": "nvsphelper64",
+      "pid": 32268,
+      "role": "main",
+      "group": "recorder",
+      "samples": 285,
+      "cpu_core_pct_mean": 0.0,
+      "cpu_core_pct_max": 0.0,
+      "private_mb_mean": 3.9,
+      "ws_private_mb_mean": 3.2,
+      "gpu_dedicated_mb_mean": 0.0,
+      "gpu_videoencode_pct_mean": 0.0,
+      "gpu_3d_pct_mean": 0.0
+    }
+  ]
+}
