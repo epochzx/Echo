@@ -16,7 +16,7 @@ use gpui::{
 };
 
 use crate::player::{self, MICROPHONE, Player, SPEAKER, discord_logo};
-use crate::widgets::{button, checkbox, icon_by_words};
+use crate::widgets::{button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
 /// How wide the box is.
@@ -243,20 +243,20 @@ impl SavingAudio {
             }))
             .child(
                 buttons()
-                    .child(
+                    .child(if saving {
+                        button_off("cancel", "Cancel", false)
+                    } else {
                         button("cancel", "Cancel", false)
-                            .when(!saving, |cancel| {
-                                cancel.on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            })
-                            .when(saving, |cancel| cancel.opacity(0.4)),
-                    )
-                    .child(
-                        button("save", if saving { "Saving\u{2026}" } else { "Save" }, true)
-                            .when(can_save && !saving, |save| {
-                                save.on_click(cx.listener(|this, _, _, cx| this.save(cx)))
-                            })
-                            .when(!can_save || saving, |save| save.opacity(0.4)),
-                    ),
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                    })
+                    .child(if saving {
+                        button_off("save", "Saving\u{2026}", true)
+                    } else if can_save {
+                        button("save", "Save", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx)))
+                    } else {
+                        button_off("save", "Save", true)
+                    }),
             )
     }
 

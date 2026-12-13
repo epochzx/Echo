@@ -308,6 +308,7 @@ impl Viewer {
             return;
         }
         self.checking = true;
+        self.up_to_date = false;
         self.problem = None;
         self.tell_updates(cx);
         cx.notify();
