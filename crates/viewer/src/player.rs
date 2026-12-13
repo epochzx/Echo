@@ -1626,12 +1626,7 @@ impl Player {
             .items_center()
             .justify_center()
             .rounded_md()
-            .when(self.cropping, |button| {
-                button.bg(theme::accent()).text_color(theme::text())
-            })
-            .when(!self.cropping && asked, |button| {
-                button.text_color(theme::accent())
-            })
+            .when(self.cropping, |button| button.bg(theme::accent()))
             .when(!offered, |button| button.opacity(0.4))
             .when(offered, |button| {
                 button
@@ -1647,7 +1642,11 @@ impl Player {
                         }
                     }))
             })
-            .child(crop_icon())
+            .child(crop_icon(if !self.cropping && asked {
+                theme::accent()
+            } else {
+                theme::text()
+            }))
     }
 
     /// Beside the crop's button while a crop is asked for or the crop is open: the size
@@ -2712,8 +2711,8 @@ fn full_screen_button(full: bool) -> impl IntoElement {
 
 /// Windows' crop icon drawn in the full screen button's lines, which sits beside it: the
 /// font's, made big enough to match, has thicker lines than the icons round it. Two
-/// angles, each running on past the square they make.
-fn crop_icon() -> impl IntoElement {
+/// angles, each running on past the square they make, in `colour`.
+fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     let (side, arm, thick) = CROP_ICON;
     let line = |left: f32, top: f32, wide: f32, high: f32| {
         div()
@@ -2722,7 +2721,7 @@ fn crop_icon() -> impl IntoElement {
             .top(px(top))
             .w(px(wide))
             .h(px(high))
-            .bg(theme::text())
+            .bg(colour)
     };
     let far = side - arm;
     div()
