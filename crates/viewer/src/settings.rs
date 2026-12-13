@@ -1847,7 +1847,8 @@ impl Render for Settings {
                             ))
                             .child(self.updates_row(cx)),
                     ))
-                    // The page's foot: which version of Echo this is, and the air under it.
+                    // The page's foot: which version of Echo this is, a link to every
+                    // version's notes, and the air under it.
                     .child(
                         div()
                             .mx_auto()
@@ -1856,9 +1857,20 @@ impl Render for Settings {
                             .px_6()
                             .pt_4()
                             .pb_6()
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .text_xs()
                             .text_color(theme::faint())
-                            .child(version()),
+                            .child(version())
+                            .child(
+                                div()
+                                    .id("release-notes")
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme::text()))
+                                    .on_click(|_, _, cx| cx.open_url(RELEASE_NOTES))
+                                    .child("Release notes \u{2197}"),
+                            ),
                     ),
             )
             // After the scrolling box, so it is laid out by the time this looks.
@@ -2169,6 +2181,9 @@ const UPDATES_OFF: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " until you choose to update"
 );
+
+/// Where the page's foot sends the browser for every version's notes.
+const RELEASE_NOTES: &str = "https://github.com/epochzx/Echo/releases";
 
 /// Which version of Echo this is, as the page's foot says it.
 fn version() -> String {
