@@ -1,6 +1,7 @@
 target/
 
-# Instructions for AI coding agents: kept on this PC, never in the repository.
+# Instructions and notes for AI coding agents: kept on this PC, never in the repository.
+docs/
 AGENTS.md
 CLAUDE.md
 GEMINI.md
