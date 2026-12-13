@@ -3009,27 +3009,27 @@ fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement 
 /// Windows' crop icon drawn in the full screen button's lines, which sits beside it: the
 /// font's, made big enough to match, has thicker lines than the icons round it. Two
 /// angles, each running on past the square they make, in `colour`.
+///
+/// ⚠️ Each angle is one box with two of its borders drawn, as the corners are. Drawn as
+/// two boxes, each was put on whole pixels apart from the other, and at 1.5 px one ran a
+/// pixel past the corner they met at.
 fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     let (side, arm, thick) = CROP_ICON;
-    let line = |left: f32, top: f32, wide: f32, high: f32| {
+    let angle = |left: f32, top: f32| {
         div()
             .absolute()
             .left(px(left))
             .top(px(top))
-            .w(px(wide))
-            .h(px(high))
-            .bg(colour)
+            .size(px(side - arm))
+            .border_color(colour)
     };
-    let far = side - arm;
     div()
         .relative()
         .size(px(side))
         // Down the left from above the square, then along its foot and on past it.
-        .child(line(arm, 0., thick, far))
-        .child(line(arm, far - thick, far, thick))
+        .child(angle(arm, 0.).border_l(px(thick)).border_b(px(thick)))
         // Along the top from left of the square, then down its right and on below it.
-        .child(line(0., arm, far, thick))
-        .child(line(far - thick, arm, thick, far))
+        .child(angle(0., arm).border_t(px(thick)).border_r(px(thick)))
 }
 
 /// Four corners of a square, drawn: Windows' icon font has none without a box round them.
