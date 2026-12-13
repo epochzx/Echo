@@ -1050,8 +1050,8 @@ impl Settings {
                             .items_center()
                             .gap_4()
                             .child(key(theme::accent(), "Echo clips"))
-                            .child(key(theme::faint(), "Others"))
-                            .child(key(theme::hover(), "Free")),
+                            .child(key(theme::faint(), "Other"))
+                            .child(key(theme::free_key(), "Free")),
                     )
                     .child(div().children(free)),
             )

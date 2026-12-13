@@ -20,6 +20,12 @@ pub fn hover() -> Rgba {
     rgb(0x2a2d36)
 }
 
+/// The storage bar's key dot for the free part. A step brighter than the track it
+/// stands for (`hover`): a dot that small in the track's own colour looks darker.
+pub fn free_key() -> Rgba {
+    rgb(0x3b3e4a)
+}
+
 pub fn border() -> Rgba {
     rgb(0x282a32)
 }
