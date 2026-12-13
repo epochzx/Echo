@@ -1,8 +1,8 @@
 //! The box that saves some of a clip's sounds as an audio file of their own: a tick for
 //! each sound the clip holds apart, then Windows' own Save As. The sounds ticked are saved
-//! together, as one file: the clip's track that holds just those, copied as it is
-//! (`trim::save_sound`). It lies over the clips or the player, and the window's root owns
-//! it, as it does the box that compresses.
+//! together, as one file: the clip's track that holds just those, copied as it is, or the
+//! tracks of each alone mixed with ffmpeg (`trim::save_sounds`). It lies over the clips or
+//! the player, and the window's root owns it, as it does the box that compresses.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -113,15 +113,15 @@ impl SavingAudio {
         window.focus(&self.keys, cx);
     }
 
-    /// The clip's track that holds the sounds ticked, and nothing else; none with
+    /// The clip's tracks that make the sounds ticked together, and nothing else; none with
     /// nothing ticked.
-    fn track(&self) -> Option<usize> {
-        track(self.held.as_deref(), self.count, self.ticked)
+    fn tracks(&self) -> Option<Vec<usize>> {
+        saved_tracks(self.held.as_deref(), self.count, self.ticked)
     }
 
     /// Asks Windows where the file goes, then writes it there.
     fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(track) = self.track() else {
+        let Some(sounds) = self.tracks() else {
             return;
         };
         if self.stage != Stage::Asking {
@@ -173,7 +173,8 @@ impl SavingAudio {
             let written = into.clone();
             let saved = cx
                 .background_spawn(async move {
-                    trim::save_sound(&clip, &written, track, start, end).map_err(|e| e.to_string())
+                    trim::save_sounds(&clip, &written, &sounds, start, end)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -208,7 +209,7 @@ impl SavingAudio {
 
     fn asking(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let all = self.held.as_deref().map_or(0, tracks::sounds);
-        let can_save = self.track().is_some();
+        let can_save = self.tracks().is_some();
         let saving = self.stage == Stage::Saving;
         div()
             .flex()
@@ -321,13 +322,14 @@ impl SavingAudio {
     }
 }
 
-/// The clip's track that holds the sounds `ticked` and nothing else: of the tracks `held`
-/// apart, or the one track of a clip that has one. None with nothing ticked.
-fn track(held: Option<&[u8]>, count: usize, ticked: u8) -> Option<usize> {
+/// The clip's tracks that make the sounds `ticked` together and nothing else: of the
+/// tracks `held` apart, the one ready mixed or else each sound's own, as the player plays
+/// them; or the one track of a clip that has one. None with nothing ticked.
+fn saved_tracks(held: Option<&[u8]>, count: usize, ticked: u8) -> Option<Vec<usize>> {
     match held {
         Some(held) if ticked != 0 => tracks::heard(held, tracks::sounds(held) & !ticked),
         Some(_) => None,
-        None => (count == 1).then_some(0),
+        None => (count == 1).then(|| vec![0]),
     }
 }
 
@@ -485,16 +487,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_track_saved_holds_just_the_sounds_ticked() {
+    fn the_tracks_saved_hold_just_the_sounds_ticked() {
         let held = tracks::layout(GAME | MIC | DISCORD);
-        let saved = |ticked| track(Some(&held), 7, ticked).map(|at| held[at]);
-        assert_eq!(saved(DISCORD), Some(DISCORD));
-        assert_eq!(saved(GAME | MIC), Some(GAME | MIC));
-        assert_eq!(saved(GAME | MIC | DISCORD), Some(GAME | MIC | DISCORD));
+        let saved = |ticked| {
+            saved_tracks(Some(&held), 4, ticked)
+                .map(|tracks| tracks.iter().map(|at| held[*at]).collect::<Vec<_>>())
+        };
+        assert_eq!(saved(DISCORD), Some(vec![DISCORD]));
+        assert_eq!(saved(GAME | MIC), Some(vec![GAME, MIC]));
+        assert_eq!(
+            saved(GAME | MIC | DISCORD),
+            Some(vec![GAME | MIC | DISCORD])
+        );
         assert_eq!(saved(0), None);
         // A clip of one track is saved as it is; one of none, not at all.
-        assert_eq!(track(None, 1, 0), Some(0));
-        assert_eq!(track(None, 0, 0), None);
+        assert_eq!(saved_tracks(None, 1, 0), Some(vec![0]));
+        assert_eq!(saved_tracks(None, 0, 0), None);
     }
 
     #[test]

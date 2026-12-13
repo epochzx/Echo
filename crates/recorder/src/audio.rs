@@ -4,14 +4,14 @@
 //! One thread lays every source on a gapless timeline (see `timeline`), from what a
 //! thread that does nothing else has read of it (see `listen`).
 //! Whenever every timeline has a block ready, each source's block is kept as it is, not
-//! compressed. A file's tracks are made of those blocks when the file is: one for every
-//! way of hearing the sources together (`echo_core::tracks::layout`), all of them mixed
-//! first because most players only play a file's first track, so the viewer can mute any
-//! of them by playing another. A clip's are made as it is saved; a session's file is
+//! compressed. A file's tracks are made of those blocks when the file is
+//! (`echo_core::tracks::layout`): all of them mixed first, because most players only play
+//! a file's first track, then each source alone, so the viewer can mute any of them by
+//! playing the others together. A clip's are made as it is saved; a session's file is
 //! given its tracks block by block for as long as it is written.
 //!
 //! Windows' encoder holds 8.5 MB for every track it is making, used or not, which for
-//! seven tracks is three times what the sound itself takes uncompressed. So an encoder
+//! four tracks is nearly twice what the sound itself takes uncompressed. So an encoder
 //! lives only while a file is being made with it.
 //!
 //! Memory keeps as much sound as the picture's memory does, and a little more; a longer
@@ -392,8 +392,8 @@ impl Audio {
 
 impl Tracks {
     /// Keeps the sound of `sources`, each named by its sound's bit, for `window` back, and
-    /// makes files a track for every way of hearing them together, the microphone at
-    /// `mic_gain` in each. Memory holds as much as the picture's memory and a little
+    /// makes files their tracks (`echo_core::tracks::layout`), the microphone at
+    /// `mic_gain` in each that holds it. Memory holds as much as the picture's memory and a little
     /// more; past that, the rest is kept in `folder`, or not at all with none.
     fn new(
         sources: Vec<u8>,
@@ -593,7 +593,7 @@ impl Tracks {
     /// it to get there.
     ///
     /// The tracks are made side by side, each on a thread that gives way to anything
-    /// else wanting a processor: half a minute of seven tracks is two seconds' work. They
+    /// else wanting a processor: half a minute of four tracks is a second's work. They
     /// are given the sound a stretch at a time, read in turn from where it is kept.
     pub fn between_pinned(
         &self,
@@ -1667,10 +1667,10 @@ mod tests {
     }
 
     /// What a clip's sound costs to keep, and to make tracks of: the three sources and
-    /// seven tracks of the settings as they ship, given noise for twice the time kept.
+    /// four tracks of the settings as they ship, given noise for twice the time kept.
     /// No device is read and nothing is played.
     #[test]
-    #[ignore = "keeps a minute of noise and compresses it seven times over; no device"]
+    #[ignore = "keeps a minute of noise and compresses it four times over; no device"]
     fn what_a_clips_sound_costs() {
         const MB: f64 = 1024.0 * 1024.0;
         crate::com::start_media_foundation();
@@ -1731,12 +1731,12 @@ mod tests {
         );
     }
 
-    /// What a long clip's sound costs: the three sources and seven tracks of the settings
+    /// What a long clip's sound costs: the three sources and four tracks of the settings
     /// as they ship, `ECHO_TEST_MINUTES` of noise kept (10 otherwise), the older part on
     /// the drive of `ECHO_TEST_FOLDER` (the temporary folder's otherwise), and a clip made
     /// of all of it. No device is read and nothing is played.
     #[test]
-    #[ignore = "keeps minutes of noise, on the drive past 33 s, and compresses it seven times over"]
+    #[ignore = "keeps minutes of noise, on the drive past 33 s, and compresses it four times over"]
     fn what_a_long_clips_sound_costs() {
         crate::com::start_media_foundation();
         let minutes: i64 = std::env::var("ECHO_TEST_MINUTES")

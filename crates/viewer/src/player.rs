@@ -157,18 +157,18 @@ impl Source {
 }
 
 /// What of a clip's sound plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Heard {
-    /// One of its sound tracks, counted from 0.
-    Track(usize),
+    /// Some of its sound tracks, counted from 0, together.
+    Tracks(Vec<usize>),
     Nothing,
 }
 
 /// What plays with `muted` sounds left out of a clip whose sound tracks hold these
-/// (`echo_core::tracks`). A clip holds every choice ready made, as the recorder writes it;
-/// nothing is mixed here.
+/// (`echo_core::tracks`): the track ready mixed of what is left, or the tracks of each
+/// sound left alone, which the engine mixes as it plays them.
 fn heard(held: &[u8], muted: u8) -> Heard {
-    tracks::heard(held, muted).map_or(Heard::Nothing, Heard::Track)
+    tracks::heard(held, muted).map_or(Heard::Nothing, Heard::Tracks)
 }
 
 /// What each sound track of a clip holds, when it holds sounds that can be muted apart:
@@ -577,7 +577,7 @@ impl Player {
     fn heard(&self) -> Heard {
         match &self.apart {
             Some(held) => heard(held, self.muted().byte()),
-            None => Heard::Track(0),
+            None => Heard::Tracks(vec![0]),
         }
     }
 
@@ -643,8 +643,8 @@ impl Player {
     /// stays without sound.
     fn sound(&self, video: &Video) {
         match self.heard() {
-            Heard::Track(track) => {
-                video.play_sound_track(track);
+            Heard::Tracks(tracks) => {
+                video.play_sound_tracks(&tracks);
                 video.mute(looked_at());
             }
             Heard::Nothing => video.mute(true),
@@ -2833,14 +2833,16 @@ mod tests {
         use tracks::{DISCORD, GAME, MIC};
         // A clip of the game's sound and the microphone, as clips were before Discord.
         let three = tracks::layout(GAME | MIC);
-        assert_eq!(heard(&three, 0), Heard::Track(0));
-        assert_eq!(heard(&three, MIC), Heard::Track(1));
-        assert_eq!(heard(&three, GAME), Heard::Track(2));
+        assert_eq!(heard(&three, 0), Heard::Tracks(vec![0]));
+        assert_eq!(heard(&three, MIC), Heard::Tracks(vec![1]));
+        assert_eq!(heard(&three, GAME), Heard::Tracks(vec![2]));
         assert_eq!(heard(&three, GAME | MIC), Heard::Nothing);
-        // With Discord: muting it plays the game's sound and the microphone together.
-        let seven = tracks::layout(GAME | MIC | DISCORD);
-        assert_eq!(heard(&seven, DISCORD), Heard::Track(1));
-        assert_eq!(heard(&seven, GAME | MIC | DISCORD), Heard::Nothing);
+        // With Discord: muting it plays the game's sound and the microphone together,
+        // each its own track.
+        let four = tracks::layout(GAME | MIC | DISCORD);
+        assert_eq!(heard(&four, 0), Heard::Tracks(vec![0]));
+        assert_eq!(heard(&four, DISCORD), Heard::Tracks(vec![1, 2]));
+        assert_eq!(heard(&four, GAME | MIC | DISCORD), Heard::Nothing);
     }
 
     #[test]
@@ -2870,10 +2872,10 @@ mod tests {
             Some(tracks::layout(GAME | MIC))
         );
         // As the file says.
-        let seven = tracks::layout(GAME | MIC | DISCORD);
+        let four = tracks::layout(GAME | MIC | DISCORD);
         assert_eq!(
-            held_apart(&[&[picture][..], &[sound; 7]].concat(), Some(seven.clone())),
-            Some(seven)
+            held_apart(&[&[picture][..], &[sound; 4]].concat(), Some(four.clone())),
+            Some(four)
         );
         // One sound alone, none, or a mark that does not fit the file.
         assert_eq!(held_apart(&[picture, sound], Some(vec![GAME])), None);

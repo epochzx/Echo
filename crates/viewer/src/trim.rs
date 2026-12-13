@@ -361,6 +361,78 @@ pub fn save_sound(
     Ok(time(length))
 }
 
+/// Writes sound tracks `sounds` of `clip` (counted as [`save_sound`] counts them) together
+/// to an audio file at `into`, from `start` to `end`, or to the clip's end: one is copied
+/// as [`save_sound`] copies it, and more are mixed, each as loud as it is alone, as the
+/// player plays them together. Mixing compresses the sound again, with ffmpeg. Written
+/// under another name and renamed when whole, over any file there.
+pub fn save_sounds(
+    clip: &Path,
+    into: &Path,
+    sounds: &[usize],
+    start: Duration,
+    end: Option<Duration>,
+) -> Result<Duration, Problem> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+
+    let [first, ..] = sounds else {
+        return Err("there is no sound to save".into());
+    };
+    if sounds.len() == 1 {
+        return save_sound(clip, into, *first, start, end);
+    }
+    let program =
+        crate::compress::program().ok_or("ffmpeg, which mixes the sounds, was not found")?;
+    let partial = PathBuf::from(format!("{}.partial", into.display()));
+    let inputs: String = sounds
+        .iter()
+        .map(|sound| format!("[0:a:{sound}]"))
+        .collect();
+    // `normalize=0`: summed as they are, not each turned down by how many there are.
+    let filter = format!(
+        "{inputs}amix=inputs={}:normalize=0:duration=longest[mixed]",
+        sounds.len()
+    );
+    let mut made = Command::new(program);
+    made.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+    if !start.is_zero() {
+        made.arg("-ss").arg(format!("{:.3}", start.as_secs_f64()));
+    }
+    made.arg("-i").arg(clip);
+    if let Some(end) = end {
+        made.arg("-t")
+            .arg(format!("{:.3}", end.saturating_sub(start).as_secs_f64()));
+    }
+    let done = made
+        .args(["-filter_complex", &filter, "-map", "[mixed]"])
+        .args(["-c:a", "aac", "-b:a", "192k", "-f", "ipod"])
+        .arg(&partial)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
+        .output()?;
+    if !done.status.success() {
+        let _ = fs::remove_file(&partial);
+        let said = String::from_utf8_lossy(&done.stderr);
+        let said = said
+            .lines()
+            .last()
+            .unwrap_or("ffmpeg failed")
+            .trim()
+            .to_owned();
+        return Err(said.into());
+    }
+    let length = echo_core::mp4::duration(&partial);
+    fs::rename(&partial, into).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })?;
+    length.ok_or_else(|| "the audio file does not say how long it runs".into())
+}
+
 unsafe fn copy_sound(
     clip: &Path,
     into: &Path,
@@ -648,6 +720,70 @@ mod tests {
         assert!((length.as_secs_f64() - 3.).abs() < 0.05);
         let streams = echo_core::mp4::streams(&part).unwrap();
         assert!(streams.picture.is_none() && streams.sounds == 1);
+
+        // Tracks saved together are mixed, each as loud as alone and nothing else in.
+        // Track n is a tone of 200 (n + 1) Hz.
+        let decoded = |file: &Path| -> Vec<f32> {
+            let made = Command::new(&program)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(file)
+                .args([
+                    "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            made.stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect()
+        };
+        // How strong a tone is, as a sine's height (Goertzel), over the middle second.
+        let height = |samples: &[f32], tone: f32| {
+            let middle = &samples[samples.len() / 2 - 24_000..samples.len() / 2 + 24_000];
+            let step = 2. * (std::f32::consts::TAU * tone / 48_000.).cos();
+            let (mut a, mut b) = (0f32, 0f32);
+            for x in middle {
+                (a, b) = (x + step * a - b, a);
+            }
+            2. * (a * a + b * b - step * a * b).max(0.).sqrt() / middle.len() as f32
+        };
+        let four = folder.join("four.mp4");
+        pattern(&four, 4);
+        let alone = folder.join("alone.m4a");
+        save_sounds(&four, &alone, &[1], Duration::ZERO, None).unwrap();
+        let single = height(&decoded(&alone), 400.);
+        for (tracks, part) in [
+            (&[1, 2][..], None),
+            (&[0, 1, 2, 3], None),
+            (
+                &[1, 3],
+                Some((Duration::from_secs(2), Duration::from_secs(5))),
+            ),
+        ] {
+            let mixed = folder.join("mixed.m4a");
+            let (start, end) =
+                part.map_or((Duration::ZERO, None), |(start, end)| (start, Some(end)));
+            let length = save_sounds(&four, &mixed, tracks, start, end).unwrap();
+            let samples = decoded(&mixed);
+            let heights: Vec<f32> = (1..=4).map(|n| height(&samples, 200. * n as f32)).collect();
+            println!("tracks {tracks:?}: {length:?}, heights {heights:?} against {single} alone");
+            for (track, height) in heights.iter().enumerate() {
+                if tracks.contains(&track) {
+                    assert!(
+                        (height / single - 1.).abs() < 0.05,
+                        "track {track}: {height}"
+                    );
+                } else {
+                    assert!(*height < single / 100., "track {track} is in: {height}");
+                }
+            }
+            let wanted = part.map_or(8., |(start, end)| (end - start).as_secs_f64());
+            assert!((length.as_secs_f64() - wanted).abs() < 0.1, "{length:?}");
+            assert_eq!(echo_core::mp4::streams(&mixed).map(|s| s.sounds), Some(1));
+        }
         fs::remove_dir_all(&folder).unwrap();
     }
 

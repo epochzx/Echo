@@ -1,11 +1,12 @@
 //! A clip's sound tracks: which sounds each holds, and which one plays.
 //!
-//! A clip holds one sound track for every way its sounds can be heard together: with the
-//! game's sound, the microphone and Discord, seven, from all three mixed down to each
-//! alone. A player plays one track at a time, so muting a sound is playing the track
-//! without it. Every track but the first is marked off in the file: Windows' writer marks
-//! them all on, and some players then play them all at once. Nothing moves in the file for
-//! that; one bit per track changes.
+//! A clip holds its sounds mixed, first, for players that play only a file's first track,
+//! then each sound alone: with the game's sound, the microphone and Discord, four. Muting
+//! a sound is playing the tracks without it: the one that holds exactly what is left, or
+//! else the lone sounds left, together. Clips made before 13 Dec 2026 hold seven, one for
+//! every way of hearing the three together. Every track but the first is marked off in
+//! the file: Windows' writer marks them all on, and some players then play them all at
+//! once. Nothing moves in the file for that; one bit per track changes.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,11 +21,24 @@ pub const MIC: u8 = 2;
 pub const DISCORD: u8 = 4;
 
 /// The tracks a clip of these sounds holds, each as the sounds in it, in the order the
-/// recorder writes them: every way of hearing them together, most sounds first, so the
-/// first is all of them mixed and the one other players play. Ties go by the bits, the
-/// game's sound first. The game's sound and the microphone make the three tracks clips
-/// had before Discord had one: both, the game's sound, the microphone.
+/// recorder writes them: all of them mixed, the one other players play, then each alone,
+/// the game's sound first. One sound is one track. The game's sound and the microphone
+/// make the three tracks clips had before Discord had one: both, the game's sound, the
+/// microphone.
 pub fn layout(sounds: u8) -> Vec<u8> {
+    let alone = [GAME, MIC, DISCORD]
+        .into_iter()
+        .filter(|sound| sounds & sound != 0);
+    if sounds.count_ones() > 1 {
+        std::iter::once(sounds).chain(alone).collect()
+    } else {
+        alone.collect()
+    }
+}
+
+/// The tracks clips held before 13 Dec 2026, which are still read: every way of hearing
+/// these sounds together, most sounds first, ties by the bits.
+fn every_way(sounds: u8) -> Vec<u8> {
     let mut tracks: Vec<u8> = (1..=sounds).filter(|held| held & !sounds == 0).collect();
     tracks.sort_by_key(|held| (std::cmp::Reverse(held.count_ones()), *held));
     tracks
@@ -32,23 +46,37 @@ pub fn layout(sounds: u8) -> Vec<u8> {
 
 /// What each of a clip's `count` sound tracks holds: as its file says (`marked`). For a
 /// file that does not say, three are the game's sound and the microphone, as clips were
-/// before files said, and seven are all three sounds. `None` when it cannot be told,
-/// which a single track never needs.
+/// before files said, four are all three sounds as the recorder lays them out, and seven
+/// all three as it did before. `None` when it cannot be told, which a single track never
+/// needs.
 pub fn held(count: usize, marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
     match marked {
         Some(marked) if marked.len() == count => Some(marked),
         _ if count == 3 => Some(layout(GAME | MIC)),
-        _ if count == 7 => Some(layout(GAME | MIC | DISCORD)),
+        _ if count == 4 => Some(layout(GAME | MIC | DISCORD)),
+        _ if count == 7 => Some(every_way(GAME | MIC | DISCORD)),
         _ => None,
     }
 }
 
-/// The track, counted among the sound tracks, that plays with `muted` sounds left out:
-/// the one holding exactly the rest. `None` when every sound the clip has is muted.
-pub fn heard(held: &[u8], muted: u8) -> Option<usize> {
-    let all = held.iter().fold(0, |all, held| all | held);
-    let wanted = all & !muted;
-    held.iter().position(|held| *held == wanted)
+/// The tracks, counted among the sound tracks, that play together with `muted` sounds
+/// left out: the one holding exactly the rest, or else a track for each sound of the rest
+/// that holds it alone. `None` when every sound the clip has is muted, or when the rest
+/// cannot be made of its tracks.
+pub fn heard(held: &[u8], muted: u8) -> Option<Vec<usize>> {
+    let wanted = sounds(held) & !muted;
+    if wanted == 0 {
+        return None;
+    }
+    if let Some(track) = held.iter().position(|held| *held == wanted) {
+        return Some(vec![track]);
+    }
+    let alone: Vec<usize> = [GAME, MIC, DISCORD]
+        .into_iter()
+        .filter(|sound| wanted & sound != 0)
+        .map(|sound| held.iter().position(|held| *held == sound))
+        .collect::<Option<_>>()?;
+    Some(alone)
 }
 
 /// Every sound in any of these tracks.
@@ -202,21 +230,12 @@ mod tests {
     }
 
     #[test]
-    fn three_sounds_make_seven_tracks_all_of_them_first() {
+    fn three_sounds_make_four_tracks_all_of_them_first() {
         let all = GAME | MIC | DISCORD;
-        assert_eq!(
-            layout(all),
-            [
-                all,
-                GAME | MIC,
-                GAME | DISCORD,
-                MIC | DISCORD,
-                GAME,
-                MIC,
-                DISCORD
-            ]
-        );
+        assert_eq!(layout(all), [all, GAME, MIC, DISCORD]);
         assert_eq!(layout(GAME | DISCORD), [GAME | DISCORD, GAME, DISCORD]);
+        assert_eq!(layout(MIC | DISCORD), [MIC | DISCORD, MIC, DISCORD]);
+        assert_eq!(layout(DISCORD), [DISCORD]);
     }
 
     #[test]
@@ -225,25 +244,54 @@ mod tests {
         assert_eq!(held(1, None), None);
         let marked = layout(GAME | DISCORD);
         assert_eq!(held(3, Some(marked.clone())), Some(marked));
-        // Seven can only be all three, should a file not say.
-        assert_eq!(held(7, None), Some(layout(GAME | MIC | DISCORD)));
+        // Four or seven can only be all three, should a file not say.
+        let all = GAME | MIC | DISCORD;
+        assert_eq!(held(4, None), Some(layout(all)));
+        assert_eq!(
+            held(7, None),
+            Some(vec![
+                all,
+                GAME | MIC,
+                GAME | DISCORD,
+                MIC | DISCORD,
+                GAME,
+                MIC,
+                DISCORD
+            ])
+        );
         // A mark that does not fit the file is not believed.
         assert_eq!(held(5, Some(layout(GAME | MIC))), None);
     }
 
     #[test]
-    fn the_track_heard_is_the_one_without_what_is_muted() {
-        let seven = layout(GAME | MIC | DISCORD);
-        assert_eq!(heard(&seven, 0), Some(0));
-        assert_eq!(seven[heard(&seven, DISCORD).unwrap()], GAME | MIC);
-        assert_eq!(seven[heard(&seven, GAME | MIC).unwrap()], DISCORD);
-        assert_eq!(heard(&seven, GAME | MIC | DISCORD), None);
+    fn the_tracks_heard_hold_what_is_not_muted() {
+        let what = |held: &[u8], muted| {
+            heard(held, muted).map(|tracks| tracks.iter().map(|at| held[*at]).collect::<Vec<_>>())
+        };
+        let four = layout(GAME | MIC | DISCORD);
+        assert_eq!(heard(&four, 0), Some(vec![0]));
+        // Two left are their own tracks played together.
+        assert_eq!(what(&four, DISCORD), Some(vec![GAME, MIC]));
+        assert_eq!(what(&four, GAME), Some(vec![MIC, DISCORD]));
+        assert_eq!(what(&four, GAME | MIC), Some(vec![DISCORD]));
+        assert_eq!(heard(&four, GAME | MIC | DISCORD), None);
+        // A clip of seven has every choice ready made, and plays it alone.
+        let seven = every_way(GAME | MIC | DISCORD);
+        assert_eq!(what(&seven, DISCORD), Some(vec![GAME | MIC]));
+        assert_eq!(what(&seven, GAME), Some(vec![MIC | DISCORD]));
+        assert_eq!(what(&seven, GAME | MIC), Some(vec![DISCORD]));
         // Muting a sound the clip does not have changes nothing.
         let three = layout(GAME | MIC);
-        assert_eq!(heard(&three, DISCORD), Some(0));
-        assert_eq!(heard(&three, MIC | DISCORD), Some(1));
+        assert_eq!(heard(&three, DISCORD), Some(vec![0]));
+        assert_eq!(heard(&three, MIC | DISCORD), Some(vec![1]));
         assert_eq!(heard(&three, GAME | MIC), None);
         assert_eq!(sounds(&three), GAME | MIC);
+        // What cannot be made of the tracks is not guessed at.
+        assert_eq!(
+            heard(&[GAME | MIC | DISCORD, GAME | MIC], DISCORD),
+            Some(vec![1])
+        );
+        assert_eq!(heard(&[GAME | MIC | DISCORD, GAME | MIC], GAME), None);
     }
 
     #[test]

@@ -708,7 +708,7 @@ mod tests {
             clip_seconds: 5,
             ..Capture::default()
         };
-        // `ECHO_TEST_MIC` records the microphone too, for the seven tracks of the settings
+        // `ECHO_TEST_MIC` records the microphone too, for the four tracks of the settings
         // as they ship.
         let mic = std::env::var_os("ECHO_TEST_MIC").is_some();
         let audio = Audio {

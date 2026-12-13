@@ -329,11 +329,18 @@ impl Video {
         }
     }
 
-    /// Switches on one sound track alone, counted among the sound tracks from 0, once the
-    /// clip is loaded. ⚠️ Left to itself the engine does not go by which track the file
+    /// Switches on one sound track alone, as [`Video::play_sound_tracks`] does.
+    #[cfg(test)]
+    pub fn play_sound_track(&self, wanted: usize) {
+        self.play_sound_tracks(&[wanted]);
+    }
+
+    /// Switches on these sound tracks together and no other, counted among the sound
+    /// tracks from 0, once the clip is loaded. The engine plays them mixed, each as loud
+    /// as it is alone. ⚠️ Left to itself the engine does not go by which track the file
     /// marks to play: of three alike it took the last, which in a clip of ours is the
     /// microphone by itself.
-    pub fn play_sound_track(&self, wanted: usize) {
+    pub fn play_sound_tracks(&self, wanted: &[usize]) {
         let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() else {
             return;
         };
@@ -342,7 +349,7 @@ impl Video {
             if !sound {
                 continue;
             }
-            let this = seen == wanted;
+            let this = wanted.contains(&seen);
             seen += 1;
             if on != this {
                 unsafe {
@@ -574,7 +581,7 @@ mod tests {
 
     /// Changes which sound track plays while a clip plays, and prints what the engine
     /// does about it: where play is, what it reports and which tracks are on.
-    /// `ECHO_TEST_CLIP=<silent clip with three or seven sound tracks> cargo test -p echo-viewer
+    /// `ECHO_TEST_CLIP=<silent clip with three, four or seven sound tracks> cargo test -p echo-viewer
     /// changing_the_sound_track -- --ignored --nocapture`. Nothing shows and nothing is
     /// heard: the picture's window hangs off no window on screen, and the engine is muted.
     #[test]
@@ -590,7 +597,7 @@ mod tests {
         let loading = wait(Some(Happened::Ready), Duration::from_secs(10));
         assert!(loading.contains(&Happened::Ready), "not ready: {loading:?}");
         println!("as loaded: {:?}", sound_on(&video));
-        // Three sound tracks, or seven with Discord's: only `track` of them on.
+        // Three sound tracks, or four or seven with Discord's: only `track` of them on.
         let sounds = sound_on(&video).len();
         assert!(sounds >= 3, "{sounds} sound tracks");
         let only = |track: usize| (0..sounds).map(|n| n == track).collect::<Vec<_>>();
@@ -728,8 +735,8 @@ mod tests {
 
     /// How long a change of sound track holds a playing clip up: the longest that play
     /// stood still after each change, the longest that no new frame was drawn, and how far
-    /// play fell behind the clock. `ECHO_TEST_CLIP=<silent clip with three or seven sound
-    /// tracks, 25 s or more> cargo test -p echo-viewer holds_play_up -- --ignored
+    /// play fell behind the clock. `ECHO_TEST_CLIP=<silent clip with three, four or seven
+    /// sound tracks, 25 s or more; four are switched on several at once> cargo test -p echo-viewer holds_play_up -- --ignored
     /// --nocapture`. Nothing shows and nothing is heard. `ECHO_TEST_NOT_REAL_TIME` in the
     /// environment takes the engine out of its real-time mode first, for what the mode
     /// saves, and `ECHO_TEST_NOT_MUTED` plays the clip's sound as the player does, which
@@ -783,11 +790,11 @@ mod tests {
 
         // Play watched every few milliseconds for two seconds: the longest it stood
         // still, the longest no frame was drawn, and what of the two seconds it covered.
-        let watch = |change: Option<usize>| {
+        let watch = |change: Option<&[usize]>| {
             let (began, from) = (Instant::now(), video.position());
             let (frames, lost) = (drawn(), dropped());
-            if let Some(track) = change {
-                video.play_sound_track(track);
+            if let Some(tracks) = change {
+                video.play_sound_tracks(tracks);
             }
             let (mut at, mut moved) = (from, Instant::now());
             let (mut frame, mut framed) = (frames, Instant::now());
@@ -814,7 +821,9 @@ mod tests {
             println!(
                 "{}: stood still {:.0} ms, no frame for {:.0} ms, went back {:.0} ms, {:.3} s \
                  of play in {:.3} s; drew {frames_drawn}, dropped {:?}",
-                change.map_or("left alone".to_owned(), |track| format!("track {track}")),
+                change.map_or("left alone".to_owned(), |tracks| format!(
+                    "tracks {tracks:?}"
+                )),
                 stood.max(moved.elapsed()).as_secs_f64() * 1000.,
                 blank.max(framed.elapsed()).as_secs_f64() * 1000.,
                 back * 1000.,
@@ -826,8 +835,26 @@ mod tests {
             );
         };
         watch(None);
-        for track in (1..sounds).chain([0]).take(6) {
-            watch(Some(track));
+        // Four tracks are the mix and each sound alone, which play together; three and
+        // seven hold every choice ready made, one at a time.
+        let changes: Vec<Vec<usize>> = if sounds == 4 {
+            vec![
+                vec![1, 2],
+                vec![1, 2, 3],
+                vec![0],
+                vec![2, 3],
+                vec![3],
+                vec![0],
+            ]
+        } else {
+            (1..sounds)
+                .chain([0])
+                .take(6)
+                .map(|track| vec![track])
+                .collect()
+        };
+        for tracks in &changes {
+            watch(Some(tracks));
         }
         watch(None);
         video.close();
