@@ -112,7 +112,8 @@ pub fn play_first_sound_track_only(path: &Path) -> io::Result<()> {
         } else if size == 0 {
             size = length - at;
         }
-        if size < start || at + size > length {
+        // Never `at + size`: a 64-bit size near its largest would wrap past the end.
+        if size < start || size > length - at {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not an MP4"));
         }
         if &header[4..8] == b"moov" {
@@ -349,5 +350,20 @@ mod tests {
         let moov_at = 12 + 108 + 8;
         assert_eq!(on(&after[moov_at..]), [true, true, false]);
         assert_eq!(after[..moov_at], file[..moov_at]);
+    }
+
+    #[test]
+    fn a_box_that_says_it_is_nearly_as_long_as_can_be_is_not_an_mp4() {
+        // Past the first box, a 64-bit size near its largest: added to where the box is,
+        // it would wrap round to before the end.
+        let mut file = make(b"ftyp", b"isom");
+        file.extend(1u32.to_be_bytes());
+        file.extend(b"free");
+        file.extend((u64::MAX - 4).to_be_bytes());
+        let path = std::env::temp_dir().join(format!("echo-huge-box-{}", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let read = play_first_sound_track_only(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

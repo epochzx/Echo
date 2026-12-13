@@ -635,7 +635,8 @@ fn boxes_between<F: Read + Seek>(
             size = end - at;
             to_the_end = true;
         }
-        if size < start || at + size > end {
+        // Never `at + size`: a 64-bit size near its largest would wrap past the end.
+        if size < start || size > end - at {
             return Ok(false);
         }
         let kind: [u8; 4] = header[4..8].try_into().unwrap();
@@ -717,6 +718,20 @@ mod tests {
         let mut file = Cursor::new(file);
         mark_in(&mut file, length, &COMPRESSED)?;
         Ok(file.into_inner())
+    }
+
+    #[test]
+    fn a_box_that_says_it_is_nearly_as_long_as_can_be_ends_the_reading() {
+        // Past the first box, a 64-bit size near its largest: added to where the box is,
+        // it would wrap round to before the end, and the walk would go back over the file.
+        let mut file = clip();
+        file.extend(1u32.to_be_bytes());
+        file.extend(b"free");
+        file.extend((u64::MAX - 4).to_be_bytes());
+        // What came before it is still read.
+        assert_eq!(read(file.clone()), Some(Duration::from_secs(1)));
+        let length = file.len() as u64;
+        assert!(!each_box(&mut Cursor::new(file), length, |_, _, _| Ok(())).unwrap());
     }
 
     #[test]
