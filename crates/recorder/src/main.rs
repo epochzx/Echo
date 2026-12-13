@@ -608,8 +608,8 @@ impl Session {
         match (self.whole.wanted, recorder.recording().is_some()) {
             (true, false) => {
                 // The name is held from now: the file itself is made at the first keyframe,
-                // and a clip saved meanwhile in the same second must not be given it.
-                let wanted = library.clip_path(&target.title, &local_time());
+                // and another begun meanwhile in the same second must not be given it.
+                let wanted = library.recording_path(&target.title, &local_time());
                 let path = claim(&wanted).unwrap_or_else(|e| {
                     // The file's own writer then fails to make it, and says so.
                     eprintln!("no name could be held for {}: {e}", wanted.display());
