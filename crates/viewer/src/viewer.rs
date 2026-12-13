@@ -278,17 +278,12 @@ impl Viewer {
 
     /// Where Echo's updates stand, for Check for Updates in the settings.
     fn updates(&self) -> Updates {
-        if self.updating {
-            Updates::Updating
-        } else if self.checking {
-            Updates::Checking
-        } else if let Some(version) = &self.update {
-            Updates::Waiting(version.clone())
-        } else if self.up_to_date {
-            Updates::UpToDate
-        } else {
-            Updates::Unchecked
-        }
+        Updates::of(
+            self.updating,
+            self.checking,
+            self.update.as_ref(),
+            self.up_to_date,
+        )
     }
 
     fn tell_updates(&self, cx: &mut Context<Self>) {

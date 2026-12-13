@@ -274,8 +274,47 @@ pub enum Updates {
     Updating,
 }
 
+impl Updates {
+    /// Where things stand, from the viewer's own state: applying first, then looking, then
+    /// a version waiting, then whether a check found nothing.
+    pub fn of(
+        updating: bool,
+        checking: bool,
+        waiting: Option<&SharedString>,
+        up_to_date: bool,
+    ) -> Self {
+        if updating {
+            Self::Updating
+        } else if checking {
+            Self::Checking
+        } else if let Some(version) = waiting {
+            Self::Waiting(version.clone())
+        } else if up_to_date {
+            Self::UpToDate
+        } else {
+            Self::Unchecked
+        }
+    }
+
+    /// What Check for Updates' button says, and what a press on it asks: nothing while
+    /// it looks or applies.
+    fn button(&self) -> (SharedString, Option<UpdateAsked>) {
+        match self {
+            // Pressed again, it looks again.
+            Self::Unchecked => ("Check".into(), Some(UpdateAsked::Check)),
+            Self::UpToDate => ("Up to date".into(), Some(UpdateAsked::Check)),
+            Self::Checking => ("Checking\u{2026}".into(), None),
+            Self::Waiting(version) => (
+                format!("Restart to update (v{version})").into(),
+                Some(UpdateAsked::Apply),
+            ),
+            Self::Updating => ("Updating\u{2026}".into(), None),
+        }
+    }
+}
+
 /// A press on Check for Updates, for the viewer, which looks and applies.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UpdateAsked {
     Check,
     Apply,
@@ -1519,16 +1558,7 @@ impl Settings {
     /// Looks for an update when pressed, and applies the one it finds: the viewer does both
     /// ([`UpdateAsked`]), and says where they stand ([`Settings::show_updates`]).
     fn updates_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, asked): (SharedString, Option<UpdateAsked>) = match &self.updates {
-            Updates::Unchecked => ("Check".into(), Some(UpdateAsked::Check)),
-            Updates::Checking => ("Checking\u{2026}".into(), None),
-            Updates::UpToDate => ("Up to date".into(), None),
-            Updates::Waiting(version) => (
-                format!("Restart to update (v{version})").into(),
-                Some(UpdateAsked::Apply),
-            ),
-            Updates::Updating => ("Updating\u{2026}".into(), None),
-        };
+        let (label, asked) = self.updates.button();
         let waiting = matches!(self.updates, Updates::Waiting(_));
         let control = button("check-updates", label, waiting);
         let control = match asked {
@@ -2213,6 +2243,42 @@ mod tests {
         // The greyed-out button is built without a window, and without GPUI refusing a
         // second hover style.
         let _ = choice_off("codec", "H.265");
+    }
+
+    #[test]
+    fn check_for_updates_says_where_they_stand() {
+        let version = SharedString::from("0.6.0");
+        // Applying outranks looking, which outranks a version waiting.
+        assert_eq!(
+            Updates::of(true, true, Some(&version), true),
+            Updates::Updating
+        );
+        assert_eq!(
+            Updates::of(false, true, Some(&version), false),
+            Updates::Checking
+        );
+        assert_eq!(
+            Updates::of(false, false, Some(&version), true),
+            Updates::Waiting(version.clone())
+        );
+        assert_eq!(Updates::of(false, false, None, true), Updates::UpToDate);
+        assert_eq!(Updates::of(false, false, None, false), Updates::Unchecked);
+
+        assert_eq!(
+            Updates::Unchecked.button(),
+            ("Check".into(), Some(UpdateAsked::Check))
+        );
+        // Up to date looks again when pressed.
+        assert_eq!(Updates::UpToDate.button().1, Some(UpdateAsked::Check));
+        assert_eq!(Updates::Checking.button().1, None);
+        assert_eq!(
+            Updates::Waiting(version).button(),
+            (
+                "Restart to update (v0.6.0)".into(),
+                Some(UpdateAsked::Apply)
+            )
+        );
+        assert_eq!(Updates::Updating.button().1, None);
     }
 
     #[test]
