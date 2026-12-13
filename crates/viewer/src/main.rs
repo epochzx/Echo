@@ -132,8 +132,10 @@ fn main() {
     let cold = asked.is_some() && automatic && !updated && link::look().is_none();
     application().run(move |cx: &mut App| {
         if shown("updating") {
-            show_updating(cx, looked_at);
-        } else if cold {
+            show_updating(cx, page, looked_at);
+        } else if cold || shown("cold") {
+            // `ECHO_SHOW=cold`: a look at a cold start, which from `target` finds nothing
+            // and opens the window after its look.
             look_first(cx, page, looked_at, asked, arguments);
         } else {
             open(cx, looked_at, asked, move |window, cx| {
@@ -209,7 +211,11 @@ fn look_first(
                 update::apply(&again, false)
             });
             if applying.await.is_ok() {
-                cx.update(|cx| cx.quit());
+                // Where the window was dragged meanwhile is where the new version's opens.
+                cx.update(|cx| {
+                    place::keep_all(cx);
+                    cx.quit()
+                });
                 return;
             }
         }
@@ -230,8 +236,9 @@ fn look_first(
 }
 
 /// `ECHO_SHOW=updating`: the window opens showing an update, going through its stages
-/// without a look, and stays at the hand-over.
-fn show_updating(cx: &mut App, looked_at: bool) {
+/// without a look, and stays at the hand-over; with `swap` too, it then turns into the
+/// viewer, as an update not applied after all does.
+fn show_updating(cx: &mut App, page: Page, looked_at: bool) {
     let version = env!("CARGO_PKG_VERSION").to_owned();
     let stage = Stage::Downloading(version.clone(), 0.);
     let opening = open(cx, looked_at, None, |_, cx| {
@@ -247,6 +254,10 @@ fn show_updating(cx: &mut App, looked_at: bool) {
             let _ = shell.update(cx, |shell, _, cx| shell.hear(Heard::Down(share), cx));
         }
         let _ = shell.update(cx, |shell, _, cx| shell.installing(version, cx));
+        if shown("swap") {
+            executor.timer(Duration::from_millis(1500)).await;
+            let _ = shell.update(cx, |shell, window, cx| shell.show_viewer(page, window, cx));
+        }
     })
     .detach();
 }

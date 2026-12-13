@@ -5,9 +5,9 @@
 //! Only the viewer goes online for one, and only to the public repository that holds
 //! nothing but releases. An update is never applied with a session being recorded. On its
 //! own it is applied only at a cold start, with no recorder running: at sign-in and as the
-//! viewer is opened, before the recorder starts and the window shows, the releases are
-//! looked at and an update found is downloaded and applied there and then
-//! ([`fetch_cold`]). Opened with the recorder running, the viewer only downloads one, and
+//! viewer is opened, before the recorder starts, the releases are looked at with no window
+//! open, and an update found is downloaded and applied there and then ([`fetch_cold`]),
+//! in a window that opens for it (`updating.rs`). Opened with the recorder running, the viewer only downloads one, and
 //! its top bar offers it. Asked for in the window, it goes ahead with a game open, and the
 //! replay buffer starts again empty.
 //!
@@ -101,7 +101,7 @@ pub fn fetch_cold() {
     wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, |_| {});
 }
 
-/// As [`fetch_cold`], for the updating screen (`updating.rs`): `tell` hears what the
+/// As [`fetch_cold`], for a cold start that opens the window (`main::look_first`): `tell` hears what the
 /// releases said and how far the download is, on whichever thread calls this. Blocks.
 pub fn fetch_cold_telling(tell: impl FnMut(Heard)) {
     wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, tell);
