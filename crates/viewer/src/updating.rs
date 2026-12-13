@@ -1,31 +1,31 @@
-//! The small screen a cold start shows while it looks for an update, downloads it and
-//! hands it to the updater (`update::fetch_cold_telling`, `main.rs`). It opens at once, in
-//! the middle of the display the window opens on, and goes when the window opens or the
-//! viewer ends for the updater. It has no buttons: it is up for 35 s at most.
+//! A cold start's update, shown in the middle of the window (`main.rs`). A cold start looks
+//! for an update with no window open (`update::fetch_cold_telling`); only when the releases
+//! name a newer version, or one downloaded before is waiting, does the window open, where
+//! it was last closed and as big, showing the download and then the hand-over to the
+//! updater. Should the update not be applied after all, the same window turns into the
+//! viewer ([`Shell::show_viewer`]).
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, Context, DisplayId, IntoElement, Render, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, div, ease_in_out, prelude::*, px,
-    relative, size,
+    Animation, AnimationExt, Context, Entity, IntoElement, Render, Window, WindowControlArea, div,
+    ease_in_out, prelude::*, px, relative,
 };
 
 use crate::theme;
 use crate::update::Heard;
+use crate::viewer::{Page, Viewer};
 
-/// How big the screen is.
-const SIZE: (f32, f32) = (380., 132.);
+/// How wide the update's words and bar are, in the middle of the window.
+const WIDTH: f32 = 380.;
 
 /// What the screen says is happening.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    /// Asking the releases whether there is anything newer.
-    Checking,
     /// Downloading this version: how much of it is down, from 0 to 1.
     Downloading(String, f32),
-    /// Handing the update to the updater, which starts the new version.
-    Installing,
+    /// Handing this version to the updater, which starts it.
+    Installing(String),
 }
 
 pub struct Updating {
@@ -33,20 +33,9 @@ pub struct Updating {
 }
 
 impl Updating {
-    pub fn new() -> Self {
-        Self {
-            stage: Stage::Checking,
-        }
-    }
-
     /// Takes in what the look said.
     pub fn hear(&mut self, heard: Heard) {
         self.stage = next(&self.stage, heard);
-    }
-
-    /// The update is being handed to the updater.
-    pub fn installing(&mut self) {
-        self.stage = Stage::Installing;
     }
 }
 
@@ -64,32 +53,67 @@ fn next(stage: &Stage, heard: Heard) -> Stage {
 /// The screen's heading and the line under it.
 fn words(stage: &Stage) -> (String, String) {
     match stage {
-        Stage::Checking => ("Starting Echo".into(), "Checking for updates".into()),
         Stage::Downloading(version, down) => (
             format!("Updating to v{version}"),
             format!("Downloading, {:.0}%", down * 100.),
         ),
-        Stage::Installing => ("Updating Echo".into(), "Installing".into()),
+        Stage::Installing(version) => (format!("Updating to v{version}"), "Installing".into()),
     }
 }
 
-/// The screen's window: small, in the middle of `display`, and taking the keyboard unless
-/// it was opened to be looked at.
-pub fn options(display: Option<DisplayId>, focus: bool, cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(display, size(px(SIZE.0), px(SIZE.1)), cx);
-    WindowOptions {
-        focus,
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id: display,
-        titlebar: Some(TitlebarOptions {
-            title: Some("Echo".into()),
-            appears_transparent: true,
-            ..Default::default()
-        }),
-        is_resizable: false,
-        is_minimizable: false,
-        app_id: Some("Echo".to_owned()),
-        ..Default::default()
+/// The window a cold start opens for an update: the update, then, if it is not applied
+/// after all, the viewer in its place.
+pub struct Shell {
+    shown: Shown,
+}
+
+enum Shown {
+    Updating(Entity<Updating>),
+    Viewer(Entity<Viewer>),
+}
+
+impl Shell {
+    /// Showing `stage`.
+    pub fn new(stage: Stage, cx: &mut Context<Self>) -> Self {
+        Self {
+            shown: Shown::Updating(cx.new(|_| Updating { stage })),
+        }
+    }
+
+    /// Takes in what the look said.
+    pub fn hear(&mut self, heard: Heard, cx: &mut Context<Self>) {
+        if let Shown::Updating(updating) = &self.shown {
+            updating.update(cx, |updating, cx| {
+                updating.hear(heard);
+                cx.notify();
+            });
+        }
+    }
+
+    /// `version` is being handed to the updater.
+    pub fn installing(&mut self, version: String, cx: &mut Context<Self>) {
+        if let Shown::Updating(updating) = &self.shown {
+            updating.update(cx, |updating, cx| {
+                updating.stage = Stage::Installing(version);
+                cx.notify();
+            });
+        }
+    }
+
+    /// The update was not applied: the window becomes the viewer, opened on `page`.
+    pub fn show_viewer(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = Shown::Viewer(cx.new(|cx| Viewer::new(page, window, cx)));
+        cx.notify();
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let shown = div().size_full();
+        match &self.shown {
+            Shown::Updating(updating) => shown.child(updating.clone()),
+            Shown::Viewer(viewer) => shown.child(viewer.clone()),
+        }
     }
 }
 
@@ -112,7 +136,7 @@ impl Render for Updating {
                     .bg(theme::accent()),
             ),
             // Not known how long: a short piece of the bar sweeps across it.
-            Stage::Checking | Stage::Installing => track.child(
+            Stage::Installing(_) => track.child(
                 div()
                     .absolute()
                     .top_0()
@@ -134,15 +158,20 @@ impl Render for Updating {
             .window_control_area(WindowControlArea::Drag)
             .size_full()
             .flex()
-            .flex_col()
+            .items_center()
             .justify_center()
-            .gap_2()
-            .px(px(28.))
             .bg(theme::background())
             .text_color(theme::text())
-            .child(div().text_lg().child(heading))
-            .child(div().text_sm().text_color(theme::muted()).child(line))
-            .child(div().pt(px(8.)).child(track))
+            .child(
+                div()
+                    .w(px(WIDTH))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_lg().child(heading))
+                    .child(div().text_sm().text_color(theme::muted()).child(line))
+                    .child(div().pt(px(8.)).child(track)),
+            )
     }
 }
 
@@ -152,13 +181,17 @@ mod tests {
 
     #[test]
     fn the_screen_follows_the_look() {
-        let checking = Stage::Checking;
-        // Nothing newer: it goes on saying it is checking, until the window opens.
-        assert_eq!(next(&checking, Heard::Nothing), Stage::Checking);
-        // Progress before a version is named is not taken for a download.
-        assert_eq!(next(&checking, Heard::Down(40)), Stage::Checking);
-        let named = next(&checking, Heard::Named("0.6.0".into()));
-        assert_eq!(named, Stage::Downloading("0.6.0".into(), 0.));
+        let named = Stage::Downloading("0.6.0".into(), 0.);
+        assert_eq!(
+            next(
+                &Stage::Installing("0.5.0".into()),
+                Heard::Named("0.6.0".into())
+            ),
+            named
+        );
+        // Progress while installing is not taken for a download.
+        let installing = Stage::Installing("0.6.0".into());
+        assert_eq!(next(&installing, Heard::Down(40)), installing);
         assert_eq!(
             next(&named, Heard::Down(40)),
             Stage::Downloading("0.6.0".into(), 0.4)
@@ -172,11 +205,13 @@ mod tests {
 
     #[test]
     fn the_screen_says_what_is_happening() {
-        assert_eq!(words(&Stage::Checking).1, "Checking for updates");
         assert_eq!(
             words(&Stage::Downloading("0.6.0".into(), 0.42)),
             ("Updating to v0.6.0".into(), "Downloading, 42%".into())
         );
-        assert_eq!(words(&Stage::Installing).1, "Installing");
+        assert_eq!(
+            words(&Stage::Installing("0.6.0".into())),
+            ("Updating to v0.6.0".into(), "Installing".into())
+        );
     }
 }

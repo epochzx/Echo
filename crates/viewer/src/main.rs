@@ -39,12 +39,15 @@ use std::time::Duration;
 use echo_core::config::Config;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui::{AnyWindowHandle, App, AsyncApp, TitlebarOptions, WindowOptions, prelude::*, px, size};
+use gpui::{
+    AnyWindowHandle, App, AsyncApp, Entity, Task, TitlebarOptions, WindowHandle, WindowOptions,
+    prelude::*, px, size,
+};
 use gpui_platform::application;
 
 use crate::link::Asked;
 use crate::update::Heard;
-use crate::updating::Updating;
+use crate::updating::{Shell, Stage};
 use crate::viewer::{Page, Viewer};
 
 const USAGE: &str = "usage: echo-viewer [settings|startup]
@@ -120,18 +123,23 @@ fn main() {
         };
         Some(asked)
     };
-    // Opened cold, the one viewer and with no recorder running (at sign-in too): a newer
-    // release is downloaded and applied before the recorder starts and the window shows,
-    // with the updating screen up meanwhile, and the updater opens the new version's
-    // window, as this one was asked to open. Opened with the recorder running, nothing is
-    // applied on its own: the window downloads the update and offers it. Releases slow to
-    // answer: the window opens as ever.
+    // Opened cold, the one viewer and with no recorder running (at sign-in too): before
+    // anything shows, the releases are looked at. Nothing newer: the window opens as ever.
+    // A newer release, or one downloaded before: the window opens showing it downloaded
+    // and handed to the updater, which opens the new version's window as this one was
+    // asked to open. Opened with the recorder running, nothing is applied on its own: the
+    // window downloads the update and offers it.
     let cold = asked.is_some() && automatic && !updated && link::look().is_none();
     application().run(move |cx: &mut App| {
-        if cold || shown("updating") {
+        if shown("updating") {
+            show_updating(cx, looked_at);
+        } else if cold {
             look_first(cx, page, looked_at, asked, arguments);
         } else {
-            open(cx, page, looked_at, asked, None);
+            open(cx, looked_at, asked, move |window, cx| {
+                cx.new(|cx| Viewer::new(page, window, cx))
+            })
+            .detach();
         }
         if !looked_at {
             cx.activate(true);
@@ -139,9 +147,9 @@ fn main() {
     });
 }
 
-/// A cold start's look for an update, with the updating screen up: the update applied and
-/// the viewer ended for the updater, or the screen swapped for the window. With
-/// `ECHO_SHOW=updating`, the screen alone, going through its stages without a look.
+/// A cold start's look for an update, with no window until one is found. Then the window
+/// opens showing it, and the viewer ends for the updater; or, nothing newer or the update
+/// not applied after all, the window opens, or turns into, the viewer.
 fn look_first(
     cx: &mut App,
     page: Page,
@@ -149,61 +157,52 @@ fn look_first(
     asked: Option<UnboundedReceiver<Asked>>,
     arguments: Vec<String>,
 ) {
-    let (display_id, _) = place::opening(cx);
-    let opening = cx.open_window(updating::options(display_id, !looked_at, cx), |_, cx| {
-        cx.new(|_| Updating::new())
-    });
     cx.spawn(async move |cx| {
-        let screen = match opening.await {
-            Ok(screen) => Some(screen),
-            Err(e) => {
-                eprintln!("the updating screen could not be opened: {e}");
-                None
-            }
-        };
-        let tell = |heard: Heard, cx: &mut AsyncApp| {
-            if let Some(screen) = screen {
-                let _ = screen.update(cx, |screen, _, cx| {
-                    screen.hear(heard);
-                    cx.notify();
-                });
-            }
-        };
-        if looked_at {
-            // As a look would go: an answer, a download, the hand-over.
-            let executor = cx.background_executor().clone();
-            let timer = |ms| executor.timer(Duration::from_millis(ms));
-            timer(2000).await;
-            tell(Heard::Named(env!("CARGO_PKG_VERSION").into()), cx);
-            for share in (0..=100).step_by(4) {
-                timer(120).await;
-                tell(Heard::Down(share), cx);
-            }
-            if let Some(screen) = screen {
-                let _ = screen.update(cx, |screen, _, cx| {
-                    screen.installing();
-                    cx.notify();
-                });
-            }
-            return;
-        }
+        let mut asked = asked;
         // The look blocks, so it runs off this thread and what it says is passed back.
         let (said, mut heard) = futures::channel::mpsc::unbounded();
         let looking = cx.background_spawn(async move {
             update::fetch_cold_telling(|heard| {
                 let _ = said.unbounded_send(heard);
             });
-            update::waiting().is_some()
+            update::waiting()
         });
+        let mut shell: Option<WindowHandle<Shell>> = None;
         while let Some(heard) = heard.next().await {
-            tell(heard, cx);
+            if shell.is_none()
+                && let Heard::Named(version) = &heard
+            {
+                let stage = Stage::Downloading(version.clone(), 0.);
+                let asked = asked.take();
+                shell = cx
+                    .update(|cx| {
+                        open(cx, looked_at, asked, |_, cx| {
+                            cx.new(|cx| Shell::new(stage, cx))
+                        })
+                    })
+                    .await;
+            }
+            if let Some(shell) = shell {
+                let _ = shell.update(cx, |shell, _, cx| shell.hear(heard, cx));
+            }
         }
-        if looking.await {
-            if let Some(screen) = screen {
-                let _ = screen.update(cx, |screen, _, cx| {
-                    screen.installing();
-                    cx.notify();
-                });
+        if let Some(version) = looking.await {
+            // Downloaded at an earlier opening, with the releases out of reach now: the
+            // window opens for the hand-over alone.
+            match shell {
+                Some(shell) => {
+                    let _ = shell.update(cx, |shell, _, cx| shell.installing(version, cx));
+                }
+                None => {
+                    let asked = asked.take();
+                    shell = cx
+                        .update(|cx| {
+                            open(cx, looked_at, asked, |_, cx| {
+                                cx.new(|cx| Shell::new(Stage::Installing(version), cx))
+                            })
+                        })
+                        .await;
+                }
             }
             let applying = cx.background_spawn(async move {
                 let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -214,20 +213,52 @@ fn look_first(
                 return;
             }
         }
-        cx.update(|cx| open(cx, page, looked_at, asked, screen.map(Into::into)));
+        match shell {
+            Some(shell) => {
+                let _ = shell.update(cx, |shell, window, cx| shell.show_viewer(page, window, cx));
+            }
+            None => cx
+                .update(|cx| {
+                    open(cx, looked_at, asked, move |window, cx| {
+                        cx.new(|cx| Viewer::new(page, window, cx))
+                    })
+                })
+                .detach(),
+        }
     })
     .detach();
 }
 
-/// Opens the window, and once it is open closes `screen`, the updating screen it takes the
-/// place of. The app ends when the last window closes.
-fn open(
+/// `ECHO_SHOW=updating`: the window opens showing an update, going through its stages
+/// without a look, and stays at the hand-over.
+fn show_updating(cx: &mut App, looked_at: bool) {
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+    let stage = Stage::Downloading(version.clone(), 0.);
+    let opening = open(cx, looked_at, None, |_, cx| {
+        cx.new(|cx| Shell::new(stage, cx))
+    });
+    cx.spawn(async move |cx| {
+        let Some(shell) = opening.await else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        for share in (0..=100).step_by(4) {
+            executor.timer(Duration::from_millis(120)).await;
+            let _ = shell.update(cx, |shell, _, cx| shell.hear(Heard::Down(share), cx));
+        }
+        let _ = shell.update(cx, |shell, _, cx| shell.installing(version, cx));
+    })
+    .detach();
+}
+
+/// Opens the window with `root` in it, where it was last closed and as big. The app ends
+/// when it closes. The window once open, or `None`.
+fn open<V: Render>(
     cx: &mut App,
-    page: Page,
     looked_at: bool,
     asked: Option<UnboundedReceiver<Asked>>,
-    screen: Option<AnyWindowHandle>,
-) {
+    root: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
+) -> Task<Option<WindowHandle<V>>> {
     // Where it was last closed, and as big.
     let (display_id, window_bounds) = place::opening(cx);
     let opening = cx.open_window(
@@ -251,44 +282,9 @@ fn open(
                 place::keep(window, cx);
                 true
             });
-            cx.new(|cx| Viewer::new(page, window, cx))
+            root(window, cx)
         },
     );
-    cx.spawn(async move |cx| {
-        let window = match opening.await {
-            Ok(window) => window,
-            Err(e) => {
-                eprintln!("the window could not be opened: {e}");
-                return;
-            }
-        };
-        // Only now: closing the last window would end the app.
-        if let Some(screen) = screen {
-            let _ = screen.update(cx, |_, screen, _| screen.remove_window());
-        }
-        let Some(mut asked) = asked else {
-            return;
-        };
-        while let Some(asked) = asked.next().await {
-            match asked {
-                Asked::Show => {
-                    let _ = window.update(cx, |_, window, _| {
-                        if let Some(window) = player::own_window(window) {
-                            link::come_forward(window);
-                        }
-                    });
-                }
-                // Exit on the tray icon, which stops the recorder too: a recorder
-                // started to take its place is called off.
-                Asked::Close => cx.update(|cx| {
-                    place::keep_all(cx);
-                    link::call_off_restart();
-                    cx.quit()
-                }),
-            }
-        }
-    })
-    .detach();
     // Closing the window ends the viewer and leaves the recorder, and its tray icon,
     // running, unless the settings say the recorder goes too (Quit on Close). A
     // window opened to be looked at never stops the user's recorder.
@@ -304,4 +300,40 @@ fn open(
         }
     })
     .detach();
+    cx.spawn(async move |cx| {
+        let window = match opening.await {
+            Ok(window) => window,
+            Err(e) => {
+                eprintln!("the window could not be opened: {e}");
+                return None;
+            }
+        };
+        if let Some(asked) = asked {
+            cx.spawn(async move |cx| hear(window.into(), asked, cx).await)
+                .detach();
+        }
+        Some(window)
+    })
+}
+
+/// Does what the open window is asked from outside: come to the front, or close.
+async fn hear(window: AnyWindowHandle, mut asked: UnboundedReceiver<Asked>, cx: &mut AsyncApp) {
+    while let Some(asked) = asked.next().await {
+        match asked {
+            Asked::Show => {
+                let _ = window.update(cx, |_, window, _| {
+                    if let Some(window) = player::own_window(window) {
+                        link::come_forward(window);
+                    }
+                });
+            }
+            // Exit on the tray icon, which stops the recorder too: a recorder
+            // started to take its place is called off.
+            Asked::Close => cx.update(|cx| {
+                place::keep_all(cx);
+                link::call_off_restart();
+                cx.quit()
+            }),
+        }
+    }
 }
