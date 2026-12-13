@@ -150,6 +150,10 @@ fn wait_cold(heard: &Receiver<bool>, answer: Duration, download: Duration) -> bo
 /// is nothing newer. Blocks while it downloads.
 pub fn check() -> Result<Option<String>, String> {
     let manager = manager().ok_or("this copy of Echo was not installed")?;
+    // A cold start's download still going would hold Velopack's lock: it ends first.
+    if let Some(looking) = COLD.lock().ok().and_then(|mut cold| cold.take()) {
+        let _ = looking.join();
+    }
     let found = manager
         .check_for_updates()
         .map_err(|e| format!("the releases could not be reached: {e}"))?;
