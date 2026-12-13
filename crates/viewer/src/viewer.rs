@@ -250,7 +250,7 @@ impl Viewer {
             self.problem = Some(if game_open {
                 "Can't update when a game is open, close your game and try again".into()
             } else {
-                "Echo updates once no game is open and nothing is being recorded.".into()
+                "Can't update when recording. End your recording and try again".into()
             });
             cx.notify();
             return;
