@@ -125,6 +125,8 @@ $counterPaths = [ordered]@{
     gpuShared = '\GPU Process Memory(*)\Shared Usage'
     sysUtil   = '\Processor Information(_Total)\% Processor Utility'
     sysTime   = '\Processor Information(_Total)\% Processor Time'
+    # The card's whole VRAM in use: it does not over-read per capture started, as a process's does.
+    sysVram   = '\GPU Adapter Memory(*)\Dedicated Usage'
 }
 $groups = 'ui', 'recorder'
 $gpuTypes = '3d', 'videoencode', 'videodecode', 'copy'
@@ -375,6 +377,8 @@ while ($sw.Elapsed.TotalSeconds -lt $Duration) {
     $row['sys_cpu_time_pct'] = if ($null -ne $sysCpuTime) { [math]::Round($sysCpuTime, 2) } else { $null }
     $row['sys_gpu_3d_pct'] = if ($gpuSeen) { [math]::Round([double]$sysGpu['3d'], 2) } else { $null }
     $row['sys_gpu_videoencode_pct'] = if ($gpuSeen) { [math]::Round([double]$sysGpu['videoencode'], 2) } else { $null }
+    # One instance per adapter; the card in use holds the most.
+    $row['sys_gpu_dedicated_mb'] = if ($d.sysVram.Count) { [math]::Round(($d.sysVram.Values | Measure-Object -Maximum).Maximum / 1MB, 1) } else { $null }
     $row['sampler_cpu_core_pct'] = if ($null -ne $selfCpu) { [math]::Round($selfCpu, 2) } else { $null }
     $rows.Add([pscustomobject]$row)
 
@@ -520,6 +524,7 @@ $md.Add((& $fmt 'sys_cpu_time_pct' 'System CPU time, %'))
 $md.Add((& $fmt 'sys_cpu_utility_pct' 'System CPU utility, % (Task Manager figure, uncapped)'))
 $md.Add((& $fmt 'sys_gpu_3d_pct' 'System GPU 3D, busiest engine, %'))
 $md.Add((& $fmt 'sys_gpu_videoencode_pct' 'System GPU video encode, busiest engine, %'))
+$md.Add((& $fmt 'sys_gpu_dedicated_mb' 'System GPU dedicated memory (whole card), MB'))
 $md.Add((& $fmt 'sampler_cpu_core_pct' 'This sampler, % of one core'))
 $md.Add('')
 $md.Add('## Per process (means)')
