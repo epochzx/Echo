@@ -107,13 +107,25 @@ impl SteamGames {
     ///
     /// ⚠️ As little documented as [`Self::icon_of`]'s.
     pub fn art_of(&self, program: &Path) -> Option<PathBuf> {
-        const ART: &str = "library_hero.jpg";
+        self.picture_of(program, "library_hero.jpg")
+    }
+
+    /// Steam's wordmark of the game `program` belongs to, the game's title drawn on
+    /// nothing that Steam lays over the wide picture: `logo.png`, kept as
+    /// [`Self::art_of`]'s picture is.
+    pub fn wordmark_of(&self, program: &Path) -> Option<PathBuf> {
+        self.picture_of(program, "logo.png")
+    }
+
+    /// The newest file named `name` in the folder of pictures of the game `program`
+    /// belongs to, or in a folder inside that one.
+    fn picture_of(&self, program: &Path, name: &str) -> Option<PathBuf> {
         let folder = self.pictures.join(&self.game_of(program)?.number);
         let inside = fs::read_dir(&folder)
             .ok()?
             .flatten()
-            .map(|entry| entry.path().join(ART));
-        std::iter::once(folder.join(ART))
+            .map(|entry| entry.path().join(name));
+        std::iter::once(folder.join(name))
             .chain(inside)
             .filter_map(|file| {
                 let about = fs::metadata(&file).ok().filter(fs::Metadata::is_file)?;
@@ -442,6 +454,14 @@ mod tests {
         assert_eq!(games.art_of(&bf6), Some(pictures.join("library_hero.jpg")));
         assert_eq!(games.art_of(&deep), None);
         assert_eq!(games.art_of(Path::new("C:\\Windows\\notepad.exe")), None);
+
+        // Its wordmark is `logo.png`, kept the same way.
+        assert_eq!(games.wordmark_of(&bf6), Some(pictures.join("logo.png")));
+        fs::remove_file(pictures.join("logo.png")).unwrap();
+        assert_eq!(games.wordmark_of(&bf6), None);
+        fs::write(inside.join("logo.png"), "").unwrap();
+        assert_eq!(games.wordmark_of(&bf6), Some(inside.join("logo.png")));
+        assert_eq!(games.wordmark_of(&deep), None);
         fs::remove_dir_all(&root).unwrap();
     }
 

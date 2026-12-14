@@ -277,6 +277,8 @@ pub struct Titled {
     pub logo: Vec<PathBuf>,
     /// The file holding art of it: Steam's wide picture, for a game Steam has one of.
     pub art: Option<PathBuf>,
+    /// The file holding its wordmark: Steam's, for a game Steam has one of.
+    pub wordmark: Option<PathBuf>,
 }
 
 impl Titles {
@@ -295,6 +297,7 @@ impl Titles {
                 game: false,
                 logo: Vec::new(),
                 art: None,
+                wordmark: None,
             };
         };
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
@@ -317,6 +320,7 @@ impl Titles {
             ),
             game: steam.is_some() || games::in_a_games_folder(&path),
             art: self.steam.art_of(&path),
+            wordmark: self.steam.wordmark_of(&path),
             logo: self
                 .steam
                 .icon_of(&path)

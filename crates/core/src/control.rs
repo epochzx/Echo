@@ -108,6 +108,11 @@ pub struct Status {
     /// picture of.
     #[serde(default)]
     pub art: String,
+    /// The file holding the wordmark of the game being played, its title as a picture to
+    /// stand for its name: Steam's (a PNG on nothing). Empty with no game, and for a game
+    /// Steam has none of.
+    #[serde(default)]
+    pub wordmark: String,
     /// The settings in use. They differ from the file's until the recorder reloads.
     /// ⚠️ Without the games excluded ([`Status::settings`]): a list of any length would
     /// not fit the note's memory.
@@ -163,6 +168,7 @@ mod tests {
                 "C:\\Games\\Steam\\steamapps\\common\\Battlefield 6\\bf6.exe".to_owned(),
             ],
             art: "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\library_hero.jpg".to_owned(),
+            wordmark: "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\logo.png".to_owned(),
             config: Config::default(),
             games: vec![
                 OpenGame {
@@ -184,6 +190,7 @@ mod tests {
             game: None,
             logo: Vec::new(),
             art: String::new(),
+            wordmark: String::new(),
             games: Vec::new(),
             ..status
         };
@@ -196,7 +203,7 @@ mod tests {
         let status = Status::decode(old.as_bytes()).unwrap();
         assert_eq!((status.game, status.games.len()), (None, 0));
         assert!(!status.session);
-        assert!(status.logo.is_empty() && status.art.is_empty());
+        assert!(status.logo.is_empty() && status.art.is_empty() && status.wordmark.is_empty());
     }
 
     #[test]
@@ -210,6 +217,7 @@ mod tests {
             // Backslashes, which the text may write twice over.
             logo: vec!["\\".repeat(PICTURE_PATH); 2],
             art: "\\".repeat(PICTURE_PATH),
+            wordmark: "\\".repeat(PICTURE_PATH),
             config: Config {
                 library_dir: "x".repeat(260).into(),
                 ..Config::default()
@@ -253,6 +261,7 @@ mod tests {
             game: None,
             logo: Vec::new(),
             art: String::new(),
+            wordmark: String::new(),
             config: Config::default(),
             games: Vec::new(),
         };

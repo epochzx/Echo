@@ -408,6 +408,7 @@ mod tests {
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 art: "C:\\Games\\library_hero.jpg".to_owned(),
+                wordmark: "C:\\Games\\logo.png".to_owned(),
                 config,
                 games: Vec::new(),
             }
@@ -469,6 +470,7 @@ mod tests {
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 art: String::new(),
+                wordmark: String::new(),
                 config,
                 games: Vec::new(),
             }
@@ -543,6 +545,7 @@ mod tests {
                 game: Some(1),
                 logo: Vec::new(),
                 art: String::new(),
+                wordmark: String::new(),
                 config,
                 games: titles
                     .iter()
