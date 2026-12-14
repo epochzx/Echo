@@ -15,26 +15,19 @@ use echo_core::config::Config;
 use echo_core::games::tidy;
 use echo_core::library::folder_name;
 use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageReader, RgbImage, RgbaImage};
+use image::{ImageReader, RgbImage};
 use serde_json::Value;
 
-use crate::logo;
 use crate::web::{self, Answer};
 
 /// SteamGridDB's API. The key is sent here and nowhere else.
 const API: &str = "https://www.steamgriddb.com/api/v2";
 /// The kinds of picture file that can be read, by the end of their names.
 const KINDS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
-/// Those of them that can be see-through, which a wordmark must be.
-const SEE_THROUGH: [&str; 2] = ["png", "webp"];
 /// The most a list of games or pictures, and a picture, may weigh.
 const MOST_LIST: usize = 4 * 1024 * 1024;
 const MOST_PICTURE: usize = 32 * 1024 * 1024;
-/// The most pixels a picture may have to be fetched: a small file can hold a huge
-/// picture, which would take hundreds of megabytes to read.
-const MOST_PIXELS: u64 = 16_000_000;
 /// A fetched picture is kept no wider than this: as wide as Steam's own.
 const WIDEST: u32 = 1920;
 /// How many of a game's pictures are tried before giving up on it for now.
@@ -133,7 +126,7 @@ fn find_with(
     if nothing.exists() {
         return None;
     }
-    match look_up(game, key, HEROES, fetch) {
+    match look_up(game, key, fetch) {
         Ok(Some(picture)) => match keep(&picture, &file) {
             Ok(()) => Some(file),
             Err(e) => {
@@ -154,115 +147,13 @@ fn find_with(
     }
 }
 
-/// The game's wordmark, its title drawn on nothing, as it is kept: trimmed to what is
-/// drawn, and only one that can stand for the name in the bar (`logo::wordmark`). `steam`
-/// is Steam's wordmark of the game, empty if it has none; `folder` is where fetched
-/// pictures are kept. `None` if there is none that can be used.
-///
-/// With a `key`, a game with none that can be used is looked up on SteamGridDB, which can
-/// take a while: call this off the window's thread.
-pub fn find_wordmark(
-    game: &str,
-    steam: &str,
-    folder: &Path,
-    key: Option<&str>,
-) -> Option<RgbaImage> {
-    find_wordmark_with(game, steam, folder, key, web::get)
-}
-
-/// [`find_wordmark`], fetching with `fetch` (an address, the key to send with it, the most
-/// bytes).
-fn find_wordmark_with(
-    game: &str,
-    steam: &str,
-    folder: &Path,
-    key: Option<&str>,
-    fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
-) -> Option<RgbaImage> {
-    let read = |file: &Path| {
-        let picture = image::open(file).ok()?.into_rgba8();
-        logo::wordmark(&picture)
-    };
-    // Steam's own comes first, as its wide picture does.
-    if !steam.is_empty()
-        && let Some(wordmark) = read(Path::new(steam))
-    {
-        return Some(wordmark);
-    }
-    let name = folder_name(game);
-    // Fetched before. Named apart from the wide picture, which is looked for by its own
-    // name alone.
-    let file = folder.join(format!("{name}.logo.png"));
-    if file.is_file() {
-        return read(&file);
-    }
-    let key = key?;
-    let _looking = LOOKING.lock().unwrap_or_else(PoisonError::into_inner);
-    if file.is_file() {
-        return read(&file);
-    }
-    // Looked up before, and SteamGridDB had none that can be used. Apart from the wide
-    // picture's mark: a game can have the one and not the other.
-    let nothing = folder.join(format!("{name}.logo.none"));
-    if nothing.exists() {
-        return None;
-    }
-    match look_up(game, key, LOGOS, fetch) {
-        Ok(Some(wordmark)) => {
-            if let Err(e) = keep_png(&wordmark, &file) {
-                eprintln!("wordmark of {game} could not be kept: {e}");
-            }
-            Some(wordmark)
-        }
-        Ok(None) => {
-            let _ = fs::create_dir_all(folder).and_then(|()| fs::write(&nothing, ""));
-            None
-        }
-        Err(why) => {
-            eprintln!("wordmark of {game} could not be looked up: {why}");
-            None
-        }
-    }
-}
-
-/// A kind of picture SteamGridDB keeps of a game, and how one is told apart and read.
-struct Kind<T> {
-    /// Its part of the address: `/<it>/game/<id>`.
-    called: &'static str,
-    /// The addresses of the ones worth trying, the best first.
-    sift: fn(&[Value]) -> Vec<String>,
-    /// The picture in a fetched file: `Ok(None)` for one that can be read but not used.
-    read: fn(&[u8]) -> Result<Option<T>, String>,
-    /// How many are tried before giving up on the game for now.
-    tries: usize,
-}
-
-/// The wide picture behind a game's name.
-const HEROES: Kind<RgbImage> = Kind {
-    called: "heroes",
-    sift: |pictures| pictures_among(pictures, Shape::Wide),
-    read: |file| picture_in(file).map(Some),
-    tries: TRIES,
-};
-
-/// The game's wordmark. More are tried than of the wide pictures, as many are stacked
-/// on lines or dark, which are found only once fetched.
-const LOGOS: Kind<RgbaImage> = Kind {
-    called: "logos",
-    sift: |pictures| pictures_among(pictures, Shape::OnNothing),
-    read: |file| Ok(logo::wordmark(&decoded(file)?.into_rgba8())),
-    tries: 6,
-};
-
-/// Asks SteamGridDB for a picture of `game` of this kind. `Ok(None)` when it knows no
-/// such game or has no picture of it that can be used; an error when it could not be
-/// asked.
-fn look_up<T>(
+/// Asks SteamGridDB for a wide picture of `game`. `Ok(None)` when it knows no such game or
+/// has no picture of it that can be used; an error when it could not be asked.
+fn look_up(
     game: &str,
     key: &str,
-    kind: Kind<T>,
     fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
-) -> Result<Option<T>, String> {
+) -> Result<Option<RgbImage>, String> {
     let ask = |address: &str| listed(&fetch(address, Some(key), MOST_LIST)?);
     let games = ask(&format!(
         "{API}/search/autocomplete/{}",
@@ -271,21 +162,19 @@ fn look_up<T>(
     let Some(id) = game_among(&games, game) else {
         return Ok(None);
     };
-    let pictures = ask(&format!("{API}/{}/game/{id}", kind.called))?;
+    let pictures = ask(&format!("{API}/heroes/game/{id}"))?;
     let mut failed = None;
-    for address in (kind.sift)(&pictures).into_iter().take(kind.tries) {
+    for address in pictures_among(&pictures).into_iter().take(TRIES) {
         // The picture itself is fetched without the key.
         let read = fetch(&address, None, MOST_PICTURE).and_then(|answer| {
             if answer.status == 200 {
-                (kind.read)(&answer.body)
+                picture_in(&answer.body)
             } else {
                 Err(format!("status {} for a picture", answer.status))
             }
         });
         match read {
-            Ok(Some(picture)) => return Ok(Some(picture)),
-            // Read, and of no use: no reason to ask again.
-            Ok(None) => {}
+            Ok(picture) => return Ok(Some(picture)),
             Err(why) => failed = Some(why),
         }
     }
@@ -338,20 +227,9 @@ fn plain(title: &str) -> String {
         .collect()
 }
 
-/// What is asked of a picture before it is fetched.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    /// Wide, as the art behind the name is: by the size SteamGridDB gives.
-    Wide,
-    /// On nothing, as a wordmark is: a kind of file that can be see-through. Its shape is
-    /// told only once it is fetched and trimmed.
-    OnNothing,
-}
-
 /// The addresses of a game's pictures worth trying, the best liked first. Left out: one
-/// that is not a still picture this app can read, not of that shape, or marked as not
-/// for everyone.
-fn pictures_among(pictures: &[Value], shape: Shape) -> Vec<String> {
+/// that is not a still picture this app can read, not wide, or marked as not for everyone.
+fn pictures_among(pictures: &[Value]) -> Vec<String> {
     let marked = |picture: &Value, mark: &str| {
         picture[mark] == Value::Bool(true)
             || picture["tags"]
@@ -368,26 +246,15 @@ fn pictures_among(pictures: &[Value], shape: Shape) -> Vec<String> {
         .filter(|picture| {
             // A size that is not given is taken on trust.
             match (picture["width"].as_u64(), picture["height"].as_u64()) {
-                (Some(width), Some(height)) if width * height > MOST_PIXELS => false,
-                (Some(width), Some(height)) if shape == Shape::Wide => {
-                    width >= 600 && width >= height * 2
-                }
+                (Some(width), Some(height)) => width >= 600 && width >= height * 2,
                 _ => true,
             }
-        })
-        // A wordmark in another language than the window's spells another name.
-        .filter(|picture| {
-            shape == Shape::Wide || picture["language"].as_str().is_none_or(|it| it == "en")
         })
         .filter_map(|picture| {
             let address = picture["url"].as_str()?;
             let file = address.split(['?', '#']).next()?;
             let kind = file.rsplit_once('.')?.1.to_lowercase();
-            let kinds: &[&str] = match shape {
-                Shape::Wide => &KINDS,
-                Shape::OnNothing => &SEE_THROUGH,
-            };
-            kinds
+            KINDS
                 .contains(&kind.as_str())
                 .then(|| (picture["score"].as_i64().unwrap_or(0), address.to_owned()))
         })
@@ -397,18 +264,14 @@ fn pictures_among(pictures: &[Value], shape: Shape) -> Vec<String> {
     usable.into_iter().map(|(_, address)| address).collect()
 }
 
-/// The picture in a fetched file, as it is.
-fn decoded(file: &[u8]) -> Result<DynamicImage, String> {
-    ImageReader::new(Cursor::new(file))
+/// The picture in a fetched file, no wider than [`WIDEST`].
+fn picture_in(file: &[u8]) -> Result<RgbImage, String> {
+    let picture = ImageReader::new(Cursor::new(file))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
-        .map_err(|e| format!("a picture that cannot be read: {e}"))
-}
-
-/// The picture in a fetched file, no wider than [`WIDEST`].
-fn picture_in(file: &[u8]) -> Result<RgbImage, String> {
-    let picture = decoded(file)?.into_rgb8();
+        .map_err(|e| format!("a picture that cannot be read: {e}"))?
+        .into_rgb8();
     if picture.width() == 0 || picture.height() == 0 {
         return Err("a picture of no size".to_owned());
     }
@@ -421,35 +284,18 @@ fn picture_in(file: &[u8]) -> Result<RgbImage, String> {
     })
 }
 
-/// Writes a picture as a JPEG at `file`, whole or not at all.
-fn keep(picture: &RgbImage, file: &Path) -> io::Result<()> {
-    keep_with(file, |to| {
-        JpegEncoder::new_with_quality(to, 88)
-            .encode_image(picture)
-            .map_err(io::Error::other)
-    })
-}
-
-/// Writes a picture as a PNG at `file`, see-through where it is, whole or not at all.
-fn keep_png(picture: &RgbaImage, file: &Path) -> io::Result<()> {
-    keep_with(file, |to| {
-        picture
-            .write_with_encoder(PngEncoder::new(to))
-            .map_err(io::Error::other)
-    })
-}
-
-/// Writes a file at `file` with `write`, whole or not at all: under another name first,
+/// Writes a picture as a JPEG at `file`, whole or not at all: under another name first,
 /// then given its own.
-fn keep_with(
-    file: &Path,
-    write: impl FnOnce(io::BufWriter<fs::File>) -> io::Result<()>,
-) -> io::Result<()> {
+fn keep(picture: &RgbImage, file: &Path) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
     let unfinished = file.with_extension("partial");
-    let written = fs::File::create(&unfinished).and_then(|to| write(io::BufWriter::new(to)));
+    let written = fs::File::create(&unfinished).and_then(|to| {
+        JpegEncoder::new_with_quality(io::BufWriter::new(to), 88)
+            .encode_image(picture)
+            .map_err(io::Error::other)
+    });
     written
         .and_then(|()| fs::rename(&unfinished, file))
         .inspect_err(|_| {
@@ -612,144 +458,17 @@ mod tests {
                 {"id": 5, "score": 30, "url": "https://cdn.example/e.png", "tags": ["humor"]},
                 {"id": 6, "score": 20, "url": "https://cdn.example/f.png", "width": 600, "height": 900},
                 {"id": 7, "score": 2, "url": "https://cdn.example/g.WEBP"},
-                {"id": 8, "score": 60},
-                {"id": 9, "score": 70, "url": "https://cdn.example/h.png", "width": 20000, "height": 3690},
-                {"id": 10, "score": 1, "url": "https://cdn.example/i.png", "language": "zh"}]"#,
+                {"id": 8, "score": 60}]"#,
         );
         assert_eq!(
-            pictures_among(&pictures, Shape::Wide),
+            pictures_among(&pictures),
             [
                 "https://cdn.example/b.jpg?x=1",
-                "https://cdn.example/a.png",
-                "https://cdn.example/g.WEBP",
-                "https://cdn.example/i.png"
-            ]
-        );
-        assert!(pictures_among(&[], Shape::Wide).is_empty());
-        // A wordmark may be of any shape until it is trimmed, and never a JPEG, which
-        // cannot be see-through, nor in another language.
-        assert_eq!(
-            pictures_among(&pictures, Shape::OnNothing),
-            [
-                "https://cdn.example/f.png",
                 "https://cdn.example/a.png",
                 "https://cdn.example/g.WEBP"
             ]
         );
-    }
-
-    /// A wordmark of white bars on nothing, `wide` by `high`, as a PNG file's bytes.
-    fn wordmark_png(wide: u32, high: u32) -> Vec<u8> {
-        let picture = RgbaImage::from_fn(wide, high, |x, _| {
-            image::Rgba(if x % 2 == 0 {
-                [255, 255, 255, 255]
-            } else {
-                [0, 0, 0, 0]
-            })
-        });
-        let mut file = Vec::new();
-        picture
-            .write_with_encoder(PngEncoder::new(&mut file))
-            .unwrap();
-        file
-    }
-
-    #[test]
-    fn steams_wordmark_comes_first_if_it_can_be_used() {
-        let folder = scratch("wordmark-steam");
-        fs::create_dir_all(&folder).unwrap();
-        let never = |_: &str, _: Option<&str>, _: usize| -> Result<Answer, String> {
-            panic!("nothing should be fetched")
-        };
-        let steam = folder.join("logo.png");
-        fs::write(&steam, wordmark_png(400, 100)).unwrap();
-        let steam = steam.display().to_string();
-        let found = find_wordmark_with("Battlefield 6", &steam, &folder, Some(KEY), never);
-        assert_eq!(found.map(|it| it.dimensions()), Some((399, 100)));
-        // A stacked one of Steam's, with no key: none, and the name stands alone.
-        let stacked = folder.join("stacked.png");
-        fs::write(&stacked, wordmark_png(100, 100)).unwrap();
-        let stacked = stacked.display().to_string();
-        assert!(find_wordmark_with("Battlefield 6", &stacked, &folder, None, never).is_none());
-        // One kept before is used without a key, and the wide picture's is not taken
-        // for it, nor its mark of having none.
-        fs::write(folder.join("Mini Metro.jpg"), jpeg(1920, 620)).unwrap();
-        fs::write(folder.join("Mini Metro.none"), "").unwrap();
-        assert!(find_wordmark_with("Mini Metro", "", &folder, None, never).is_none());
-        fs::write(folder.join("Mini Metro.logo.png"), wordmark_png(300, 60)).unwrap();
-        assert!(find_wordmark_with("Mini Metro", "", &folder, None, never).is_some());
-        fs::write(folder.join("Roblox.logo.none"), "").unwrap();
-        assert!(find_wordmark_with("Roblox", "", &folder, Some(KEY), never).is_none());
-        fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
-    fn a_wordmark_is_looked_up_past_those_that_cannot_be_used() {
-        let folder = scratch("wordmark-fetched");
-        let asked = RefCell::new(Vec::new());
-        let fetch = |address: &str, key: Option<&str>, _: usize| {
-            asked
-                .borrow_mut()
-                .push((address.to_owned(), key.map(str::to_owned)));
-            match address.rsplit('/').next().unwrap() {
-                "Mini%20Metro" => answer(
-                    200,
-                    r#"{"success": true, "data": [{"id": 77, "name": "Mini Metro"}]}"#,
-                ),
-                "77" if address.contains("/logos/") => answer(
-                    200,
-                    r#"{"success": true, "data": [
-                        {"score": 9, "url": "https://cdn.example/stacked.png"},
-                        {"score": 5, "url": "https://cdn.example/photo.jpg"},
-                        {"score": 1, "url": "https://cdn.example/wide.png"}]}"#,
-                ),
-                "stacked.png" => Ok(Answer {
-                    status: 200,
-                    body: wordmark_png(120, 120),
-                }),
-                "wide.png" => Ok(Answer {
-                    status: 200,
-                    body: wordmark_png(500, 100),
-                }),
-                _ => answer(404, "{}"),
-            }
-        };
-        let found = find_wordmark_with("Mini Metro", "", &folder, Some(KEY), fetch).unwrap();
-        assert_eq!(found.dimensions(), (499, 100));
-        // Kept as a PNG, see-through, under its own name.
-        let kept = image::open(folder.join("Mini Metro.logo.png"))
-            .unwrap()
-            .into_rgba8();
-        assert_eq!(kept.dimensions(), (499, 100));
-        assert_eq!(kept.get_pixel(1, 50)[3], 0);
-        let asked = asked.into_inner();
-        assert!(!asked.iter().any(|(address, _)| address.ends_with(".jpg")));
-        for (address, key) in &asked {
-            assert_eq!(key.is_some(), address.starts_with(API), "{address}");
-        }
-        // Every one of a game's wordmarks of no use: remembered as none.
-        let stacked_only = |address: &str, _: Option<&str>, _: usize| {
-            if address.contains("/search/") {
-                answer(
-                    200,
-                    r#"{"success": true, "data": [{"id": 5, "name": "Notepad"}]}"#,
-                )
-            } else if address.contains("/logos/") {
-                answer(
-                    200,
-                    r#"{"success": true, "data": [{"url": "https://cdn.example/s.png"}]}"#,
-                )
-            } else {
-                Ok(Answer {
-                    status: 200,
-                    body: wordmark_png(120, 120),
-                })
-            }
-        };
-        assert!(find_wordmark_with("Notepad", "", &folder, Some(KEY), stacked_only).is_none());
-        assert!(folder.join("Notepad.logo.none").exists());
-        assert!(!folder.join("Notepad.none").exists());
-        fs::remove_dir_all(&folder).unwrap();
+        assert!(pictures_among(&[]).is_empty());
     }
 
     #[test]
@@ -902,10 +621,9 @@ mod tests {
     }
 
     /// Looks a game up on SteamGridDB for real, with the key in the user's key file, and
-    /// prints how it went, its wide picture and then its wordmark. Nothing is kept unless
-    /// `ECHO_TEST_PICTURE` names a PNG to write the wordmark to, and the key is never
-    /// printed: `ECHO_TEST_GAME=<title> cargo test -p echo-viewer looks_a_game_up --
-    /// --ignored --nocapture`.
+    /// prints how it went. Nothing is kept, and the key is never printed:
+    /// `ECHO_TEST_GAME=<title> cargo test -p echo-viewer looks_a_game_up -- --ignored
+    /// --nocapture`.
     #[test]
     #[ignore = "goes online with the user's key: needs ECHO_TEST_GAME"]
     fn looks_a_game_up() {
@@ -923,40 +641,9 @@ mod tests {
             }
             answer
         };
-        match look_up(&game, &key, HEROES, fetch) {
+        match look_up(&game, &key, fetch) {
             Ok(Some(picture)) => println!("a picture {}x{}", picture.width(), picture.height()),
             Ok(None) => println!("no picture of {game}"),
-            Err(why) => println!("could not be looked up: {why}"),
-        }
-        // What SteamGridDB says of each wordmark, which the sifting goes by.
-        let print = |address: &str, key: Option<&str>, most: usize| {
-            let answer = fetch(address, key, most);
-            if address.contains("/logos/")
-                && let Ok(answer) = &answer
-                && let Ok(list) = listed(answer)
-            {
-                for logo in list {
-                    println!(
-                        "  score {} style {} language {} {}x{} {}",
-                        logo["score"],
-                        logo["style"],
-                        logo["language"],
-                        logo["width"],
-                        logo["height"],
-                        logo["url"]
-                    );
-                }
-            }
-            answer
-        };
-        match look_up(&game, &key, LOGOS, print) {
-            Ok(Some(wordmark)) => {
-                println!("a wordmark {}x{}", wordmark.width(), wordmark.height());
-                if let Ok(to) = std::env::var("ECHO_TEST_PICTURE") {
-                    wordmark.save(to).unwrap();
-                }
-            }
-            Ok(None) => println!("no wordmark of {game} that can be used"),
             Err(why) => println!("could not be looked up: {why}"),
         }
     }

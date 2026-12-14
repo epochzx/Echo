@@ -234,17 +234,6 @@ pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
     }
 }
 
-/// Whose wordmark stands for the game's name: the game, and the file holding Steam's
-/// wordmark of it, which is empty for a game Steam has none of. `None` unless the top bar
-/// names a game, so that a display, "Desktop", is never looked up.
-pub fn wordmark(status: Option<&Status>) -> Option<(&str, &str)> {
-    let status = status?;
-    match shown(Some(status)) {
-        Shown::Game(game) => Some((game, &status.wordmark)),
-        _ => None,
-    }
-}
-
 /// Whether a red glow goes behind what the top bar says is clipped, where a game's art
 /// would be: while a whole display is clipped or recorded, which has no game's art.
 pub fn glows(status: Option<&Status>) -> bool {
@@ -419,7 +408,6 @@ mod tests {
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 art: "C:\\Games\\library_hero.jpg".to_owned(),
-                wordmark: "C:\\Games\\logo.png".to_owned(),
                 config,
                 games: Vec::new(),
             }
@@ -449,11 +437,6 @@ mod tests {
             art(Some(&game)),
             Some(("Battlefield 6", "C:\\Games\\library_hero.jpg"))
         );
-        assert_eq!(
-            wordmark(Some(&game)),
-            Some(("Battlefield 6", "C:\\Games\\logo.png"))
-        );
-        assert_eq!(wordmark(None), None);
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
@@ -462,7 +445,6 @@ mod tests {
         for nameless in [&idle, &desktop, &screen] {
             assert!(logo(Some(nameless)).is_empty());
             assert!(art(Some(nameless)).is_none());
-            assert!(wordmark(Some(nameless)).is_none());
         }
         // A red glow stands in for the art while a whole display is clipped, and only
         // then: not while nothing is, nor behind a game, which may yet have art.
@@ -487,7 +469,6 @@ mod tests {
                 game: None,
                 logo: vec!["C:\\Games\\bf6.exe".to_owned()],
                 art: String::new(),
-                wordmark: String::new(),
                 config,
                 games: Vec::new(),
             }
@@ -562,7 +543,6 @@ mod tests {
                 game: Some(1),
                 logo: Vec::new(),
                 art: String::new(),
-                wordmark: String::new(),
                 config,
                 games: titles
                     .iter()

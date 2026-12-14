@@ -837,11 +837,6 @@ impl Session {
                 .map(|file| file.to_string_lossy().into_owned())
                 .filter(|file| file.chars().count() <= PICTURE_PATH)
                 .unwrap_or_default(),
-            wordmark: played
-                .and_then(|game| game.wordmark.as_ref())
-                .map(|file| file.to_string_lossy().into_owned())
-                .filter(|file| file.chars().count() <= PICTURE_PATH)
-                .unwrap_or_default(),
             config: Status::settings(config),
             games: watch
                 .listed(GAMES_LISTED)

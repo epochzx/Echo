@@ -64,7 +64,6 @@ struct Seen {
     game: bool,
     logo: Vec<PathBuf>,
     art: Option<PathBuf>,
-    wordmark: Option<PathBuf>,
 }
 
 /// The game being played.
@@ -80,8 +79,6 @@ pub struct Game {
     pub logo: Vec<PathBuf>,
     /// The file holding art of it, if there is one.
     pub art: Option<PathBuf>,
-    /// The file holding its wordmark, if there is one.
-    pub wordmark: Option<PathBuf>,
     file: String,
 }
 
@@ -96,7 +93,6 @@ impl Game {
             size: (2560, 1440),
             logo: Vec::new(),
             art: None,
-            wordmark: None,
             file: title.to_owned(),
         }
     }
@@ -221,7 +217,6 @@ impl Watch {
             game: (titled.game || also) && !ours && !excluded,
             logo: titled.logo,
             art: titled.art,
-            wordmark: titled.wordmark,
             file,
         })
     }
@@ -291,7 +286,6 @@ impl Open {
                 size,
                 logo: seen.logo.clone(),
                 art: seen.art.clone(),
-                wordmark: seen.wordmark.clone(),
                 file: seen.file.clone(),
             }),
         }
@@ -380,7 +374,6 @@ mod tests {
             game: true,
             logo: Vec::new(),
             art: None,
-            wordmark: None,
         }
     }
 

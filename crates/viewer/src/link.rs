@@ -429,7 +429,6 @@ unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
             game,
             logo: Vec::new(),
             art: String::new(),
-            wordmark: String::new(),
             config: Config::default(),
             games: Vec::new(),
         }

@@ -294,7 +294,6 @@ mod tests {
             game,
             logo: Vec::new(),
             art: String::new(),
-            wordmark: String::new(),
             config: Config::default(),
             games: Vec::new(),
         }

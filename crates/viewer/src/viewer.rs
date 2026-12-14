@@ -21,7 +21,6 @@ use gpui::{
 use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
-use crate::logo::Wordmark;
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
@@ -87,14 +86,9 @@ pub struct Viewer {
     /// and the art once it has been found and made.
     art_of: Option<(String, String)>,
     art: Option<Arc<RenderImage>>,
-    /// The game the wordmark that stands for its name was last looked for, with Steam's
-    /// wordmark of it, and the wordmark once one that can be used has been found.
-    wordmark_of: Option<(String, String)>,
-    wordmark: Option<Wordmark>,
     problem: Option<SharedString>,
     _logo: Task<()>,
     _art: Task<()>,
-    _wordmark: Task<()>,
     _looking: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
@@ -201,12 +195,9 @@ impl Viewer {
             logo: None,
             art_of: None,
             art: None,
-            wordmark_of: None,
-            wordmark: None,
             problem: None,
             _logo: Task::ready(()),
             _art: Task::ready(()),
-            _wordmark: Task::ready(()),
             _looking: looking,
             _switched: Task::ready(()),
             _saved: saved,
@@ -252,7 +243,6 @@ impl Viewer {
         viewer.tell_updates(cx);
         viewer.find_logo(cx);
         viewer.find_art(cx);
-        viewer.find_wordmark(cx);
         viewer.show_recording(cx);
         if let Some(clip) = played {
             viewer.play(clip, window, cx);
@@ -457,7 +447,6 @@ impl Viewer {
             self.recorder = seen;
             self.find_logo(cx);
             self.find_art(cx);
-            self.find_wordmark(cx);
             self.show_recording(cx);
             cx.notify();
         }
@@ -515,7 +504,6 @@ impl Viewer {
         let recording = format::recorded(status).map(|(game, stop)| Recording {
             game: game.to_owned(),
             logo: self.logo.clone(),
-            wordmark: self.wordmark.clone(),
             stop,
         });
         self.gallery
@@ -551,41 +539,6 @@ impl Viewer {
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.art = art.map(Arc::new);
-                    cx.notify();
-                });
-            }),
-        };
-    }
-
-    /// Has the wordmark that stands for the game's name be that of the game the recorder
-    /// now names, found as the art is: off the window's thread, and only when the game is
-    /// another. Until one is found, and with none, the name is written.
-    fn find_wordmark(&mut self, cx: &mut Context<Self>) {
-        let status = self.status();
-        let of = format::wordmark(status).map(|(game, steam)| (game.to_owned(), steam.to_owned()));
-        if of == self.wordmark_of {
-            return;
-        }
-        self.wordmark_of.clone_from(&of);
-        if let Some(old) = self.wordmark.take() {
-            cx.drop_image(old.image, None);
-            // The card of a recording draws it too.
-            self.show_recording(cx);
-        }
-        self._wordmark = match of {
-            None => Task::ready(()),
-            Some((game, steam)) => cx.spawn(async move |this, cx| {
-                let wordmark = cx
-                    .background_spawn(async move {
-                        let key = art::key();
-                        let found =
-                            art::find_wordmark(&game, &steam, &art::folder(), key.as_deref())?;
-                        Some(Wordmark::new(&found))
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.wordmark = wordmark;
-                    this.show_recording(cx);
                     cx.notify();
                 });
             }),
@@ -1182,25 +1135,12 @@ impl Viewer {
                                             .top(px(1.)),
                                     )
                                 })
-                                // The game's wordmark stands for its name where there is
-                                // one that can be read.
                                 .child(
-                                    match self.wordmark.clone() {
-                                        Some(wordmark) => {
-                                            let (wide, high) = wordmark.size(1.);
-                                            img(wordmark.image)
-                                                .flex_none()
-                                                .w(px(wide))
-                                                .h(px(high))
-                                                .into_any_element()
-                                        }
-                                        None => div()
-                                            .max_w(px(240.))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .truncate()
-                                            .child(game)
-                                            .into_any_element(),
-                                    },
+                                    div()
+                                        .max_w(px(240.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(game),
                                 )
                             })
                             .when(!games.is_empty(), |line| {
