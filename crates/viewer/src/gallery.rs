@@ -28,10 +28,11 @@ use jiff::civil::Date;
 use crate::player::{CROP, MICROPHONE_OFF, SPEAKER_OFF, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
-    Autoscroll, ClipAction, Compression, ScrollDrag, Scrollbar, TICK, autoscroll_ending, button,
-    clip_menu, danger_button, dots, icon, icon_by_words, list_box, list_line, toast,
+    Autoscroll, ClipAction, Compression, STAR, STAR_FILLED, ScrollDrag, Scrollbar, TICK,
+    autoscroll_ending, button, clip_menu, danger_button, dots, icon, icon_by_words, list_box,
+    list_line, toast,
 };
-use crate::{files, format, original, theme};
+use crate::{favourites, files, format, original, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
@@ -140,9 +141,17 @@ enum Sort {
     Oldest,
     Largest,
     Smallest,
+    /// The favourites first, then the rest, each newest first.
+    Favourite,
 }
 
-const SORTS: [Sort; 4] = [Sort::Newest, Sort::Oldest, Sort::Largest, Sort::Smallest];
+const SORTS: [Sort; 5] = [
+    Sort::Newest,
+    Sort::Oldest,
+    Sort::Largest,
+    Sort::Smallest,
+    Sort::Favourite,
+];
 
 impl Sort {
     fn label(self) -> &'static str {
@@ -151,6 +160,7 @@ impl Sort {
             Self::Oldest => "Oldest first",
             Self::Largest => "Largest first",
             Self::Smallest => "Smallest first",
+            Self::Favourite => "Favourite",
         }
     }
 
@@ -375,7 +385,10 @@ impl Gallery {
         {
             self.game = None;
         }
-        self.clips = arranged(&self.all, self.game.as_deref(), self.sort);
+        let root = self.library.root();
+        self.clips = arranged(&self.all, self.game.as_deref(), self.sort, |clip| {
+            favourites::is(root, clip)
+        });
         self.live = self
             .recording
             .as_ref()
@@ -408,6 +421,21 @@ impl Gallery {
             Pick::Sort(sort) => self.sort = sort,
         }
         self.apply();
+        cx.notify();
+    }
+
+    /// Makes a clip a favourite, or no longer one, from its star or its menu.
+    fn set_favourite(&mut self, clip: &Path, on: bool, cx: &mut Context<Self>) {
+        favourites::set(self.library.root(), clip, on, cx);
+        self.favourites_changed(cx);
+    }
+
+    /// A clip was made a favourite or no longer one, here or in the player: in that order
+    /// it moves.
+    pub fn favourites_changed(&mut self, cx: &mut Context<Self>) {
+        if self.sort == Sort::Favourite {
+            self.apply();
+        }
         cx.notify();
     }
 
@@ -931,6 +959,8 @@ impl Gallery {
         let for_menu = clip.path.clone();
         let for_button = clip.path.clone();
         let for_circle = clip.path.clone();
+        let for_star = clip.path.clone();
+        let favourite = favourites::is(self.library.root(), &clip.path);
         let menu_open = self
             .menu
             .as_ref()
@@ -1078,12 +1108,29 @@ impl Gallery {
                             .when(!circles_show, |circle| {
                                 circle
                                     .opacity(0.)
-                                    .group_hover(hovered, |style| style.opacity(1.))
+                                    .group_hover(hovered.clone(), |style| style.opacity(1.))
                             })
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                                 // The click is the circle's alone: it does not open the clip.
                                 cx.stop_propagation();
                                 this.toggle(for_circle.clone(), event.modifiers().shift, cx);
+                            })),
+                    )
+                    // A favourite's star is always there; any other card's shows under the
+                    // mouse.
+                    .child(
+                        favourite_star(("favourite", index), favourite)
+                            .absolute()
+                            .top_1()
+                            .right_1()
+                            .when(!favourite, |star| {
+                                star.opacity(0.)
+                                    .group_hover(hovered, |style| style.opacity(1.))
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // The click is the star's alone: it does not open the clip.
+                                cx.stop_propagation();
+                                this.set_favourite(&for_star, !favourite, cx);
                             })),
                     ),
             )
@@ -1175,12 +1222,14 @@ impl Gallery {
         let elsewhere = (self.compressing.is_some() && !under_way) || cropping;
         let held = self.held(&clip);
         let edited = self.about.get(&clip).is_some_and(|about| about.edited());
+        let favourite = favourites::is(self.library.root(), &clip);
         deferred(
             anchored().position(at).snap_to_window().child(
                 clip_menu(
                     Compression::of(under_way, compressed, elsewhere),
                     held,
                     edited,
+                    favourite,
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
                         // Not while ffmpeg is reading it, or about to take its place.
                         ClipAction::Delete | ClipAction::SaveAudio | ClipAction::Restore
@@ -1205,6 +1254,10 @@ impl Gallery {
                                 cx.emit(SaveAudio(asked));
                             }
                             cx.notify();
+                        }
+                        ClipAction::Favourite => {
+                            this.menu = None;
+                            this.set_favourite(&clip, !favourite, cx);
                         }
                         ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
                         ClipAction::Restore => this.restore(clip.clone(), cx),
@@ -1314,6 +1367,7 @@ impl Gallery {
                             .update(cx, |cache, cx| cache.forget(&picture, cx));
                         this.pictures.remove(&clip);
                         this.about.remove(&clip);
+                        favourites::set(this.library.root(), &clip, false, cx);
                         this.problem = None;
                         this.refresh(cx);
                     }
@@ -1363,6 +1417,7 @@ impl Gallery {
                         this.pictures.remove(clip);
                         this.about.remove(clip);
                         this.selected.remove(clip);
+                        favourites::set(this.library.root(), clip, false, cx);
                     }
                 }
                 this.problem = done
@@ -1553,9 +1608,58 @@ fn select_circle(id: impl Into<ElementId>, width: f32, on: bool, rim: Rgba) -> S
         .hover(|style| style.border_color(theme::accent()))
 }
 
+/// How big the star is on a card, and the square round it that takes its click.
+const STAR_SIZE: f32 = 20.;
+const STAR_BOX: f32 = 30.;
+
+/// The star in the top right of a card's picture: outlined in white over a dark star of
+/// its shape, so it shows on a light picture too, and gold under the mouse; filled in gold
+/// on a favourite.
+fn favourite_star(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(STAR_BOX))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(if on {
+            theme::favourite()
+        } else {
+            theme::text()
+        })
+        .hover(|style| style.text_color(theme::favourite()))
+        .child(
+            div()
+                .relative()
+                .size(px(STAR_SIZE))
+                .child(
+                    icon(STAR_FILLED)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .text_size(px(STAR_SIZE))
+                        .text_color(theme::badge()),
+                )
+                .child(
+                    icon(if on { STAR_FILLED } else { STAR })
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .text_size(px(STAR_SIZE)),
+                ),
+        )
+}
+
 /// The clips to show: one game's or every game's, in the order asked for. `all` is newest
-/// first.
-fn arranged(all: &[ClipFile], game: Option<&str>, sort: Sort) -> Vec<ClipFile> {
+/// first. `favourite` says which clips are favourites.
+fn arranged(
+    all: &[ClipFile],
+    game: Option<&str>,
+    sort: Sort,
+    favourite: impl Fn(&Path) -> bool,
+) -> Vec<ClipFile> {
     let mut clips: Vec<ClipFile> = all
         .iter()
         .filter(|clip| game.is_none_or(|game| clip.game == game))
@@ -1567,6 +1671,8 @@ fn arranged(all: &[ClipFile], game: Option<&str>, sort: Sort) -> Vec<ClipFile> {
         // Clips of one size stay newest first.
         Sort::Largest => clips.sort_by_key(|clip| std::cmp::Reverse(clip.size)),
         Sort::Smallest => clips.sort_by_key(|clip| clip.size),
+        // A stable sort: the favourites, and the rest, stay newest first.
+        Sort::Favourite => clips.sort_by_cached_key(|clip| !favourite(&clip.path)),
     }
     clips
 }
@@ -2109,18 +2215,28 @@ mod tests {
             clip("c", "Wardogs", 20, 3),
             clip("d", "apex", 30, 4),
         ];
-        let names = |game, sort| -> String {
-            arranged(&all, game, sort)
-                .iter()
-                .map(|clip| clip.path.to_string_lossy().into_owned())
-                .collect()
+        let in_order = |game, sort, favourites: &str| -> String {
+            arranged(&all, game, sort, |clip| {
+                favourites.contains(clip.to_string_lossy().as_ref())
+            })
+            .iter()
+            .map(|clip| clip.path.to_string_lossy().into_owned())
+            .collect()
         };
+        let names = |game, sort| in_order(game, sort, "");
         assert_eq!(names(None, Sort::Newest), "abcd");
         assert_eq!(names(None, Sort::Oldest), "dcba");
         assert_eq!(names(None, Sort::Largest), "adcb");
         assert_eq!(names(None, Sort::Smallest), "bcad");
         assert_eq!(names(Some("Wardogs"), Sort::Oldest), "ca");
         assert_eq!(names(Some("Nothing"), Sort::Newest), "");
+        // The favourites first, then the rest, each newest first.
+        assert_eq!(in_order(None, Sort::Favourite, "db"), "bdac");
+        assert_eq!(in_order(None, Sort::Favourite, ""), "abcd");
+        assert_eq!(in_order(None, Sort::Favourite, "abcd"), "abcd");
+        assert_eq!(in_order(Some("Wardogs"), Sort::Favourite, "c"), "ca");
+        // Only that order goes by them.
+        assert_eq!(in_order(None, Sort::Newest, "db"), "abcd");
         assert_eq!(games_in(&all), ["apex", "Battlefield 6", "Wardogs"]);
     }
 }

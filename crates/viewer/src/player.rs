@@ -30,7 +30,7 @@ use crate::widgets::{
     list_box, toast,
 };
 use crate::zoom::Zoom;
-use crate::{compress, files, filmstrip, format, original, theme, trim};
+use crate::{compress, favourites, files, filmstrip, format, original, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
 const BAR: f32 = 56.;
@@ -206,6 +206,8 @@ pub enum Event {
     /// Save audio was picked from the clip's menu: the box opens with the sounds heard
     /// here ticked, and saves the part kept between the handles if they were moved.
     SaveAudio(ClipFile, Muted, Option<(Duration, Duration)>),
+    /// The clip was made a favourite, or no longer one, from its menu.
+    Favourited,
     /// Save or Save copy was pressed with a crop asked for. The window crops the clip, so
     /// that it goes on with the player left, and tells the player how far along it is
     /// (`crop_progress`) and when it is done (`crop_ended`); the stop is the player's
@@ -1137,6 +1139,12 @@ impl Player {
                 });
                 cx.emit(Event::SaveAudio(self.clip.clone(), self.muted(), kept));
             }
+            ClipAction::Favourite => {
+                let root = self.library.root();
+                let on = !favourites::is(root, &self.clip.path);
+                favourites::set(root, &self.clip.path, on, cx);
+                cx.emit(Event::Favourited);
+            }
             ClipAction::ShowInFolder => self.show_in_folder(cx),
             ClipAction::Delete => self.delete(window, cx),
         }
@@ -1178,6 +1186,7 @@ impl Player {
                     // that is gone. Told after the change: leaving is the last thing the
                     // window hears from here.
                     Ok(()) => {
+                        favourites::set(this.library.root(), &clip, false, cx);
                         cx.emit(Event::Changed(clip));
                         cx.emit(Event::Closed);
                     }
@@ -1876,6 +1885,7 @@ impl Player {
                                 ),
                                 self.compressing || self.crop_saving.is_some(),
                                 self.edited,
+                                favourites::is(self.library.root(), &self.clip.path),
                                 cx.listener(|this, action: &ClipAction, window, cx| {
                                     this.asked(*action, window, cx);
                                 }),

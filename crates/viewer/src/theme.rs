@@ -85,6 +85,11 @@ pub fn smaller() -> Rgba {
     rgb(0x4ade80)
 }
 
+/// A favourite's star: on its card, and in its menu.
+pub fn favourite() -> Rgba {
+    rgb(0xfacc15)
+}
+
 /// Behind a clip's length, over its picture.
 pub fn badge() -> Rgba {
     rgba(0x000000b8)

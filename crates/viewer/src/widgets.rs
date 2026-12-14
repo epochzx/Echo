@@ -294,6 +294,9 @@ const AUDIO: &str = "\u{e8d6}";
 const FOLDER: &str = "\u{e838}";
 const RESTORE: &str = "\u{e7a7}";
 const DELETE: &str = "\u{e74d}";
+/// Windows' star, outlined and filled: a clip that is not a favourite, and one that is.
+pub const STAR: &str = "\u{e734}";
+pub const STAR_FILLED: &str = "\u{e735}";
 
 /// What a clip's menu can be asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +304,8 @@ pub enum ClipAction {
     Compress,
     /// Some of the clip's sounds, saved as an audio file of their own.
     SaveAudio,
+    /// The clip made a favourite, or no longer one.
+    Favourite,
     ShowInFolder,
     /// The clip as it was recorded, back from the Recycle Bin in place of its edit.
     Restore,
@@ -392,10 +397,12 @@ pub fn list_line(id: impl Into<ElementId>, picked: bool) -> Stateful<Div> {
 /// clip being compressed or cropped: written in its place, it cannot have its sounds
 /// saved or go to the Recycle Bin meanwhile, and those lines are dimmed. `edited` is for a
 /// clip the viewer has cut, compressed or cropped: only that has an original to restore.
+/// `favourite` is for a clip that is one: its line takes the mark away.
 pub fn clip_menu(
     compression: Compression,
     held: bool,
     edited: bool,
+    favourite: bool,
     asked: impl Fn(&ClipAction, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let asked = Rc::new(asked);
@@ -421,6 +428,8 @@ pub fn clip_menu(
         } else {
             menu_item("save-audio", AUDIO, "Save audio").on_click(ask(ClipAction::SaveAudio))
         })
+        // Nothing is written into the clip, so a held one can be marked too.
+        .child(favourite_menu_item(favourite).on_click(ask(ClipAction::Favourite)))
         .child(
             menu_item("show", FOLDER, "Open File Location").on_click(ask(ClipAction::ShowInFolder)),
         )
@@ -454,6 +463,29 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str) -> Stat
                 .text_size(px(14.))
                 .text_color(theme::muted()),
         )
+        .child(label)
+}
+
+/// The line of a clip's menu that makes it a favourite, or, with its star filled in gold,
+/// takes the mark away.
+fn favourite_menu_item(favourite: bool) -> Stateful<Div> {
+    let (glyph, color, label) = if favourite {
+        (STAR_FILLED, theme::favourite(), "Unfavourite")
+    } else {
+        (STAR, theme::muted(), "Favourite")
+    };
+    div()
+        .id("favourite")
+        .h(px(32.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded_sm()
+        .text_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon_by_words(glyph).text_size(px(14.)).text_color(color))
         .child(label)
 }
 

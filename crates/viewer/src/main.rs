@@ -10,6 +10,7 @@ mod compress;
 mod compressing;
 mod crop;
 mod cursor;
+mod favourites;
 mod files;
 mod filmstrip;
 mod format;

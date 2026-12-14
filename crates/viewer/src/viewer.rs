@@ -681,6 +681,10 @@ impl Viewer {
                 player::Event::SaveAudio(clip, muted, part) => {
                     this.save_audio(clip.clone(), Some(*muted), *part, window, cx);
                 }
+                player::Event::Favourited => {
+                    this.gallery
+                        .update(cx, |gallery, cx| gallery.favourites_changed(cx));
+                }
             },
         ));
         self.player = Some(player);
