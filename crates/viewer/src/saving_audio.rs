@@ -221,27 +221,38 @@ impl SavingAudio {
             .flex_col()
             .gap_4()
             .when(self.held.is_some(), |asking| {
-                let both = all & (PC | GAME) == (PC | GAME);
+                let has_pc = all & PC != 0;
+                let has_game = all & GAME != 0;
                 let has_voices = all & (MIC | DISCORD) != 0;
                 let mut rows: Vec<gpui::AnyElement> = Vec::new();
-                for (sound, name) in [(PC, "All audio"), (GAME, "Game only")] {
-                    if all & sound != 0 {
-                        rows.push(self.sound_line(sound, name, cx).into_any_element());
-                    }
-                }
-                if both && has_voices {
+                if has_pc {
                     rows.push(
-                        div()
-                            .h(px(1.))
-                            .mx_2()
-                            .my_1()
-                            .bg(theme::border())
+                        self.sound_line(PC, "All audio", true, cx)
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        self.sound_line(GAME, "Game only", has_game, cx)
+                            .into_any_element(),
+                    );
+                    if has_voices {
+                        rows.push(
+                            div()
+                                .h(px(1.))
+                                .mx_2()
+                                .my_1()
+                                .bg(theme::border())
+                                .into_any_element(),
+                        );
+                    }
+                } else if has_game {
+                    rows.push(
+                        self.sound_line(GAME, "Game only", true, cx)
                             .into_any_element(),
                     );
                 }
                 for (sound, name) in [(MIC, "Mic"), (DISCORD, "Discord")] {
                     if all & sound != 0 {
-                        rows.push(self.sound_line(sound, name, cx).into_any_element());
+                        rows.push(self.sound_line(sound, name, true, cx).into_any_element());
                     }
                 }
                 asking.child(div().flex().flex_col().gap_1().children(rows))
@@ -283,8 +294,15 @@ impl SavingAudio {
 
     /// One sound of the clip: a box ticked while it is to be saved, its icon and its
     /// name. A click ticks or unticks it; ticking All audio or Game only unticks the other.
-    fn sound_line(&self, sound: u8, name: &'static str, cx: &Context<Self>) -> impl IntoElement {
-        let on = self.ticked & sound != 0;
+    /// When not `available`, it is shown grayed out and takes no click.
+    fn sound_line(
+        &self,
+        sound: u8,
+        name: &'static str,
+        available: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let on = available && self.ticked & sound != 0;
         let mark = match sound {
             PC => sound_glyph(SPEAKER),
             GAME => sound_glyph(GAMEPAD),
@@ -300,14 +318,17 @@ impl SavingAudio {
             .gap_3()
             .rounded_sm()
             .text_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.stage == Stage::Asking {
-                    this.ticked = toggle_sound(this.ticked, sound);
-                    cx.notify();
-                }
-            }))
+            .when(!available, |row| row.opacity(0.4).cursor_default())
+            .when(available, |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.stage == Stage::Asking {
+                            this.ticked = toggle_sound(this.ticked, sound);
+                            cx.notify();
+                        }
+                    }))
+            })
             .child(checkbox(on))
             .child(mark)
             .child(name)

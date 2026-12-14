@@ -1965,37 +1965,46 @@ impl Player {
 
     /// The clip's sounds, `sounds` of `tracks`, each ticked while it is heard, hung
     /// upwards from their button's left end. A click ticks or unticks one and leaves the
-    /// list open. When a clip holds both all audio and game only, those two sit at the top
-    /// as linked checkboxes above a thin divider.
+    /// list open. When a clip has All audio, Game only sits right below it above a thin
+    /// divider — linked when the clip holds a game-only track, or grayed out when it does
+    /// not.
     fn sounds_list(&self, sounds: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = self.sounds_button.get();
         let button_place = self.sounds_button.clone();
         let wanted = tracks::wanted(sounds, self.muted.byte());
-        let both = sounds & (tracks::PC | tracks::GAME) == (tracks::PC | tracks::GAME);
+        let has_pc = sounds & tracks::PC != 0;
+        let has_game = sounds & tracks::GAME != 0;
         let has_voices = sounds & (tracks::MIC | tracks::DISCORD) != 0;
         let mut lines: Vec<gpui::AnyElement> = Vec::new();
-        for source in [Source::All, Source::Game] {
-            if sounds & source.bit() != 0 {
+        if has_pc {
+            lines.push(
+                self.sound_line(Source::All, wanted & tracks::PC != 0, true, cx)
+                    .into_any_element(),
+            );
+            lines.push(
+                self.sound_line(Source::Game, wanted & tracks::GAME != 0, has_game, cx)
+                    .into_any_element(),
+            );
+            if has_voices {
                 lines.push(
-                    self.sound_line(source, wanted & source.bit() != 0, cx)
+                    div()
+                        .h(px(1.))
+                        .mx_2()
+                        .my_1()
+                        .bg(theme::border())
                         .into_any_element(),
                 );
             }
-        }
-        if both && has_voices {
+        } else if has_game {
             lines.push(
-                div()
-                    .h(px(1.))
-                    .mx_2()
-                    .my_1()
-                    .bg(theme::border())
+                self.sound_line(Source::Game, wanted & tracks::GAME != 0, true, cx)
                     .into_any_element(),
             );
         }
         for source in [Source::Mic, Source::Discord] {
             if sounds & source.bit() != 0 {
                 lines.push(
-                    self.sound_line(source, wanted & source.bit() != 0, cx)
+                    self.sound_line(source, wanted & source.bit() != 0, true, cx)
                         .into_any_element(),
                 );
             }
@@ -2028,8 +2037,14 @@ impl Player {
     }
 
     /// One of the clip's sounds in its list: a box ticked while it is heard, its icon and
-    /// its name.
-    fn sound_line(&self, source: Source, on: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// its name. When not `available`, it is shown grayed out and takes no click.
+    fn sound_line(
+        &self,
+        source: Source,
+        on: bool,
+        available: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let glyph = |glyph| {
             icon_by_words(glyph)
                 .text_size(px(14.))
@@ -2055,10 +2070,13 @@ impl Player {
             .gap_3()
             .rounded_sm()
             .text_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
-            .child(checkbox(on))
+            .when(!available, |row| row.opacity(0.4).cursor_default())
+            .when(available, |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.switch(source, cx)))
+            })
+            .child(checkbox(available && on))
             .child(mark)
             .child(label)
     }
