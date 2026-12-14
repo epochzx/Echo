@@ -188,7 +188,8 @@ mod tests {
                 "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\3059e94f.jpg".to_owned(),
                 "C:\\Games\\Steam\\steamapps\\common\\Battlefield 6\\bf6.exe".to_owned(),
             ],
-            art: "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\library_hero.jpg".to_owned(),            config: Config::default(),
+            art: "C:\\Games\\Steam\\appcache\\librarycache\\2807960\\library_hero.jpg".to_owned(),
+            config: Config::default(),
             games: vec![
                 OpenGame {
                     process: 4120,
@@ -223,7 +224,8 @@ mod tests {
             session: false,
             game: None,
             logo: Vec::new(),
-            art: String::new(),            games: Vec::new(),
+            art: String::new(),
+            games: Vec::new(),
             saving: Vec::new(),
             ..status
         };
@@ -250,7 +252,8 @@ mod tests {
             game: Some(u32::MAX),
             // Backslashes, which the text may write twice over.
             logo: vec!["\\".repeat(PICTURE_PATH); 2],
-            art: "\\".repeat(PICTURE_PATH),            config: Config {
+            art: "\\".repeat(PICTURE_PATH),
+            config: Config {
                 library_dir: "x".repeat(260).into(),
                 ..Config::default()
             },
@@ -302,7 +305,8 @@ mod tests {
             session: false,
             game: None,
             logo: Vec::new(),
-            art: String::new(),            config: Config::default(),
+            art: String::new(),
+            config: Config::default(),
             games: Vec::new(),
             saving: Vec::new(),
         };
