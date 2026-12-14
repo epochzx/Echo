@@ -48,6 +48,30 @@ const WORTH_IT: u64 = 10;
 const LINES_KEPT: usize = 3;
 /// How many seconds of a clip are compressed to reckon what the whole would come to.
 const WINDOWS: u64 = 6;
+/// How much of the clip must be encoded (or half a shorter clip) before reckoning its
+/// final size from what ffmpeg has written so far: past the opening keyframe alone.
+const ESTIMATE_AFTER: Duration = Duration::from_secs(2);
+/// How many bytes ffmpeg must have written before reckoning from them: past the MP4
+/// header alone, once real frames have been flushed to disk.
+const ESTIMATE_BYTES: u64 = 256 * 1024;
+
+/// How far along a compression is, and, once enough has been written, about what size
+/// the file will come to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress {
+    /// From 0 to 1.
+    pub done: f32,
+    /// About how many bytes the file will come to, reckoned from what has been written so
+    /// far. `None` until enough of the clip has been written to judge by.
+    pub estimate: Option<u64>,
+}
+
+impl Progress {
+    const ZERO: Self = Self {
+        done: 0.,
+        estimate: None,
+    };
+}
 
 /// How much of the picture is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,16 +248,17 @@ fn program_among(beside: Option<PathBuf>, path: Option<&OsStr>) -> Option<PathBu
         .find(|program| program.is_file())
 }
 
-/// Compresses the clip at `clip`, one of `game`'s. `progress` hears how far along it is,
-/// from 0 to 1, on the thread this is called on. Nothing must hold the clip open by the
-/// time it ends if the clip is to be replaced.
+/// Compresses the clip at `clip`, one of `game`'s. `progress` hears how far along it is
+/// (and, once enough has been written, about what size it will come to) on the thread
+/// this is called on. Nothing must hold the clip open by the time it ends if the clip is
+/// to be replaced.
 pub fn compress(
     clip: &Path,
     game: &str,
     library: &Library,
     asked: Asked,
     stop: &Stop,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(Progress),
 ) -> Result<Done, Failed> {
     let program = program().ok_or(Failed::NoProgram)?;
     let holds = mp4::streams(clip).unwrap_or_default();
@@ -329,7 +354,7 @@ pub fn crop(
         ceiling(kind, holds.level, rate(was, length)),
         length,
         stop,
-        &mut progress,
+        &mut |step| progress(step.done),
     )
     .and_then(|()| whole(into, holds, length).map(|_| ()));
     if let Err(e) = made {
@@ -417,7 +442,7 @@ fn encode(
     ceiling: u64,
     length: Duration,
     stop: &Stop,
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(), Failed> {
     let mut failed = Failed::Problem("no encoder was tried".to_owned());
     for with in ENCODERS {
@@ -428,7 +453,7 @@ fn encode(
             Err(Failed::Problem(problem)) => {
                 eprintln!("compressing with {with:?} failed: {problem}");
                 failed = Failed::Problem(problem);
-                progress(0.);
+                progress(Progress::ZERO);
             }
             ended => return ended,
         }
@@ -723,7 +748,7 @@ fn run(
     arguments: &[OsString],
     length: Duration,
     stop: &Stop,
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(), Failed> {
     if stop.asked() {
         return Err(Failed::Stopped);
@@ -752,9 +777,10 @@ fn run(
         String::from_utf8_lossy(&text).into_owned()
     });
     if let Some(said) = said {
+        let mut reading = Reading::default();
         for line in BufReader::new(said).lines().map_while(Result::ok) {
-            if let Some(done) = done_of(&line, length) {
-                progress(done);
+            if let Some(step) = reading.take(&line, length) {
+                progress(step);
             }
         }
     }
@@ -785,14 +811,47 @@ fn reason(errors: &str, ended: &str) -> String {
     lines[lines.len().saturating_sub(LINES_KEPT)..].join(" ")
 }
 
-/// How far along a line of ffmpeg's progress says it is, from 0 to 1, for a clip that
-/// runs `length`. Most lines say something else.
-fn done_of(line: &str, length: Duration) -> Option<f32> {
-    let written: f64 = line.strip_prefix("out_time_us=")?.trim().parse().ok()?;
-    if length.is_zero() {
+/// Collects one block of ffmpeg's `-progress` lines (ending in `progress=...`) into how
+/// far along the work is and, once enough is written, what size the file will come to.
+#[derive(Default)]
+struct Reading {
+    written_us: Option<f64>,
+    bytes: Option<u64>,
+}
+
+impl Reading {
+    fn take(&mut self, line: &str, length: Duration) -> Option<Progress> {
+        if let Some(value) = line.strip_prefix("total_size=") {
+            self.bytes = value.trim().parse().ok();
+        } else if let Some(value) = line.strip_prefix("out_time_us=") {
+            self.written_us = value.trim().parse().ok();
+        } else if line.starts_with("progress=") {
+            let written_us = self.written_us.take();
+            let bytes = self.bytes.take();
+            return progress_of(written_us?, bytes, length);
+        }
+        None
+    }
+}
+
+/// How far along a block of ffmpeg's progress says it is, from 0 to 1, and about what
+/// size the file will come to once enough of a clip of `length` has been written.
+fn progress_of(written_us: f64, bytes: Option<u64>, length: Duration) -> Option<Progress> {
+    if length.is_zero() || !written_us.is_finite() {
         return None;
     }
-    Some((written / 1e6 / length.as_secs_f64()).clamp(0., 1.) as f32)
+    let total = length.as_secs_f64();
+    let written = written_us / 1e6;
+    let share = (written / total).clamp(0., 1.);
+    let enough_time = ESTIMATE_AFTER.as_secs_f64().min(total * 0.5);
+    let estimate = bytes
+        .filter(|bytes| *bytes >= ESTIMATE_BYTES)
+        .filter(|_| written >= enough_time && share > 0.)
+        .map(|bytes| (bytes as f64 / share) as u64);
+    Some(Progress {
+        done: share as f32,
+        estimate,
+    })
 }
 
 /// Has Windows end ffmpeg when the viewer ends, however it ends: every ffmpeg started
@@ -1081,18 +1140,117 @@ mod tests {
         }
     }
 
+    fn read_block(lines: &[&str], length: Duration) -> Option<Progress> {
+        let mut reading = Reading::default();
+        lines
+            .iter()
+            .filter_map(|line| reading.take(line, length))
+            .last()
+    }
+
     #[test]
     fn progress_is_how_much_of_the_clip_is_written() {
         let length = Duration::from_secs(30);
-        assert_eq!(done_of("out_time_us=15000000", length), Some(0.5));
-        assert_eq!(done_of("out_time_us=0", length), Some(0.));
+        let done =
+            |line: &str, length| read_block(&[line, "progress=continue"], length).map(|p| p.done);
+        assert_eq!(done("out_time_us=15000000", length), Some(0.5));
+        assert_eq!(done("out_time_us=0", length), Some(0.));
         // Past the end, and before anything is written, stay in the bar.
-        assert_eq!(done_of("out_time_us=31000000", length), Some(1.));
-        assert_eq!(done_of("out_time_us=-33333", length), Some(0.));
-        assert_eq!(done_of("out_time_us=N/A", length), None);
-        assert_eq!(done_of("out_time=00:00:15.000000", length), None);
-        assert_eq!(done_of("progress=continue", length), None);
-        assert_eq!(done_of("out_time_us=15000000", Duration::ZERO), None);
+        assert_eq!(done("out_time_us=31000000", length), Some(1.));
+        assert_eq!(done("out_time_us=-33333", length), Some(0.));
+        assert_eq!(done("out_time_us=N/A", length), None);
+        assert_eq!(done("out_time=00:00:15.000000", length), None);
+        assert_eq!(done("progress=continue", length), None);
+        assert_eq!(done("out_time_us=15000000", Duration::ZERO), None);
+    }
+
+    #[test]
+    fn live_estimate_waits_for_real_bytes_and_two_seconds_then_scales_the_size() {
+        let length = Duration::from_secs(30);
+        // Header alone before ffmpeg flushes a write buffer: never reckoned from.
+        assert_eq!(
+            read_block(
+                &["total_size=48", "out_time_us=4000000", "progress=continue"],
+                length
+            ),
+            Some(Progress {
+                done: 4. / 30.,
+                estimate: None,
+            })
+        );
+        // Too early in the clip (under 2 s): waits past the opening keyframe.
+        assert_eq!(
+            read_block(
+                &[
+                    "total_size=1048576",
+                    "out_time_us=1000000",
+                    "progress=continue"
+                ],
+                length
+            ),
+            Some(Progress {
+                done: 1. / 30.,
+                estimate: None,
+            })
+        );
+        // Past 2 s and 256 KiB flushed: scales to the full length.
+        assert_eq!(
+            read_block(
+                &[
+                    "total_size=5000000",
+                    "out_time_us=3000000",
+                    "progress=continue"
+                ],
+                length
+            ),
+            Some(Progress {
+                done: 0.1,
+                estimate: Some(50_000_000),
+            })
+        );
+        // A short clip (3 s) reckons once half of it is written.
+        assert_eq!(
+            read_block(
+                &[
+                    "total_size=500000",
+                    "out_time_us=1500000",
+                    "progress=continue"
+                ],
+                Duration::from_secs(3)
+            ),
+            Some(Progress {
+                done: 0.5,
+                estimate: Some(1_000_000),
+            })
+        );
+        // Past the clip's nominal length clamps to the written size rather than shrinking.
+        assert_eq!(
+            read_block(
+                &[
+                    "total_size=40000000",
+                    "out_time_us=31000000",
+                    "progress=end"
+                ],
+                length
+            ),
+            Some(Progress {
+                done: 1.,
+                estimate: Some(40_000_000),
+            })
+        );
+        // A stale size from a block with no time does not carry into the next block.
+        let mut reading = Reading::default();
+        assert_eq!(reading.take("total_size=5000000", length), None);
+        assert_eq!(reading.take("out_time_us=N/A", length), None);
+        assert_eq!(reading.take("progress=continue", length), None);
+        assert_eq!(reading.take("out_time_us=3000000", length), None);
+        assert_eq!(
+            reading.take("progress=continue", length),
+            Some(Progress {
+                done: 0.1,
+                estimate: None,
+            })
+        );
     }
 
     #[test]
@@ -1388,7 +1546,7 @@ mod tests {
                         ),
                         length,
                         &Stop::default(),
-                        &mut |done| heard.push(done),
+                        &mut |step| heard.push(step.done),
                     );
                     match ran {
                         Err(Failed::Problem(problem)) if with.on_the_card() => {

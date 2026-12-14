@@ -14,7 +14,7 @@ use gpui::{
     SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, relative,
 };
 
-use crate::compress::{self, Asked, Done, Failed, QUALITIES, Quality, Stop};
+use crate::compress::{self, Asked, Done, Failed, Progress, QUALITIES, Quality, Stop};
 use crate::player::{self, Player};
 use crate::widgets::{button, choice};
 use crate::{format, theme};
@@ -196,6 +196,9 @@ impl Compressing {
 
     /// What the quality at `at` in `QUALITIES` was reckoned to bring the clip to.
     fn reckoned(&mut self, at: usize, guess: Option<u64>, cx: &mut Context<Self>) {
+        if self.stage != Stage::Asking {
+            return;
+        }
         self.guesses[at] = guess.map_or(Guess::Unknown, Guess::About);
         cx.notify();
     }
@@ -227,18 +230,30 @@ impl Compressing {
     }
 
     /// No more samples are compressed: the encoder is the work's, or nobody's.
-    fn stop_reckoning(&self) {
+    fn stop_reckoning(&mut self) {
+        self._reckoned = Task::ready(());
         for stop in &self.reckoning {
             stop.stop();
         }
     }
 
-    /// About what the clip would come to at the quality picked.
-    fn guess(&self) -> Guess {
+    /// The place of the quality picked in `QUALITIES`.
+    fn picked_at(&self) -> Option<usize> {
         QUALITIES
             .iter()
             .position(|quality| *quality == self.quality)
+    }
+
+    /// About what the clip would come to at the quality picked.
+    fn guess(&self) -> Guess {
+        self.picked_at()
             .map_or(Guess::Unknown, |at| self.guesses[at])
+    }
+
+    fn set_guess(&mut self, guess: Guess) {
+        if let Some(at) = self.picked_at() {
+            self.guesses[at] = guess;
+        }
     }
 
     /// Says which game is being played now, or that none is. Work that waited for the
@@ -276,6 +291,11 @@ impl Compressing {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.stage = Stage::Working(0.);
+        // Where no sample finished before Compress was pressed, the first estimate will
+        // come from the compression's own progress.
+        if !matches!(self.guess(), Guess::About(_)) {
+            self.set_guess(Guess::Reckoning);
+        }
         let replace = self.replace;
         cx.emit(Event::Began { replace });
         let (clip, library, stop) = (self.clip.clone(), self.library.clone(), self.stop.clone());
@@ -284,21 +304,16 @@ impl Compressing {
             replace,
             muted: self.muted,
         };
-        let (said, mut heard) = mpsc::unbounded::<f32>();
+        let (said, mut heard) = mpsc::unbounded::<Progress>();
         let work = cx.background_spawn(async move {
-            compress::compress(&clip.path, &clip.game, &library, asked, &stop, |done| {
-                let _ = said.unbounded_send(done);
+            compress::compress(&clip.path, &clip.game, &library, asked, &stop, |step| {
+                let _ = said.unbounded_send(step);
             })
         });
         self._work = cx.spawn(async move |this, cx| {
             // Ends when the work does: what it says with is dropped with it.
-            while let Some(done) = heard.next().await {
-                let shown = this.update(cx, |this, cx| {
-                    if this.working() {
-                        this.stage = Stage::Working(done);
-                        cx.notify();
-                    }
-                });
+            while let Some(step) = heard.next().await {
+                let shown = this.update(cx, |this, cx| this.step(step, cx));
                 if shown.is_err() {
                     return;
                 }
@@ -306,6 +321,16 @@ impl Compressing {
             let ended = work.await;
             let _ = this.update(cx, |this, cx| this.ended(replace, ended, cx));
         });
+        cx.notify();
+    }
+
+    fn step(&mut self, step: Progress, cx: &mut Context<Self>) {
+        if !self.working() {
+            return;
+        }
+        self.stage = Stage::Working(step.done);
+        let next = keep_first_guess(self.guess(), step.estimate);
+        self.set_guess(next);
         cx.notify();
     }
 
@@ -365,22 +390,7 @@ impl Compressing {
     fn sizes(&self) -> impl IntoElement {
         let now = self.clip.size;
         // The words, their colour and what is written under them.
-        let after = match (&self.stage, self.guess()) {
-            (Stage::Failed { .. }, _) => None,
-            (Stage::Done { is, .. }, _) => {
-                Some((format::size(*is), theme::smaller(), "Compressed"))
-            }
-            // Compress pressed before a size was reckoned: none is, and the size now
-            // stands alone until the clip is done.
-            (Stage::Waiting | Stage::Working(_), Guess::Reckoning | Guess::Unknown) => None,
-            (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating")),
-            (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate")),
-            (_, Guess::About(is)) if compress::worth_it(now, is) => {
-                Some((format::size(is), theme::smaller(), "Estimated"))
-            }
-            // It would come out no smaller, and be left as it is.
-            (_, Guess::About(is)) => Some((format::size(is), theme::muted(), "No smaller")),
-        };
+        let after = after_figure(&self.stage, self.guess(), now);
         let was = match self.stage {
             Stage::Done { was, .. } => was,
             _ => now,
@@ -544,6 +554,33 @@ impl Compressing {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(Event::Closed))),
                 ),
             )
+    }
+}
+
+/// Keeps an estimate already known, or locks in the first one reckoned from the work.
+fn keep_first_guess(current: Guess, live: Option<u64>) -> Guess {
+    match (current, live) {
+        (Guess::About(kept), _) => Guess::About(kept),
+        (_, Some(first)) => Guess::About(first),
+        (current, None) => current,
+    }
+}
+
+/// The size shown after the arrow, its colour and its label under it.
+fn after_figure(stage: &Stage, guess: Guess, now: u64) -> Option<(String, Rgba, &'static str)> {
+    match (stage, guess) {
+        (Stage::Failed { .. }, _) => None,
+        (Stage::Done { is, .. }, _) => Some((format::size(*is), theme::smaller(), "Compressed")),
+        // Waiting for a game to be closed with no sample done: nothing is estimated while
+        // the game holds the graphics card.
+        (Stage::Waiting, Guess::Reckoning | Guess::Unknown) => None,
+        (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating")),
+        (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate")),
+        (_, Guess::About(is)) if compress::worth_it(now, is) => {
+            Some((format::size(is), theme::smaller(), "Estimated"))
+        }
+        // It would come out no smaller, and be left as it is.
+        (_, Guess::About(is)) => Some((format::size(is), theme::muted(), "No smaller")),
     }
 }
 
@@ -715,5 +752,37 @@ mod tests {
         assert_eq!(percent(1.), "100%");
         assert_eq!(percent(1.7), "100%");
         assert_eq!(percent(-0.2), "0%");
+    }
+
+    #[test]
+    fn the_first_live_estimate_is_kept_and_later_ones_never_replace_it() {
+        let mut guess = Guess::Reckoning;
+        guess = keep_first_guess(guess, None);
+        assert_eq!(guess, Guess::Reckoning);
+        guess = keep_first_guess(guess, Some(60_000_000));
+        assert_eq!(guess, Guess::About(60_000_000));
+        // Later progress reports do not shift the shown number.
+        guess = keep_first_guess(guess, Some(45_000_000));
+        assert_eq!(guess, Guess::About(60_000_000));
+        guess = keep_first_guess(guess, None);
+        assert_eq!(guess, Guess::About(60_000_000));
+    }
+
+    #[test]
+    fn working_shows_estimating_until_the_first_live_estimate_lands() {
+        let now = 187_700_000;
+        let estimating = after_figure(&Stage::Working(0.02), Guess::Reckoning, now);
+        assert_eq!(
+            estimating.as_ref().map(|(w, _, u)| (w.as_str(), *u)),
+            Some(("...", "Estimating"))
+        );
+        let estimated = after_figure(&Stage::Working(0.1), Guess::About(60_000_000), now);
+        assert_eq!(
+            estimated.as_ref().map(|(w, _, u)| (w.as_str(), *u)),
+            Some(("60.0 MB", "Estimated"))
+        );
+        // Waiting for a game to close with no sample yet still hides the estimate.
+        assert!(after_figure(&Stage::Waiting, Guess::Unknown, now).is_none());
+        assert!(after_figure(&Stage::Waiting, Guess::Reckoning, now).is_none());
     }
 }
