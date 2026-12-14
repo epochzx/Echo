@@ -1257,7 +1257,13 @@ impl Gallery {
                                             badge.child(icon_by_words(CROP).text_size(px(11.)))
                                         })
                                         .when(about.trimmed, |badge| {
-                                            badge.child(icon_by_words(SCISSORS).text_size(px(11.)))
+                                            badge.child(
+                                                gpui::svg()
+                                                    .data(TRIMMED)
+                                                    .size(px(14.))
+                                                    .flex_none()
+                                                    .text_color(theme::text()),
+                                            )
                                         })
                                         .child(format::length(length)),
                                 ),
@@ -1670,8 +1676,8 @@ impl Gallery {
 const FILTER: &str = "\u{e71c}";
 const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
-/// And for scissors, on a clip that was cut down.
-const SCISSORS: &str = "\u{e8c6}";
+/// A split-clip mark, on a clip that was cut down.
+const TRIMMED: &[u8] = include_bytes!("../assets/trim.svg");
 
 /// The side of the game's logo on the card of a session being recorded. The logo is made
 /// 32 pixels a side, so this is sharp on a display scaled up by a third.
