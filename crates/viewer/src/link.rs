@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use echo_core::config::Config;
 use echo_core::control::{
     INSTANCE, RECORDER_EXE, RELOAD, REPLACE_CALLED_OFF, STATUS, STATUS_HEADER, STATUS_SIZE, STOP,
-    SWITCH, Status, VIEWER, VIEWER_CLOSE, VIEWER_LOOK, VIEWER_SHOW, WANTED, WANTED_SIZE,
+    STOPPING, SWITCH, Status, VIEWER, VIEWER_CLOSE, VIEWER_LOOK, VIEWER_SHOW, WANTED, WANTED_SIZE,
     newer_build,
 };
 use futures::channel::mpsc::{self, UnboundedReceiver};
@@ -294,6 +294,27 @@ pub fn start() -> io::Result<()> {
     spawn(begin_log(&log_path())?, &[]).map(drop)
 }
 
+/// If a recorder is already shutting down (after Exit on its tray icon or Quit on Close),
+/// waits for it to finish exiting before checking whether one is running. Returns at once
+/// when no recorder is stopping.
+pub fn wait_if_stopping() {
+    wait_while_named(STOPPING, STOP_PATIENCE);
+}
+
+fn wait_while_named(event: &str, patience: Duration) {
+    let name = HSTRING::from(event);
+    let started = Instant::now();
+    while started.elapsed() < patience {
+        let Ok(handle) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) }) else {
+            return;
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Asks the running recorder to stop and waits until it has. True when none is running.
 /// A recorder [`restart`] started that is still waiting to take over is called off first.
 pub fn stop_and_wait() -> bool {
@@ -502,6 +523,31 @@ unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
         assert_eq!(fs::metadata(&previous).unwrap().len(), LOG_LIMIT + 1);
 
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn waiting_on_a_stopping_recorder_returns_as_soon_as_it_goes() {
+        let name = format!("Local\\Echo.Test.Stopping.{}", std::process::id());
+        // Not stopping: returns at once.
+        let started = Instant::now();
+        wait_while_named(&name, Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Stopping: waits until the handle closes, then returns at once.
+        let event = unsafe { CreateEventW(None, true, true, &HSTRING::from(name.as_str())) }
+            .expect("test event");
+        let raw = event.0 as isize;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as _));
+            }
+        });
+        let started = Instant::now();
+        wait_while_named(&name, Duration::from_secs(2));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        releaser.join().unwrap();
     }
 
     /// Prints what the top bar would say of the recorder that is running, for checking

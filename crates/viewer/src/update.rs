@@ -15,6 +15,8 @@
 //! Echo looks only when Check for Updates is pressed in the settings, and applies only
 //! when Restart to Update is.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -22,14 +24,23 @@ use std::time::{Duration, Instant};
 
 use echo_core::config::{Config, ConfigError};
 use echo_core::control::Status;
-use velopack::sources::GithubSource;
-use velopack::{UpdateCheck, UpdateManager, VelopackApp};
+use velopack::bundle::Manifest;
+use velopack::sources::UpdateSource;
+use velopack::{
+    HttpHeader, HttpOptions, UpdateCheck, UpdateManager, VelopackApp, VelopackAsset,
+    VelopackAssetFeed,
+};
 
 use crate::{link, system};
 
 /// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
 /// installed copy finds updates only while the repository is public.
 const RELEASES: &str = "https://github.com/epochzx/Echo";
+const RELEASES_API: &str = "https://api.github.com/repos/epochzx/Echo/releases?per_page=10&page=1";
+
+/// Per-request HTTP timeouts for GitHub release metadata and update packages.
+const FEED_TIMEOUT_MS: u64 = 10_000;
+const DOWNLOAD_TIMEOUT_MS: u64 = 60_000;
 
 /// Added to what the updater starts the new viewer with: a viewer started by it applies
 /// no update. Should the swap fail and the updater start the same version again, with the
@@ -55,7 +66,216 @@ pub fn take_part() {
 
 /// Velopack's view of this copy, or `None` when it was not installed.
 fn manager() -> Option<UpdateManager> {
-    UpdateManager::new(GithubSource::new(RELEASES, None, false), None, None).ok()
+    UpdateManager::new(GithubReleases::new(), None, None).ok()
+}
+
+/// Our own GitHub releases source for Velopack. Velopack's built-in `GithubSource`
+/// downloads `releases.<channel>.json` from all 10 latest releases sequentially with no
+/// connection pooling or timeouts, which takes ~8 s once a repository has 10 releases and
+/// outlasts [`ANSWER_PATIENCE`].
+///
+/// This checks `/releases/latest/download/releases.<channel>.json` first (one request,
+/// outside GitHub's 60/hr API limit). If the latest release is no newer than what is
+/// installed, the check ends there. Only when a newer release exists does it list recent
+/// releases from the GitHub API and fetch intermediate feeds in parallel for multi-step
+/// delta updates, caching asset download URLs so downloading makes no second API call.
+struct GithubReleases {
+    /// Cached `asset filename (lowercase) -> browser_download_url`, newest release first.
+    assets: Mutex<HashMap<String, String>>,
+}
+
+impl GithubReleases {
+    fn new() -> Self {
+        Self {
+            assets: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Parsed semver key for comparing release tags and feed versions without an extra crate:
+/// `(major, minor, patch, stable)` where `stable` is true when there is no `-prerelease`.
+type VersionKey = (u64, u64, u64, bool);
+
+fn parse_version(text: &str) -> Option<VersionKey> {
+    let text = text.trim();
+    let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let (core, _) = text.split_once('+').unwrap_or((text, ""));
+    let (numbers, pre) = match core.split_once('-') {
+        Some((numbers, pre)) => (numbers, !pre.is_empty()),
+        None => (core, false),
+    };
+    let mut parts = numbers.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, !pre))
+}
+
+fn latest_full_version(feed: &VelopackAssetFeed) -> Option<VersionKey> {
+    feed.Assets
+        .iter()
+        .filter(|asset| asset.Type.eq_ignore_ascii_case("Full"))
+        .filter_map(|asset| parse_version(&asset.Version))
+        .max()
+}
+
+fn http_options(accept: &str, timeout_ms: u64) -> HttpOptions {
+    HttpOptions {
+        Headers: vec![HttpHeader {
+            Name: "Accept".into(),
+            Value: accept.into(),
+        }],
+        TimeoutMilliseconds: timeout_ms,
+    }
+}
+
+fn latest_url(file: &str) -> String {
+    format!("{RELEASES}/releases/latest/download/{file}")
+}
+
+/// What we extract from GitHub's `/releases` list: every asset's download URL (newest
+/// release first) and the feed URLs for intermediate releases between `installed` and
+/// `latest` that still need to be fetched for delta chaining.
+fn plan_intermediate_feeds(
+    releases_json: &str,
+    feed_file: &str,
+    installed: VersionKey,
+    latest: Option<VersionKey>,
+) -> Option<(HashMap<String, String>, Vec<String>)> {
+    let mut releases: Vec<serde_json::Value> = serde_json::from_str(releases_json).ok()?;
+    releases.retain(|release| !release["prerelease"].as_bool().unwrap_or(false));
+    releases.sort_by(|a, b| {
+        let a = a["published_at"].as_str().unwrap_or("");
+        let b = b["published_at"].as_str().unwrap_or("");
+        b.cmp(a)
+    });
+
+    let mut asset_urls = HashMap::new();
+    let mut intermediate_feeds = Vec::new();
+    for release in &releases {
+        let tag_version = release["tag_name"].as_str().and_then(parse_version);
+        let Some(assets) = release["assets"].as_array() else {
+            continue;
+        };
+        let mut feed_url = None;
+        for asset in assets {
+            let (Some(name), Some(url)) = (
+                asset["name"].as_str(),
+                asset["browser_download_url"].as_str(),
+            ) else {
+                continue;
+            };
+            asset_urls
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| url.to_owned());
+            if name.eq_ignore_ascii_case(feed_file) {
+                feed_url = Some(url.to_owned());
+            }
+        }
+        // Only fetch intermediate feeds for releases strictly newer than what is installed
+        // and not already covered by `/releases/latest/download`.
+        let needed = match tag_version {
+            Some(version) => version > installed && Some(version) != latest,
+            None => true,
+        };
+        if needed && let Some(url) = feed_url {
+            intermediate_feeds.push(url);
+        }
+    }
+    Some((asset_urls, intermediate_feeds))
+}
+
+impl UpdateSource for GithubReleases {
+    fn get_release_feed(
+        &self,
+        channel: &str,
+        app: &Manifest,
+        _staged_user_id: &str,
+    ) -> Result<VelopackAssetFeed, velopack::Error> {
+        let feed_file = format!("releases.{channel}.json");
+        let asset_options = http_options("application/octet-stream", FEED_TIMEOUT_MS);
+        let json = velopack::download::download_url_as_string(
+            &latest_url(&feed_file),
+            Some(&asset_options),
+        )?;
+        let mut feed: VelopackAssetFeed = serde_json::from_str(&json)?;
+
+        let installed = (
+            app.version.major,
+            app.version.minor,
+            app.version.patch,
+            app.version.pre.is_empty(),
+        );
+        let latest = latest_full_version(&feed);
+        if latest.is_some_and(|version| version <= installed) {
+            return Ok(feed);
+        }
+
+        // A newer release exists: ask the GitHub API for recent releases so multi-hop
+        // delta updates can chain across intermediate versions and downloads skip a second
+        // API call. If the API is unavailable or rate-limited, the latest feed alone still
+        // updates cleanly (falling back to a full package if more than one release behind).
+        let api_options = http_options("application/vnd.github.v3+json", FEED_TIMEOUT_MS);
+        let Ok(releases_json) =
+            velopack::download::download_url_as_string(RELEASES_API, Some(&api_options))
+        else {
+            return Ok(feed);
+        };
+        let Some((asset_urls, intermediate_feeds)) =
+            plan_intermediate_feeds(&releases_json, &feed_file, installed, latest)
+        else {
+            return Ok(feed);
+        };
+        if let Ok(mut cached) = self.assets.lock() {
+            *cached = asset_urls;
+        }
+        if !intermediate_feeds.is_empty() {
+            let extra: Vec<VelopackAsset> = std::thread::scope(|scope| {
+                let handles: Vec<_> = intermediate_feeds
+                    .iter()
+                    .map(|url| {
+                        let options = &asset_options;
+                        scope.spawn(move || {
+                            let body =
+                                velopack::download::download_url_as_string(url, Some(options))
+                                    .ok()?;
+                            serde_json::from_str::<VelopackAssetFeed>(&body).ok()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok().flatten())
+                    .flat_map(|extra| extra.Assets)
+                    .collect()
+            });
+            feed.Assets.extend(extra);
+        }
+        Ok(feed)
+    }
+
+    fn download_release_entry(
+        &self,
+        asset: &VelopackAsset,
+        local_file: &Path,
+        progress_sender: Option<Sender<i16>>,
+    ) -> Result<(), velopack::Error> {
+        let url = self
+            .assets
+            .lock()
+            .ok()
+            .and_then(|assets| assets.get(&asset.FileName.to_ascii_lowercase()).cloned())
+            .unwrap_or_else(|| latest_url(&asset.FileName));
+        let options = http_options("application/octet-stream", DOWNLOAD_TIMEOUT_MS);
+        velopack::download::download_url_to_file(&url, local_file, Some(&options), move |p| {
+            if let Some(progress_sender) = &progress_sender {
+                let _ = progress_sender.send(p);
+            }
+        })
+    }
 }
 
 /// Whether updates are looked for and applied on their own: Automatic Updates in the
@@ -68,7 +288,7 @@ pub fn automatic(settings: &Result<Config, ConfigError>) -> bool {
 }
 
 /// How long a cold start waits for the releases to answer before it opens without an
-/// update. ⚠️ Velopack's GitHub source asks with no time limit of its own.
+/// update.
 const ANSWER_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a cold start then waits for an update the releases name to download: a delta
@@ -525,5 +745,105 @@ mod tests {
             path: Default::default(),
             source: std::io::Error::other("locked"),
         })));
+    }
+
+    #[test]
+    fn release_versions_parse_and_order_properly() {
+        assert_eq!(parse_version("v0.9.1"), Some((0, 9, 1, true)));
+        assert_eq!(parse_version("0.9.1"), Some((0, 9, 1, true)));
+        assert_eq!(parse_version("V1.2.3+build"), Some((1, 2, 3, true)));
+        assert_eq!(parse_version("0.9.1-test.42"), Some((0, 9, 1, false)));
+        assert!(parse_version("0.9.1") > parse_version("0.9.1-test.42"));
+        assert!(parse_version("0.9.1") > parse_version("0.9.0"));
+        assert_eq!(parse_version("not-a-version"), None);
+        assert_eq!(parse_version("1.2"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn latest_full_version_ignores_deltas_and_picks_newest() {
+        let feed = VelopackAssetFeed {
+            Assets: vec![
+                VelopackAsset {
+                    Version: "0.9.0".into(),
+                    Type: "Full".into(),
+                    ..Default::default()
+                },
+                VelopackAsset {
+                    Version: "0.9.2".into(),
+                    Type: "Delta".into(),
+                    ..Default::default()
+                },
+                VelopackAsset {
+                    Version: "0.9.1".into(),
+                    Type: "Full".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(latest_full_version(&feed), Some((0, 9, 1, true)));
+    }
+
+    #[test]
+    fn intermediate_feed_plan_skips_installed_older_latest_and_prereleases() {
+        let json = r#"[
+            {
+                "tag_name": "v0.9.1",
+                "prerelease": false,
+                "published_at": "2026-12-14T15:26:23Z",
+                "assets": [
+                    {"name": "releases.win.json", "browser_download_url": "https://example/0.9.1/releases.win.json"},
+                    {"name": "Echo-0.9.1-delta.nupkg", "browser_download_url": "https://example/0.9.1/delta"}
+                ]
+            },
+            {
+                "tag_name": "v0.9.0",
+                "prerelease": false,
+                "published_at": "2026-12-14T14:25:46Z",
+                "assets": [
+                    {"name": "releases.win.json", "browser_download_url": "https://example/0.9.0/releases.win.json"},
+                    {"name": "Echo-0.9.0-delta.nupkg", "browser_download_url": "https://example/0.9.0/delta"}
+                ]
+            },
+            {
+                "tag_name": "v0.8.5-beta.1",
+                "prerelease": true,
+                "published_at": "2026-12-14T10:00:00Z",
+                "assets": [
+                    {"name": "releases.win.json", "browser_download_url": "https://example/0.8.5/releases.win.json"}
+                ]
+            },
+            {
+                "tag_name": "v0.8.0",
+                "prerelease": false,
+                "published_at": "2026-12-14T08:21:03Z",
+                "assets": [
+                    {"name": "releases.win.json", "browser_download_url": "https://example/0.8.0/releases.win.json"}
+                ]
+            }
+        ]"#;
+        // One release behind (0.9.0 -> 0.9.1): no intermediate feeds needed, latest is already fetched.
+        let (assets, feeds) = plan_intermediate_feeds(
+            json,
+            "releases.win.json",
+            (0, 9, 0, true),
+            Some((0, 9, 1, true)),
+        )
+        .unwrap();
+        assert!(feeds.is_empty());
+        assert_eq!(
+            assets.get("echo-0.9.1-delta.nupkg").map(String::as_str),
+            Some("https://example/0.9.1/delta")
+        );
+
+        // Two releases behind (0.8.0 -> 0.9.1): only 0.9.0 is fetched as an intermediate feed.
+        let (_, feeds) = plan_intermediate_feeds(
+            json,
+            "releases.win.json",
+            (0, 8, 0, true),
+            Some((0, 9, 1, true)),
+        )
+        .unwrap();
+        assert_eq!(feeds, ["https://example/0.9.0/releases.win.json"]);
     }
 }

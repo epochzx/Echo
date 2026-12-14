@@ -17,6 +17,9 @@ pub const INSTANCE: &str = "Local\\Echo.Recorder";
 /// Events anyone may set to ask the running recorder for something.
 pub const CLIP: &str = "Local\\Echo.Recorder.Clip";
 pub const STOP: &str = "Local\\Echo.Recorder.Stop";
+/// Held by a recorder from when it leaves its run loop until it exits, so a viewer opened
+/// straight after Exit waits for it to finish rather than taking it for a running recorder.
+pub const STOPPING: &str = "Local\\Echo.Recorder.Stopping";
 /// Read the settings file again and carry on with what it says.
 pub const RELOAD: &str = "Local\\Echo.Recorder.Reload";
 /// Start recording the whole session to a file, or stop if it is being recorded.

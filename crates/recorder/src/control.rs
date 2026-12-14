@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use echo_core::control::{CLIP, RECORD, STOP};
 use echo_core::control::{
-    INSTANCE, RELOAD, REPLACE_CALLED_OFF, REPLACING, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH,
-    Status, VIEWER_LOOK, WANTED, WANTED_SIZE,
+    INSTANCE, RELOAD, REPLACE_CALLED_OFF, REPLACING, STATUS, STATUS_HEADER, STATUS_SIZE, STOPPING,
+    SWITCH, Status, VIEWER_LOOK, WANTED, WANTED_SIZE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
@@ -35,6 +35,8 @@ pub struct Control {
     status: *mut u8,
     /// The shared memory a game asked for with `switch` is named in.
     wanted: *mut u8,
+    /// Held once the recorder leaves its run loop, until the process exits.
+    stopping: Option<HANDLE>,
     _instance: HANDLE,
 }
 
@@ -99,11 +101,38 @@ impl Control {
                 record: CreateEventW(None, false, false, &HSTRING::from(RECORD))?,
                 status: status.cast(),
                 wanted: wanted.cast(),
+                stopping: None,
                 _instance: instance,
             }))
         }
     }
 
+    /// Marks this recorder as shutting down until its process exits, so a viewer opened
+    /// straight after Exit waits for it to finish instead of skipping a cold start.
+    pub fn mark_stopping(&mut self) {
+        if self.stopping.is_some() {
+            return;
+        }
+        if let Ok(event) = unsafe { CreateEventW(None, true, true, &HSTRING::from(STOPPING)) } {
+            self.stopping = Some(event);
+        }
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        unsafe {
+            // Release the instance mutex before the stopping marker so a viewer waiting on
+            // `STOPPING` always sees no recorder running the moment its wait ends.
+            let _ = CloseHandle(self._instance);
+            if let Some(stopping) = self.stopping.take() {
+                let _ = CloseHandle(stopping);
+            }
+        }
+    }
+}
+
+impl Control {
     /// The process id of the game last asked for with the switch event.
     pub fn wanted(&self) -> u32 {
         unsafe { (*self.wanted.cast::<AtomicU32>()).load(Ordering::Acquire) }
