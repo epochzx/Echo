@@ -36,7 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use echo_core::config::{self, PcAudio};
-use echo_core::tracks::{self, DISCORD, GAME, MIC};
+use echo_core::tracks::{self, DISCORD, GAME, MIC, PC};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
@@ -277,8 +277,11 @@ impl Audio {
     /// `window` long. `None` when the settings turn every source off.
     ///
     /// `game` is the process of the game being recorded, if there is one. When the settings
-    /// ask for the game's sound alone, that process is all the PC track holds; with no
-    /// game, or where Windows cannot single it out, the track holds everything instead.
+    /// ask for all PC audio while a game is open, the game's own sound is recorded beside
+    /// it on a track of its own (left out of the default mix, which already holds it in PC
+    /// audio) so the viewer can switch a clip to game-only audio. When the settings ask for
+    /// the game's sound alone, that process is all that is recorded (falling back to all PC
+    /// audio with no game or where Windows cannot single it out).
     ///
     /// Discord is kept apart whenever the PC's sound is recorded: left out of it, with
     /// tracks of its own, silent while it is not running. Not with a playback device named
@@ -293,7 +296,6 @@ impl Audio {
         window: i64,
         folder: Option<&Arc<Folder>>,
     ) -> Result<Option<Self>> {
-        let game = game.filter(|_| settings.pc == PcAudio::Game);
         let apart = settings.pc != PcAudio::Off && settings.output_device.is_empty();
         // What the PC's sound is when it is not the game's alone. The playback device
         // chosen is also where a game's sound is looked for when Windows will not single
@@ -301,15 +303,39 @@ impl Audio {
         let everything = if apart { Tap::Pc } else { Tap::Device(eRender) };
         let mut sources = Vec::new();
         let mut said = Vec::new();
-        if settings.pc != PcAudio::Off {
-            let (label, from) = match game {
-                Some(process) => ("game audio", Tap::Process(process)),
-                None => ("pc audio", everything),
-            };
-            let mut pc = Source::new(label, from, &settings.output_device, GAME);
-            pc.instead = everything;
-            sources.push(pc);
-            said.push(label);
+        match (settings.pc, game) {
+            (PcAudio::All, Some(process)) => {
+                sources.push(Source::new(
+                    "pc audio",
+                    everything,
+                    &settings.output_device,
+                    PC,
+                ));
+                said.push("pc audio");
+                sources.push(Source::new("game audio", Tap::Process(process), "", GAME));
+                said.push("game audio");
+            }
+            (PcAudio::All, None) | (PcAudio::Game, None) => {
+                sources.push(Source::new(
+                    "pc audio",
+                    everything,
+                    &settings.output_device,
+                    PC,
+                ));
+                said.push("pc audio");
+            }
+            (PcAudio::Game, Some(process)) => {
+                let mut only = Source::new(
+                    "game audio",
+                    Tap::Process(process),
+                    &settings.output_device,
+                    GAME,
+                );
+                only.instead = Some(everything);
+                sources.push(only);
+                said.push("game audio");
+            }
+            (PcAudio::Off, _) => {}
         }
         if settings.mic {
             sources.push(Source::new(
@@ -404,7 +430,7 @@ impl Tracks {
         let sounds = sources.iter().fold(0, |all, sound| all | sound);
         let mut tracks = Vec::new();
         for holds in tracks::layout(sounds) {
-            let bitrate = if holds & GAME != 0 {
+            let bitrate = if holds & (PC | GAME) != 0 {
                 FULL_BITRATE
             } else {
                 VOICE_BITRATE
@@ -880,8 +906,10 @@ enum Tap {
 struct Source {
     label: &'static str,
     from: Tap,
-    /// What a game's sound gives way to when Windows will not single the game out.
-    instead: Tap,
+    /// What a game's sound gives way to when Windows will not single the game out. `None`
+    /// when all PC audio is already recorded beside it, so a failure records silence
+    /// rather than duplicating the PC stream.
+    instead: Option<Tap>,
     /// Which sound this is, as `echo_core::tracks` names them.
     sound: u8,
     /// The device the settings name, by Windows' id for it. Empty for Windows' default.
@@ -922,7 +950,7 @@ impl Source {
         Self {
             label,
             from,
-            instead: Tap::Device(eRender),
+            instead: None,
             sound,
             chosen: chosen.to_owned(),
             timeline: Timeline::new(),
@@ -957,12 +985,18 @@ impl Source {
             Tap::Device(flow) => flow,
             Tap::Process(process) => {
                 if let Err(e) = self.follow_process(process, true, "the game's own sound") {
-                    // Better everything than nothing: the PC's sound from here on.
-                    self.say(format!(
-                        "cannot single out the game, recording all pc audio ({e})"
-                    ));
-                    self.from = self.instead;
-                    self.recheck = Instant::now();
+                    if let Some(instead) = self.instead {
+                        // Better everything than nothing: the PC's sound from here on.
+                        self.say(format!(
+                            "cannot single out the game, recording all pc audio ({e})"
+                        ));
+                        self.from = instead;
+                        self.recheck = Instant::now();
+                    } else {
+                        self.say(format!(
+                            "cannot single out the game, recording silence ({e})"
+                        ));
+                    }
                 }
                 return;
             }
@@ -1468,16 +1502,32 @@ mod tests {
     #[test]
     fn the_microphone_is_at_its_level_alone_as_in_a_mix() {
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
-        let (game, mic) = ([1000; BLOCK], [400; BLOCK]);
-        let sources = [&game[..], &mic[..]];
+        let tracks = Tracks::new(vec![PC, MIC], 0.5, 10 * SECOND, None).unwrap();
+        let (pc, mic) = ([1000; BLOCK], [400; BLOCK]);
+        let sources = [&pc[..], &mic[..]];
         let mut mixed = [0; BLOCK];
         assert_eq!(tracks.mixed(MIC, &sources, &mut mixed), [200; BLOCK]);
-        assert_eq!(tracks.mixed(GAME, &sources, &mut mixed), game);
+        assert_eq!(tracks.mixed(PC, &sources, &mut mixed), pc);
+        assert_eq!(tracks.mixed(PC | MIC, &sources, &mut mixed), [1200; BLOCK]);
+    }
+
+    #[test]
+    fn all_audio_and_game_only_stay_separate_in_their_tracks() {
+        crate::com::start_media_foundation();
+        let tracks = Tracks::new(vec![PC, GAME, MIC, DISCORD], 0.5, 10 * SECOND, None).unwrap();
+        assert_eq!(tracks.held(), [PC | MIC | DISCORD, PC, GAME, MIC, DISCORD]);
+        let (pc, game, mic, discord) = ([1000; BLOCK], [700; BLOCK], [400; BLOCK], [300; BLOCK]);
+        let sources = [&pc[..], &game[..], &mic[..], &discord[..]];
+        let mut mixed = [0; BLOCK];
+        // The default mix has PC + Mic (at 50%) + Discord, without adding GAME on top of PC.
         assert_eq!(
-            tracks.mixed(GAME | MIC, &sources, &mut mixed),
-            [1200; BLOCK]
+            tracks.mixed(tracks.held()[0], &sources, &mut mixed),
+            [1500; BLOCK]
         );
+        assert_eq!(tracks.mixed(PC, &sources, &mut mixed), pc);
+        assert_eq!(tracks.mixed(GAME, &sources, &mut mixed), game);
+        assert_eq!(tracks.mixed(MIC, &sources, &mut mixed), [200; BLOCK]);
+        assert_eq!(tracks.mixed(DISCORD, &sources, &mut mixed), discord);
     }
 
     #[test]
@@ -1679,7 +1729,7 @@ mod tests {
         let blocks = (window / FRAME_TIME) as usize + 1;
 
         let (start, start_set) = (private(), working_set());
-        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window, None).unwrap();
+        let tracks = Tracks::new(vec![PC, GAME, MIC, DISCORD], 0.5, window, None).unwrap();
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 2 * blocks);
         let (kept, kept_set) = (private(), working_set());
@@ -1749,7 +1799,7 @@ mod tests {
         let start = crate::memory::private();
         let folder = Folder::make(&library).unwrap();
         let window = minutes * 60 * SECOND + SLACK;
-        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, window, Some(&folder)).unwrap();
+        let tracks = Tracks::new(vec![PC, GAME, MIC, DISCORD], 0.5, window, Some(&folder)).unwrap();
         drop(folder);
         let blocks = (window / FRAME_TIME) as usize + 1;
         let (mut noise, mut position) = (Noise(7), 0);
@@ -1816,7 +1866,7 @@ mod tests {
         audio.stop();
 
         // The PC's sound with Discord kept apart: the two mixed, then each alone.
-        assert_eq!(tracks.held(), [GAME | DISCORD, GAME, DISCORD]);
+        assert_eq!(tracks.held(), [PC | DISCORD, PC, DISCORD]);
         let follow_on = |times: &[i64]| {
             times
                 .windows(2)
@@ -1863,7 +1913,7 @@ mod tests {
         // In the clip's last block, whose frame the encoder gives only when asked to finish.
         const DISCORD_CLICK: i64 = 190 * FRAME as i64 - 500;
         crate::com::start_media_foundation();
-        let tracks = Tracks::new(vec![GAME, MIC, DISCORD], 0.5, 10 * SECOND, None).unwrap();
+        let tracks = Tracks::new(vec![PC, MIC, DISCORD], 0.5, 10 * SECOND, None).unwrap();
         for block in 0..200 {
             let position = block * FRAME as i64;
             let mut sound = vec![[0i16; BLOCK]; 3];

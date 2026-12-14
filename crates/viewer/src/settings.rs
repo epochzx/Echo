@@ -1477,9 +1477,14 @@ impl Settings {
 
     fn pc_audio_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.audio.pc;
+        let about = if current == PcAudio::All {
+            "You can switch clips to game only audio in the editor"
+        } else {
+            ""
+        };
         row(
             "Record Audio",
-            "",
+            about,
             div()
                 .flex()
                 .gap_2()

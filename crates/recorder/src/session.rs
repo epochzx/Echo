@@ -548,7 +548,7 @@ mod tests {
             // The whole `Agile`, which may cross threads, not the type inside it.
             move || Ok(Agile::clone(&picture).0),
             vec![Agile(kind()), Agile(kind())],
-            vec![tracks::GAME, tracks::MIC],
+            vec![tracks::PC, tracks::MIC],
             FRAME_TIME,
             None,
         );
@@ -596,7 +596,7 @@ mod tests {
         mp4::mark_muted(&path, muted).unwrap();
         assert_eq!(mp4::about(&path).muted, muted);
         assert_eq!(mp4::bookmarks(&path), bookmarks);
-        assert_eq!(mp4::sounds(&path), Some(vec![tracks::GAME, tracks::MIC]));
+        assert_eq!(mp4::sounds(&path), Some(vec![tracks::PC, tracks::MIC]));
         if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             std::fs::remove_file(&path).unwrap();
         }

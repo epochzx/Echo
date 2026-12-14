@@ -502,7 +502,7 @@ impl Target {
     fn differs_in_kind(&self, other: &Self, config: &Config) -> bool {
         self.window != other.window
             || self.size != other.size
-            || (config.audio.pc == PcAudio::Game && self.process != other.process)
+            || (config.audio.pc != PcAudio::Off && self.process != other.process)
     }
 }
 
@@ -1252,13 +1252,21 @@ mod tests {
             },
             ..config.clone()
         };
+        let no_pc_sound = Config {
+            audio: echo_core::config::Audio {
+                pc: PcAudio::Off,
+                ..config.audio.clone()
+            },
+            ..config.clone()
+        };
         let alone = Target::wanted(None, ClipTarget::Desktop).unwrap();
         let game = Game::for_test(7, "Wardogs", Some(99));
         let with_game = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
-        // The whole display goes on being recorded when a game opens, under its name,
-        // unless the game's sound alone is wanted.
-        assert!(!alone.differs_in_kind(&with_game, &config));
+        // With PC audio on (All or Game Only), a game opening starts the recording over so
+        // its isolated game track is recorded; with PC audio off, the whole display goes on.
+        assert!(alone.differs_in_kind(&with_game, &config));
         assert!(alone.differs_in_kind(&with_game, &game_sound));
+        assert!(!alone.differs_in_kind(&with_game, &no_pc_sound));
         // From the whole display to one window is a different picture.
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind(&window, &config));

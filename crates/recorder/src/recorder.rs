@@ -870,11 +870,11 @@ mod tests {
         );
         // The PC's sound with Discord kept apart, as it always is with no playback device
         // named: the two mixed, then each alone.
-        use echo_core::tracks::{DISCORD, GAME, MIC, layout};
+        use echo_core::tracks::{DISCORD, MIC, PC, layout};
         let wanted = if mic {
-            layout(GAME | MIC | DISCORD)
+            layout(PC | MIC | DISCORD)
         } else {
-            vec![GAME | DISCORD, GAME, DISCORD]
+            vec![PC | DISCORD, PC, DISCORD]
         };
         assert_eq!(sounds, Some(wanted));
         // The first clip starts before the file does, so its mark is at the file's start.

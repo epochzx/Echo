@@ -9,7 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::tracks::{DISCORD, GAME, MIC, boxes};
+use crate::tracks::{DISCORD, GAME, MIC, PC, boxes};
 
 /// The largest `moov` box read into memory. A clip's is a few hundred kilobytes.
 const MOOV_LIMIT: u64 = 64 * 1024 * 1024;
@@ -24,8 +24,9 @@ const TRIMMED: [u8; 16] = [
     0xb2, 0xa4, 0xc6, 0x4a, 0x7f, 0x7e, 0x4f, 0x8b, 0xb7, 0x1b, 0x3e, 0xcd, 0x67, 0xec, 0x90, 0x7d,
 ];
 
-/// The name of our other box, which says which of the clip's sounds are muted. One byte
-/// follows the name: the sounds' bits (`tracks::GAME` and the rest) together.
+/// The name of our other box, which says which of the clip's sounds are muted, and whether
+/// a clip holding both all PC audio and the game's own sound plays game only. One byte
+/// follows the name: the sounds' bits (`tracks::PC` and the rest) together.
 const MUTED: [u8; 16] = [
     0x5d, 0x1e, 0x93, 0xa7, 0x0c, 0x42, 0x4b, 0xd6, 0x9a, 0x38, 0xe1, 0x74, 0x2f, 0xb0, 0x6c, 0x15,
 ];
@@ -90,30 +91,40 @@ pub struct Bookmark {
     pub pressed: Duration,
 }
 
-/// Which of a clip's sounds the viewer plays it without. Every sound track stays in the
-/// file, and other players go by none of this.
+/// Which of a clip's sounds the viewer plays it without, and whether the game's own sound
+/// replaces all PC audio in a clip that holds both. Every sound track stays in the file,
+/// and other players go by none of this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Muted {
+    /// Neither all PC audio nor the game's own sound plays.
     pub game: bool,
     pub mic: bool,
     pub discord: bool,
+    /// Play the game's own sound instead of all PC audio, in a clip that holds both.
+    /// Ignored when `game` is true.
+    pub game_only: bool,
 }
 
 impl Muted {
     pub fn from_byte(byte: u8) -> Self {
+        let game = byte & PC != 0;
         Self {
-            game: byte & GAME != 0,
+            game,
             mic: byte & MIC != 0,
             discord: byte & DISCORD != 0,
+            game_only: !game && byte & GAME != 0,
         }
     }
 
     /// The muted sounds' bits together, as `tracks` takes them.
     pub fn byte(self) -> u8 {
-        u8::from(self.game) * GAME + u8::from(self.mic) * MIC + u8::from(self.discord) * DISCORD
+        u8::from(self.game) * PC
+            + u8::from(self.mic) * MIC
+            + u8::from(self.discord) * DISCORD
+            + u8::from(!self.game && self.game_only) * GAME
     }
 
-    /// Whether any is muted.
+    /// Whether any is muted, or switched to game only.
     pub fn any(self) -> bool {
         self.byte() != 0
     }
@@ -975,6 +986,7 @@ mod tests {
             game,
             mic,
             discord: false,
+            game_only: false,
         };
         mute_in(&mut file, length, muted)?;
         Ok(file.into_inner())
@@ -982,20 +994,37 @@ mod tests {
 
     #[test]
     fn discord_muted_is_a_bit_of_its_own() {
-        let all = Muted::from_byte(GAME | MIC | DISCORD);
-        assert!(all.game && all.mic && all.discord);
+        let all = Muted::from_byte(PC | MIC | DISCORD);
+        assert!(all.game && all.mic && all.discord && !all.game_only);
         let discord = Muted::from_byte(DISCORD);
         assert_eq!(
-            (discord.game, discord.mic, discord.discord),
-            (false, false, true)
+            (
+                discord.game,
+                discord.mic,
+                discord.discord,
+                discord.game_only
+            ),
+            (false, false, true, false)
         );
         assert!(discord.any());
         assert_eq!(discord.byte(), DISCORD);
+        // Switching to game only uses the GAME bit and does not count as muting desktop sound.
+        let only = Muted::from_byte(GAME);
+        assert_eq!(
+            (only.game, only.mic, only.discord, only.game_only),
+            (false, false, false, true)
+        );
+        assert!(only.any());
+        assert_eq!(only.byte(), GAME);
+        // Muting desktop sound clears game_only.
+        let both = Muted::from_byte(PC | GAME);
+        assert!(both.game && !both.game_only);
+        assert_eq!(both.byte(), PC);
     }
 
     #[test]
     fn a_clip_says_what_its_sound_tracks_hold() {
-        let held = crate::tracks::layout(GAME | MIC | DISCORD);
+        let held = crate::tracks::layout(PC | GAME | MIC | DISCORD);
         let length = clip().len() as u64;
         let mut file = Cursor::new(clip());
         assert_eq!(sounds_in(&mut file, length), None);
@@ -1111,6 +1140,7 @@ mod tests {
             game: true,
             mic: true,
             discord: false,
+            game_only: false,
         };
         mark_muted(&path, both).unwrap();
         let after = about(&path);

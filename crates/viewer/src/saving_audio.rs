@@ -9,20 +9,25 @@ use std::time::Duration;
 
 use echo_core::library::ClipFile;
 use echo_core::mp4::{self, Muted};
-use echo_core::tracks::{self, DISCORD, GAME, MIC};
+use echo_core::tracks::{self, DISCORD, GAME, MIC, PC};
 use gpui::{
     Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
     SharedString, Task, WeakEntity, Window, div, prelude::*, px,
 };
 
-use crate::player::{self, MICROPHONE, Player, SPEAKER, discord_logo};
+use crate::player::{self, GAMEPAD, MICROPHONE, Player, SPEAKER, discord_logo};
 use crate::widgets::{button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
 /// How wide the box is.
 const WIDTH: f32 = 420.;
 /// The sounds, in the order the box lists them, by their names.
-const SOUNDS: [(u8, &str); 3] = [(GAME, "Game"), (MIC, "Mic"), (DISCORD, "Discord")];
+const SOUNDS: [(u8, &str); 4] = [
+    (PC, "All audio"),
+    (GAME, "Game only"),
+    (MIC, "Mic"),
+    (DISCORD, "Discord"),
+];
 
 /// What the box tells the window.
 pub enum Event {
@@ -79,8 +84,8 @@ impl SavingAudio {
             .flatten();
         let all = held.as_deref().map_or(0, tracks::sounds);
         let muted = muted.unwrap_or_else(|| mp4::about(&clip.path).muted);
-        let ticked = match all & !muted.byte() {
-            0 => all,
+        let ticked = match tracks::wanted(all, muted.byte()) {
+            0 => tracks::wanted(all, 0),
             ticked => ticked,
         };
         let stage = match (count, &held) {
@@ -216,14 +221,30 @@ impl SavingAudio {
             .flex_col()
             .gap_4()
             .when(self.held.is_some(), |asking| {
-                asking.child(
-                    div().flex().flex_col().gap_1().children(
-                        SOUNDS
-                            .into_iter()
-                            .filter(|(sound, _)| all & sound != 0)
-                            .map(|(sound, name)| self.sound_line(sound, name, cx)),
-                    ),
-                )
+                let both = all & (PC | GAME) == (PC | GAME);
+                let has_voices = all & (MIC | DISCORD) != 0;
+                let mut rows: Vec<gpui::AnyElement> = Vec::new();
+                for (sound, name) in [(PC, "All audio"), (GAME, "Game only")] {
+                    if all & sound != 0 {
+                        rows.push(self.sound_line(sound, name, cx).into_any_element());
+                    }
+                }
+                if both && has_voices {
+                    rows.push(
+                        div()
+                            .h(px(1.))
+                            .mx_2()
+                            .my_1()
+                            .bg(theme::border())
+                            .into_any_element(),
+                    );
+                }
+                for (sound, name) in [(MIC, "Mic"), (DISCORD, "Discord")] {
+                    if all & sound != 0 {
+                        rows.push(self.sound_line(sound, name, cx).into_any_element());
+                    }
+                }
+                asking.child(div().flex().flex_col().gap_1().children(rows))
             })
             .child(note(match (self.held.is_some(), self.part) {
                 (true, Some((start, end))) => format!(
@@ -261,11 +282,12 @@ impl SavingAudio {
     }
 
     /// One sound of the clip: a box ticked while it is to be saved, its icon and its
-    /// name. A click ticks or unticks it.
+    /// name. A click ticks or unticks it; ticking All audio or Game only unticks the other.
     fn sound_line(&self, sound: u8, name: &'static str, cx: &Context<Self>) -> impl IntoElement {
         let on = self.ticked & sound != 0;
         let mark = match sound {
-            GAME => sound_glyph(SPEAKER),
+            PC => sound_glyph(SPEAKER),
+            GAME => sound_glyph(GAMEPAD),
             MIC => sound_glyph(MICROPHONE),
             _ => discord_logo(14., theme::muted()).into_any_element(),
         };
@@ -282,7 +304,7 @@ impl SavingAudio {
             .hover(|style| style.bg(theme::hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.stage == Stage::Asking {
-                    this.ticked ^= sound;
+                    this.ticked = toggle_sound(this.ticked, sound);
                     cx.notify();
                 }
             }))
@@ -322,12 +344,26 @@ impl SavingAudio {
     }
 }
 
+/// What `ticked` becomes when `sound` is clicked: All audio and Game only are linked, so
+/// ticking either unticks the other, and clicking an already-ticked sound unticks it.
+fn toggle_sound(ticked: u8, sound: u8) -> u8 {
+    if ticked & sound != 0 {
+        ticked & !sound
+    } else if sound == PC {
+        (ticked & !GAME) | PC
+    } else if sound == GAME {
+        (ticked & !PC) | GAME
+    } else {
+        ticked | sound
+    }
+}
+
 /// The clip's tracks that make the sounds `ticked` together and nothing else: of the
 /// tracks `held` apart, the one ready mixed or else each sound's own, as the player plays
 /// them; or the one track of a clip that has one. None with nothing ticked.
 fn saved_tracks(held: Option<&[u8]>, count: usize, ticked: u8) -> Option<Vec<usize>> {
     match held {
-        Some(held) if ticked != 0 => tracks::heard(held, tracks::sounds(held) & !ticked),
+        Some(held) if ticked != 0 => tracks::tracks_for(held, ticked),
         Some(_) => None,
         None => (count == 1).then(|| vec![0]),
     }
@@ -488,18 +524,32 @@ mod tests {
 
     #[test]
     fn the_tracks_saved_hold_just_the_sounds_ticked() {
-        let held = tracks::layout(GAME | MIC | DISCORD);
+        let held = tracks::layout(PC | MIC | DISCORD);
         let saved = |ticked| {
             saved_tracks(Some(&held), 4, ticked)
                 .map(|tracks| tracks.iter().map(|at| held[*at]).collect::<Vec<_>>())
         };
         assert_eq!(saved(DISCORD), Some(vec![DISCORD]));
-        assert_eq!(saved(GAME | MIC), Some(vec![GAME, MIC]));
-        assert_eq!(
-            saved(GAME | MIC | DISCORD),
-            Some(vec![GAME | MIC | DISCORD])
-        );
+        assert_eq!(saved(PC | MIC), Some(vec![PC, MIC]));
+        assert_eq!(saved(PC | MIC | DISCORD), Some(vec![PC | MIC | DISCORD]));
         assert_eq!(saved(0), None);
+        // A five-track clip (All audio + Game only + Mic + Discord).
+        let five = tracks::layout(PC | GAME | MIC | DISCORD);
+        let saved_five = |ticked| {
+            saved_tracks(Some(&five), 5, ticked)
+                .map(|tracks| tracks.iter().map(|at| five[*at]).collect::<Vec<_>>())
+        };
+        assert_eq!(saved_five(GAME), Some(vec![GAME]));
+        assert_eq!(saved_five(GAME | MIC), Some(vec![GAME, MIC]));
+        assert_eq!(
+            saved_five(PC | MIC | DISCORD),
+            Some(vec![PC | MIC | DISCORD])
+        );
+        // All audio and Game only behave as linked checkboxes.
+        assert_eq!(toggle_sound(PC | MIC, GAME), GAME | MIC);
+        assert_eq!(toggle_sound(GAME | MIC, GAME), MIC);
+        assert_eq!(toggle_sound(GAME | MIC, PC), PC | MIC);
+        assert_eq!(toggle_sound(MIC, GAME), GAME | MIC);
         // A clip of one track is saved as it is; one of none, not at all.
         assert_eq!(saved_tracks(None, 1, 0), Some(vec![0]));
         assert_eq!(saved_tracks(None, 0, 0), None);
@@ -512,8 +562,12 @@ mod tests {
             "Echo 1 (Discord).m4a"
         );
         assert_eq!(
+            suggested_name("Echo 1", Some(PC | MIC)),
+            "Echo 1 (All audio + Mic).m4a"
+        );
+        assert_eq!(
             suggested_name("Echo 1", Some(GAME | MIC)),
-            "Echo 1 (Game + Mic).m4a"
+            "Echo 1 (Game only + Mic).m4a"
         );
         assert_eq!(suggested_name("Echo 1", None), "Echo 1.m4a");
     }

@@ -1229,7 +1229,7 @@ mod tests {
         fs::create_dir_all(clip.parent().unwrap()).unwrap();
         pattern(&program, Picture::H265, &clip);
         tracks::play_first_sound_track_only(&clip).unwrap();
-        mp4::mark_sounds(&clip, &tracks::layout(tracks::GAME | tracks::MIC)).unwrap();
+        mp4::mark_sounds(&clip, &tracks::layout(tracks::PC | tracks::MIC)).unwrap();
         fs::File::options()
             .write(true)
             .open(&clip)
