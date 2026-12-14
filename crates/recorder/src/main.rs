@@ -157,7 +157,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     watch.exclude(&config.games.excluded);
     watch.look();
     let mut session = Session::default();
-    if let Err(e) = session.follow(&watch, &config, &library, false) {
+    if let Err(e) = session.follow(&watch, &config, &library, None) {
         eprintln!("cannot record: {e}");
     }
     control.publish(&session.status(&watch, &config));
@@ -197,7 +197,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             // The note lists the open games too, so it is written again whenever they
             // change, whether or not what is recorded did.
             if watch.look() {
-                if let Err(e) = session.follow(&watch, &config, &library, false) {
+                if let Err(e) = session.follow(&watch, &config, &library, None) {
                     eprintln!("cannot record: {e}");
                 }
                 control.publish(&session.status(&watch, &config));
@@ -269,9 +269,10 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 // now if it is the one in front.
                 watch.exclude(&config.games.excluded);
                 watch.look();
-                // A recording under way starts over with the new settings before the old
-                // one stops, so settings that cannot be recorded with leave it running.
-                if let Err(e) = session.follow(&watch, &config, &library, anew) {
+                // A recording under way stops before starting over with the new settings
+                // (DXGI Desktop Duplication refuses a second session on the same monitor
+                // in one process); if the new settings cannot start, the old ones resume.
+                if let Err(e) = session.follow(&watch, &config, &library, anew.then_some(&old)) {
                     eprintln!("settings not applied: {e}");
                     config.capture = old.capture;
                     config.audio = old.audio;
@@ -287,7 +288,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             // Another of the open games was picked in the viewer.
             Wake::Event(SWITCH) => {
                 if watch.play(control.wanted()) {
-                    if let Err(e) = session.follow(&watch, &config, &library, false) {
+                    if let Err(e) = session.follow(&watch, &config, &library, None) {
                         eprintln!("cannot record: {e}");
                     }
                     control.publish(&session.status(&watch, &config));
@@ -620,17 +621,18 @@ struct Session {
 
 impl Session {
     /// Starts, stops or re-aims the recording to match the game being played and the
-    /// settings, and the file the session is written to whole with it. `anew` has a
-    /// recording under way start over, for changed settings. True if what is recorded
-    /// changed. A recording that will not start leaves the one under way running.
+    /// settings, and the file the session is written to whole with it. `fallback` (`Some`
+    /// on a settings reload) forces a recording under way to start over and names the old
+    /// settings to fall back to if the new ones cannot start. True if what is recorded
+    /// changed.
     fn follow(
         &mut self,
         watch: &Watch,
         config: &Config,
         library: &Library,
-        anew: bool,
+        fallback: Option<&Config>,
     ) -> windows::core::Result<bool> {
-        let aimed = self.aim(watch, config, anew);
+        let aimed = self.aim(watch, config, fallback);
         let game = recorded(watch.game(), config.capture.target).map(|game| game.process);
         let left_open = self.whole.game.is_some_and(|left| watch.is_open(left));
         if self.whole.played(game, config.recording.auto, left_open)
@@ -744,7 +746,7 @@ impl Session {
         }
         println!("starting the recording again");
         self.refused = None;
-        if let Err(e) = self.follow(watch, config, library, false) {
+        if let Err(e) = self.follow(watch, config, library, None) {
             eprintln!("cannot record: {e}");
         }
         self.mending = self.running.is_none();
@@ -752,7 +754,13 @@ impl Session {
     }
 
     /// Starts, stops or re-aims the recording itself.
-    fn aim(&mut self, watch: &Watch, config: &Config, anew: bool) -> windows::core::Result<bool> {
+    fn aim(
+        &mut self,
+        watch: &Watch,
+        config: &Config,
+        fallback: Option<&Config>,
+    ) -> windows::core::Result<bool> {
+        let anew = fallback.is_some();
         let Some(wanted) = Target::wanted(watch.game(), config.capture.target) else {
             return Ok(self.stop());
         };
@@ -767,35 +775,35 @@ impl Session {
         if !anew && self.refused.as_ref() == Some(&wanted) {
             return Ok(false);
         }
-        // Another game or window is recorded once the last recording has stopped, so the
-        // two are never held at once, and the last starts again if the new one cannot.
-        // Settings applied anew start the new one first, so that settings it cannot start
-        // with leave the last one running.
-        let last = if anew {
-            None
-        } else {
-            let last = self.running.as_ref().map(|(_, target)| target.clone());
-            self.stop();
-            last
-        };
-        match start(config, &wanted) {
-            Ok(recorder) => {
-                println!("recording {}: {}", wanted.title, recorder.describe());
-                println!("sound: {}", recorder.sound());
-                self.refused = None;
-                if let Some((old, _)) = self.running.replace((recorder, wanted)) {
-                    old.stop();
+        // Always stop the running recording before starting the next: Windows' DXGI
+        // Desktop Duplication refuses a second session on the same monitor in one process,
+        // and stopping first avoids holding two encoders and GPU pipelines at once.
+        let result = replace_recording(
+            &mut self.running,
+            wanted.clone(),
+            config,
+            fallback,
+            stop_recording,
+            |cfg, target, resumed| {
+                let recorder = start(cfg, target)?;
+                if resumed {
+                    println!("recording {} again: {}", target.title, recorder.describe());
+                } else {
+                    println!("recording {}: {}", target.title, recorder.describe());
+                    println!("sound: {}", recorder.sound());
                 }
+                Ok(recorder)
+            },
+        );
+        match result {
+            Ok(()) => {
+                self.refused = None;
                 Ok(true)
             }
             Err(e) => {
-                if let Some(last) = last
-                    && let Ok(recorder) = start(config, &last)
-                {
-                    println!("recording {} again: {}", last.title, recorder.describe());
-                    self.running = Some((recorder, last));
+                if self.running.is_none() {
+                    self.refused = Some(wanted);
                 }
-                self.refused = Some(wanted);
                 Err(e)
             }
         }
@@ -806,17 +814,7 @@ impl Session {
         let Some((recorder, target)) = self.running.take() else {
             return false;
         };
-        let stats = recorder.stats();
-        println!(
-            "stopped recording {}: {} frames recorded, {} of them a still screen repeated, \
-             {} skipped, {} failed",
-            target.title,
-            stats.encoded.load(Ordering::Relaxed),
-            stats.repeated.load(Ordering::Relaxed),
-            stats.skipped.load(Ordering::Relaxed),
-            stats.failed.load(Ordering::Relaxed),
-        );
-        recorder.stop();
+        stop_recording(recorder, &target);
         true
     }
 
@@ -866,6 +864,54 @@ impl Session {
                 })
                 .collect(),
             saving: self.saved.listed(),
+        }
+    }
+}
+
+/// Logs the finished recording's frame counts and stops it.
+fn stop_recording(recorder: Recorder, target: &Target) {
+    let stats = recorder.stats();
+    println!(
+        "stopped recording {}: {} frames recorded, {} of them a still screen repeated, \
+         {} skipped, {} failed",
+        target.title,
+        stats.encoded.load(Ordering::Relaxed),
+        stats.repeated.load(Ordering::Relaxed),
+        stats.skipped.load(Ordering::Relaxed),
+        stats.failed.load(Ordering::Relaxed),
+    );
+    recorder.stop();
+}
+
+/// Replaces any running recording with a fresh one for `wanted` under `config`. Always
+/// stops the running recording first (DXGI Desktop Duplication refuses two sessions on
+/// the same monitor in one process, and stopping first avoids holding two encoders at
+/// once); if starting the new one fails, restarts the previous target under `fallback`
+/// (or `config` when none is given).
+fn replace_recording<R, E>(
+    running: &mut Option<(R, Target)>,
+    wanted: Target,
+    config: &Config,
+    fallback: Option<&Config>,
+    mut stop: impl FnMut(R, &Target),
+    mut begin: impl FnMut(&Config, &Target, bool) -> Result<R, E>,
+) -> Result<(), E> {
+    let last = running.take().map(|(recorder, target)| {
+        stop(recorder, &target);
+        target
+    });
+    match begin(config, &wanted, false) {
+        Ok(recorder) => {
+            *running = Some((recorder, wanted));
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(last) = last
+                && let Ok(recorder) = begin(fallback.unwrap_or(config), &last, true)
+            {
+                *running = Some((recorder, last));
+            }
+            Err(e)
         }
     }
 }
@@ -1293,5 +1339,84 @@ mod tests {
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind_for(&window, &config, true));
         assert!(alone.differs_in_kind_for(&window, &config, false));
+    }
+
+    #[test]
+    fn reloading_settings_stops_the_old_recording_before_starting_the_new() {
+        use std::cell::{Cell, RefCell};
+
+        use echo_core::config::Codec;
+
+        let desktop = Target::wanted(None, ClipTarget::Desktop).unwrap();
+        let old = Config::default();
+        let mut new = Config::default();
+        new.capture.codec = Codec::H264;
+
+        // Mirrors DXGI Desktop Duplication: starting a second recording while one is still
+        // active in the same process fails.
+        let active = Cell::new(true);
+        let events = RefCell::new(Vec::new());
+        let mut running = Some((Codec::H265, desktop.clone()));
+
+        let applied = replace_recording(
+            &mut running,
+            desktop.clone(),
+            &new,
+            Some(&old),
+            |codec, _| {
+                assert!(active.replace(false));
+                events.borrow_mut().push(format!("stop {codec}"));
+            },
+            |cfg, _, resumed| {
+                if active.get() {
+                    return Err("desktop duplication already held");
+                }
+                active.set(true);
+                events.borrow_mut().push(format!(
+                    "{} {}",
+                    if resumed { "resume" } else { "start" },
+                    cfg.capture.codec
+                ));
+                Ok(cfg.capture.codec)
+            },
+        );
+        assert_eq!(applied, Ok(()));
+        assert_eq!(*events.borrow(), ["stop H.265", "start H.264"]);
+        assert_eq!(running.as_ref().map(|(codec, _)| *codec), Some(Codec::H264));
+
+        // If the new settings fail to start, the previous recording resumes with the old
+        // settings (still never overlapping).
+        let mut broken = new.clone();
+        broken.capture.fps = 240;
+        events.borrow_mut().clear();
+        let failed = replace_recording(
+            &mut running,
+            desktop,
+            &broken,
+            Some(&new),
+            |codec, _| {
+                assert!(active.replace(false));
+                events.borrow_mut().push(format!("stop {codec}"));
+            },
+            |cfg, _, resumed| {
+                if active.get() {
+                    return Err("desktop duplication already held");
+                }
+                if cfg.capture.fps == 240 {
+                    events.borrow_mut().push("fail 240".into());
+                    return Err("unsupported frame rate");
+                }
+                active.set(true);
+                events.borrow_mut().push(format!(
+                    "{} {}",
+                    if resumed { "resume" } else { "start" },
+                    cfg.capture.codec
+                ));
+                Ok(cfg.capture.codec)
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(*events.borrow(), ["stop H.264", "fail 240", "resume H.264"]);
+        assert_eq!(running.as_ref().map(|(codec, _)| *codec), Some(Codec::H264));
     }
 }
