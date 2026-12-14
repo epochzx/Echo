@@ -245,8 +245,8 @@ pub struct Settings {
     startup: bool,
     /// Why the last change was not saved.
     problem: Option<SharedString>,
-    /// Whether the recorder's graphics card can make H.265. Until that is known, it can.
-    h265: bool,
+    /// Whether this PC can record and play H.265. Until that is known, it can.
+    h265: H265,
     /// Whether this copy of Windows can isolate a single program's sound (Windows 11).
     process_loopback: bool,
     /// Where Echo's updates stand, as the viewer last said.
@@ -389,7 +389,7 @@ impl Settings {
             picked: None,
             startup: system::starts_with_windows(),
             problem: None,
-            h265: true,
+            h265: H265::Available,
             process_loopback: platform::supports_process_loopback(),
             updates: Updates::Unchecked,
             _devices: Task::ready(()),
@@ -439,17 +439,22 @@ impl Settings {
         });
     }
 
-    /// Asks the graphics card's driver whether it makes H.265, off the window's thread.
-    /// A card that does not has H.264 picked for it: the recorder would fall back to it
-    /// anyway, and the settings then say what it records.
+    /// Asks the graphics card's driver and Windows whether this PC can record and play
+    /// H.265, off the window's thread. A PC that cannot has H.264 picked for it: the
+    /// recorder falls back to H.264 anyway, and the settings then say what it records.
     fn read_codecs(&mut self, cx: &mut Context<Self>) {
         self._codecs = cx.spawn(async move |this, cx| {
             let h265 = cx
-                .background_spawn(async { encoders::can_make(Codec::H265) })
+                .background_spawn(async {
+                    H265::from_capabilities(
+                        encoders::can_make(Codec::H265),
+                        encoders::can_decode(Codec::H265),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.h265 = h265;
-                let codec = codec_the_card_makes(this.draft.capture.codec, h265);
+                let codec = codec_supported(this.draft.capture.codec, h265);
                 if codec != this.draft.capture.codec {
                     this.change(cx, |draft| draft.capture.codec = codec);
                 }
@@ -484,6 +489,7 @@ impl Settings {
         self.picked = None;
         self.startup = system::starts_with_windows();
         self.read_devices(cx);
+        self.read_codecs(cx);
         // Clips saved or deleted since change what they take.
         self.read_usage(cx);
     }
@@ -1458,11 +1464,7 @@ impl Settings {
 
     fn codec_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.codec;
-        let about = if self.h265 {
-            "H.265 provides the best quality. Only use H.264 if you have compatibility issues"
-        } else {
-            "Your graphics card can't record H.265"
-        };
+        let about = about_codec(self.h265);
         row(
             "Codec",
             about,
@@ -1470,7 +1472,7 @@ impl Settings {
                 .flex()
                 .gap_2()
                 .children(CODECS.into_iter().enumerate().map(|(index, codec)| {
-                    if codec == Codec::H265 && !self.h265 {
+                    if codec == Codec::H265 && !self.h265.available() {
                         return choice_off(("codec", index), codec.to_string());
                     }
                     choice(("codec", index), codec.to_string(), codec == current).on_click(
@@ -2273,10 +2275,48 @@ fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> im
         .child(div().flex_none().child(control))
 }
 
-/// The codec the settings are to say, given the one they say and whether the card can
-/// make H.265.
-fn codec_the_card_makes(said: Codec, h265: bool) -> Codec {
-    if h265 { said } else { Codec::H264 }
+/// Whether this PC can record and play H.265.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H265 {
+    /// Both a hardware encoder and a Windows decoder are present.
+    Available,
+    /// The graphics card has no hardware H.265 encoder.
+    NoEncoder,
+    /// The card can encode H.265, but Windows has no H.265 decoder installed.
+    NoDecoder,
+}
+
+impl H265 {
+    fn available(self) -> bool {
+        self == Self::Available
+    }
+
+    fn from_capabilities(can_encode: bool, can_decode: bool) -> Self {
+        if !can_encode {
+            Self::NoEncoder
+        } else if !can_decode {
+            Self::NoDecoder
+        } else {
+            Self::Available
+        }
+    }
+}
+
+/// The codec the settings are to say, given the one they say and whether this PC can
+/// record and play H.265.
+fn codec_supported(said: Codec, h265: H265) -> Codec {
+    if h265.available() { said } else { Codec::H264 }
+}
+
+/// What Codec says under its name.
+fn about_codec(h265: H265) -> &'static str {
+    match h265 {
+        H265::Available => {
+            "H.265 provides the best quality. Only use H.264 if you have compatibility issues"
+        }
+        H265::NoEncoder => "Your graphics card can't record H.265",
+        H265::NoDecoder => "Windows needs HEVC Video Extensions to play H.265",
+    }
 }
 
 /// The PC audio mode the settings are to say, given the one they say and whether this
@@ -2308,11 +2348,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_card_without_h265_has_h264_picked() {
-        assert_eq!(codec_the_card_makes(Codec::H265, false), Codec::H264);
-        assert_eq!(codec_the_card_makes(Codec::H264, false), Codec::H264);
-        assert_eq!(codec_the_card_makes(Codec::H265, true), Codec::H265);
-        assert_eq!(codec_the_card_makes(Codec::H264, true), Codec::H264);
+    fn a_pc_without_h265_encoder_or_decoder_has_h264_picked() {
+        assert_eq!(H265::from_capabilities(true, true), H265::Available);
+        assert_eq!(H265::from_capabilities(false, true), H265::NoEncoder);
+        assert_eq!(H265::from_capabilities(false, false), H265::NoEncoder);
+        assert_eq!(H265::from_capabilities(true, false), H265::NoDecoder);
+        assert_eq!(codec_supported(Codec::H265, H265::NoEncoder), Codec::H264);
+        assert_eq!(codec_supported(Codec::H265, H265::NoDecoder), Codec::H264);
+        assert_eq!(codec_supported(Codec::H264, H265::NoDecoder), Codec::H264);
+        assert_eq!(codec_supported(Codec::H265, H265::Available), Codec::H265);
+        assert_eq!(codec_supported(Codec::H264, H265::Available), Codec::H264);
+        assert_eq!(
+            about_codec(H265::NoEncoder),
+            "Your graphics card can't record H.265"
+        );
+        assert_eq!(
+            about_codec(H265::NoDecoder),
+            "Windows needs HEVC Video Extensions to play H.265"
+        );
         // The greyed-out button is built without a window, and without GPUI refusing a
         // second hover style.
         let _ = choice_off("codec", "H.265");
