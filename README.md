@@ -32,6 +32,7 @@ The app may be flagged by Windows Defender for not having a signature. Choose
 Uninstall using **Settings › Apps › Installed apps** in Windows.
 
 ## Pictures
-<img width="1456" height="1121" alt="NQRei4w" src="https://github.com/user-attachments/assets/555f51bc-f469-4167-9316-6ca114c089c6" />
-<img width="1479" height="1140" alt="Xqu7LHo" src="https://github.com/user-attachments/assets/44fb6d04-26b3-4072-866d-478c9cc7e0fb" />
-<img width="1508" height="1170" alt="bZtkPJw" src="https://github.com/user-attachments/assets/e388f1d4-fab1-489e-b57e-3070006b73ec" />
+<img width="1443" height="1100" alt="k1EqB4G" src="https://github.com/user-attachments/assets/35f6cdc5-0e7b-484a-b04b-83c5b4b75611" />
+<img width="1429" height="1105" alt="4HhkklX" src="https://github.com/user-attachments/assets/46dbc7cd-cf2a-4154-aa25-0dfce5f19ee1" />
+<img width="1435" height="1097" alt="dmN4RrC" src="https://github.com/user-attachments/assets/b56c38cf-e2a7-46bd-96f4-d719c04b2563" />
+
