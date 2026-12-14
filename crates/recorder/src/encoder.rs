@@ -88,7 +88,11 @@ impl Encoder {
         settings: EncoderSettings,
         sink: impl FnMut(Encoded) + Send + 'static,
     ) -> Result<Arc<Self>> {
-        let mut tried = codecs_for(settings.codec).iter().peekable();
+        let playable = settings.codec != Codec::H265 || encoders::can_decode(Codec::H265);
+        if settings.codec == Codec::H265 && !playable {
+            eprintln!("encoder: Windows has no H.265 decoder installed, using H.264");
+        }
+        let mut tried = codecs_for(settings.codec, playable).iter().peekable();
         let (transform, name, input, settings) = loop {
             let codec = *tried.next().expect("every codec is tried as itself first");
             let settings = EncoderSettings { codec, ..settings };
@@ -404,12 +408,13 @@ fn keyframe_due(last: i64, time: i64, duration: i64, fps: u32) -> bool {
     (time + duration).saturating_sub(last) >= duration * i64::from(fps * KEYFRAME_SECONDS)
 }
 
-/// The codecs tried for the one asked for, in order. A card too old for H.265 still
-/// records in H.264, as does one whose H.265 encoder will not take the picture asked of it.
-fn codecs_for(asked: Codec) -> &'static [Codec] {
+/// The codecs tried for the one asked for, in order. A card too old for H.265, one whose
+/// H.265 encoder refuses the picture, or a Windows install without an H.265 decoder
+/// records in H.264 instead.
+fn codecs_for(asked: Codec, h265_playable: bool) -> &'static [Codec] {
     match asked {
-        Codec::H265 => &[Codec::H265, Codec::H264],
-        Codec::H264 => &[Codec::H264],
+        Codec::H265 if h265_playable => &[Codec::H265, Codec::H264],
+        Codec::H265 | Codec::H264 => &[Codec::H264],
     }
 }
 
@@ -602,8 +607,10 @@ mod tests {
 
     #[test]
     fn h265_falls_back_to_h264_and_h264_to_nothing() {
-        assert_eq!(codecs_for(Codec::H265), [Codec::H265, Codec::H264]);
-        assert_eq!(codecs_for(Codec::H264), [Codec::H264]);
+        assert_eq!(codecs_for(Codec::H265, true), [Codec::H265, Codec::H264]);
+        assert_eq!(codecs_for(Codec::H265, false), [Codec::H264]);
+        assert_eq!(codecs_for(Codec::H264, true), [Codec::H264]);
+        assert_eq!(codecs_for(Codec::H264, false), [Codec::H264]);
     }
 
     /// The card's own encoder is found, and none for a card that is not there: a list
