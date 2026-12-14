@@ -247,6 +247,8 @@ pub struct Settings {
     problem: Option<SharedString>,
     /// Whether this PC can record and play H.265. Until that is known, it can.
     h265: H265,
+    /// Whether this copy of Windows can record a game window without a yellow border (Windows 11).
+    borderless_capture: bool,
     /// Whether this copy of Windows can isolate a single program's sound (Windows 11).
     process_loopback: bool,
     /// Where Echo's updates stand, as the viewer last said.
@@ -390,6 +392,7 @@ impl Settings {
             startup: system::starts_with_windows(),
             problem: None,
             h265: H265::Available,
+            borderless_capture: platform::supports_borderless_capture(),
             process_loopback: platform::supports_process_loopback(),
             updates: Updates::Unchecked,
             _devices: Task::ready(()),
@@ -397,9 +400,14 @@ impl Settings {
             _codecs: Task::ready(()),
             _usage: Task::ready(()),
         };
+        let target =
+            target_windows_supports(settings.draft.capture.target, settings.borderless_capture);
         let pc = pc_audio_windows_supports(settings.draft.audio.pc, settings.process_loopback);
-        if pc != settings.draft.audio.pc {
-            settings.change(cx, |draft| draft.audio.pc = pc);
+        if target != settings.draft.capture.target || pc != settings.draft.audio.pc {
+            settings.change(cx, |draft| {
+                draft.capture.target = target;
+                draft.audio.pc = pc;
+            });
         }
         settings.read_devices(cx);
         settings.read_games(cx);
@@ -1006,14 +1014,17 @@ impl Settings {
 
     fn target_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.target;
+        let about = about_target(self.borderless_capture);
         row(
             "Capture target",
-            "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-             only clips your game",
+            about,
             div()
                 .flex()
                 .gap_2()
                 .children(CLIP_TARGETS.into_iter().enumerate().map(|(index, target)| {
+                    if target != ClipTarget::Desktop && !self.borderless_capture {
+                        return choice_off(("target", index), format::clip_target(target));
+                    }
                     choice(
                         ("target", index),
                         format::clip_target(target),
@@ -2319,6 +2330,26 @@ fn about_codec(h265: H265) -> &'static str {
     }
 }
 
+/// The capture target the settings are to say, given the one they say and whether this
+/// copy of Windows supports borderless window capture (Windows 11).
+fn target_windows_supports(said: ClipTarget, borderless_capture: bool) -> ClipTarget {
+    if borderless_capture {
+        said
+    } else {
+        ClipTarget::Desktop
+    }
+}
+
+/// What Capture target says under its name.
+fn about_target(borderless_capture: bool) -> &'static str {
+    if borderless_capture {
+        "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
+         only clips your game"
+    } else {
+        "Game only recording requires Windows 11"
+    }
+}
+
 /// The PC audio mode the settings are to say, given the one they say and whether this
 /// copy of Windows supports per-process loopback (Windows 11).
 fn pc_audio_windows_supports(said: PcAudio, process_loopback: bool) -> PcAudio {
@@ -2386,6 +2417,37 @@ mod tests {
         assert_eq!(about_pc_audio(false), "Game only audio requires Windows 11");
         assert_eq!(about_pc_audio(true), "");
         let _ = choice_off("pc-audio", "Game Only");
+    }
+
+    #[test]
+    fn windows_10_greys_out_game_only_and_hybrid_and_switches_to_entire_screen() {
+        assert_eq!(
+            target_windows_supports(ClipTarget::Game, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(
+            target_windows_supports(ClipTarget::Hybrid, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(
+            target_windows_supports(ClipTarget::Desktop, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(
+            target_windows_supports(ClipTarget::Game, true),
+            ClipTarget::Game
+        );
+        assert_eq!(
+            target_windows_supports(ClipTarget::Hybrid, true),
+            ClipTarget::Hybrid
+        );
+        assert_eq!(
+            about_target(false),
+            "Game only recording requires Windows 11"
+        );
+        assert!(about_target(true).starts_with("Hybrid lets you clip your desktop"));
+        let _ = choice_off("target", "Game only");
+        let _ = choice_off("target", "Hybrid");
     }
 
     #[test]
