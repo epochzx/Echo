@@ -101,10 +101,66 @@ pub fn fetch_cold() {
     wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, |_| {});
 }
 
-/// As [`fetch_cold`], for a cold start that opens the window (`main::look_first`): `tell` hears what the
-/// releases said and how far the download is, on whichever thread calls this. Blocks.
-pub fn fetch_cold_telling(tell: impl FnMut(Heard)) {
-    wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, tell);
+/// What a cold start that opens the window finds when it asks the releases first, before
+/// GPUI creates its message loop: an update whose download has begun, one downloaded
+/// earlier that is waiting to be applied, or nothing.
+pub enum ColdStart {
+    Downloading(String, ColdDownload),
+    Installing(String),
+    Nothing,
+}
+
+/// The rest of a cold start's download, after the first answer named its version.
+pub struct ColdDownload {
+    heard: Receiver<Heard>,
+    until: Instant,
+}
+
+impl ColdStart {
+    /// Asks the releases for a newer version before GPUI starts its message loop, waiting
+    /// up to [`ANSWER_PATIENCE`] for the first answer. Keeping the check before the
+    /// message loop keeps Windows' startup foreground right until the window opens.
+    pub fn look() -> Self {
+        Self::from(look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, waiting)
+    }
+
+    fn from(
+        heard: Receiver<Heard>,
+        answer: Duration,
+        download: Duration,
+        pending: impl FnOnce() -> Option<String>,
+    ) -> Self {
+        match heard.recv_timeout(answer) {
+            Ok(Heard::Named(version)) => Self::Downloading(
+                version,
+                ColdDownload {
+                    heard,
+                    until: Instant::now() + download,
+                },
+            ),
+            Ok(_) | Err(RecvTimeoutError::Disconnected | RecvTimeoutError::Timeout) => {
+                match pending() {
+                    Some(version) => Self::Installing(version),
+                    None => Self::Nothing,
+                }
+            }
+        }
+    }
+}
+
+impl ColdDownload {
+    /// Waits for the download to finish, telling `tell` each progress update heard.
+    /// Returns whether it finished before its deadline.
+    pub fn wait(self, mut tell: impl FnMut(Heard)) -> bool {
+        loop {
+            let left = self.until.saturating_duration_since(Instant::now());
+            match self.heard.recv_timeout(left) {
+                Ok(heard) => tell(heard),
+                Err(RecvTimeoutError::Disconnected) => return true,
+                Err(RecvTimeoutError::Timeout) => return false,
+            }
+        }
+    }
 }
 
 /// What a cold start's look says as it goes.
@@ -403,6 +459,44 @@ mod tests {
         assert!(!wait(&looking(named(), LONG, Duration::ZERO), SHORT, LONG).0);
         // An update slow to download, though its progress keeps coming.
         assert!(!wait(&looking(named(), Duration::ZERO, LONG), LONG, SHORT).0);
+    }
+
+    #[test]
+    fn a_cold_start_decides_its_window_before_the_download_finishes() {
+        // A newer release opens straight away on Downloading and streams the rest.
+        match ColdStart::from(looking(named(), SHORT, SHORT), LONG, LONG, || None) {
+            ColdStart::Downloading(version, download) => {
+                assert_eq!(version, "9.9.9");
+                let mut told = Vec::new();
+                assert!(download.wait(|heard| told.push(heard)));
+                assert_eq!(told, [Heard::Down(50), Heard::Down(100)]);
+            }
+            _ => panic!("expected Downloading"),
+        }
+        // Nothing newer, with one downloaded earlier, opens straight away on Installing.
+        assert!(matches!(
+            ColdStart::from(looking(Some(Heard::Nothing), Duration::ZERO, LONG), LONG, LONG, || {
+                Some("9.9.9".into())
+            }),
+            ColdStart::Installing(version) if version == "9.9.9"
+        ));
+        // Nothing newer and nothing waiting opens the viewer.
+        assert!(matches!(
+            ColdStart::from(
+                looking(Some(Heard::Nothing), Duration::ZERO, LONG),
+                LONG,
+                LONG,
+                || None
+            ),
+            ColdStart::Nothing
+        ));
+        // Releases slow to answer still open on Installing if one was downloaded earlier.
+        assert!(matches!(
+            ColdStart::from(looking(named(), LONG, Duration::ZERO), SHORT, LONG, || {
+                Some("9.9.9".into())
+            }),
+            ColdStart::Installing(version) if version == "9.9.9"
+        ));
     }
 
     /// Run from where it was built, the viewer is no installed copy: nothing is looked

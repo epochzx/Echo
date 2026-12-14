@@ -48,7 +48,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::link::Asked;
-use crate::update::Heard;
+use crate::update::{ColdDownload, ColdStart, Heard};
 use crate::updating::{Shell, Stage};
 use crate::viewer::{Page, Viewer};
 
@@ -126,24 +126,42 @@ fn main() {
         Some(asked)
     };
     // Opened cold, the one viewer and with no recorder running (at sign-in too): before
-    // anything shows, the releases are looked at. Nothing newer: the window opens as ever.
-    // A newer release, or one downloaded before: the window opens showing it downloaded
-    // and handed to the updater, which opens the new version's window as this one was
-    // asked to open. Opened with the recorder running, nothing is applied on its own: the
-    // window downloads the update and offers it.
+    // GPUI starts its message loop, the releases are looked at. Checking before the
+    // message loop keeps Windows' startup foreground right until the window opens, so
+    // the updating screen opens in front and never minimised or behind other windows.
+    // Nothing newer: the window opens as ever. A newer release, or one downloaded
+    // before: the window opens straight away showing it downloaded and handed to the
+    // updater, which opens the new version's window as this one was asked to open.
+    // Opened with the recorder running, nothing is applied on its own: the window
+    // downloads the update and offers it.
     let cold = asked.is_some() && automatic && !updated && link::look().is_none();
+    let start = if shown("updating") {
+        None
+    } else if cold || shown("cold") {
+        // `ECHO_SHOW=cold`: a look at a cold start, which from `target` finds nothing
+        // and opens the window after its look.
+        Some(ColdStart::look())
+    } else {
+        None
+    };
     application().run(move |cx: &mut App| {
         if shown("updating") {
             show_updating(cx, page, looked_at);
-        } else if cold || shown("cold") {
-            // `ECHO_SHOW=cold`: a look at a cold start, which from `target` finds nothing
-            // and opens the window after its look.
-            look_first(cx, page, looked_at, asked, arguments);
         } else {
-            open(cx, looked_at, asked, move |window, cx| {
-                cx.new(|cx| Viewer::new(page, window, cx))
-            })
-            .detach();
+            match start {
+                Some(ColdStart::Downloading(version, download)) => {
+                    finish_download(cx, page, looked_at, asked, arguments, version, download);
+                }
+                Some(ColdStart::Installing(version)) => {
+                    finish_install(cx, page, looked_at, asked, arguments, version);
+                }
+                Some(ColdStart::Nothing) | None => {
+                    open(cx, looked_at, asked, move |window, cx| {
+                        cx.new(|cx| Viewer::new(page, window, cx))
+                    })
+                    .detach();
+                }
+            }
         }
         if !looked_at {
             cx.activate(true);
@@ -151,63 +169,36 @@ fn main() {
     });
 }
 
-/// A cold start's look for an update, with no window until one is found. Then the window
-/// opens showing it, and the viewer ends for the updater; or, nothing newer or the update
-/// not applied after all, the window opens, or turns into, the viewer.
-fn look_first(
+/// Opens the updating window straight away on Downloading, follows the rest of the
+/// download, then hands off to the updater or turns into the viewer if it did not apply.
+fn finish_download(
     cx: &mut App,
     page: Page,
     looked_at: bool,
     asked: Option<UnboundedReceiver<Asked>>,
     arguments: Vec<String>,
+    version: String,
+    download: ColdDownload,
 ) {
+    let opening = open(cx, looked_at, asked, move |_, cx| {
+        cx.new(|cx| Shell::new(Stage::Downloading(version, 0.), cx))
+    });
     cx.spawn(async move |cx| {
-        let mut asked = asked;
-        // The look blocks, so it runs off this thread and what it says is passed back.
+        let Some(shell) = opening.await else {
+            return;
+        };
         let (said, mut heard) = futures::channel::mpsc::unbounded();
-        let looking = cx.background_spawn(async move {
-            update::fetch_cold_telling(|heard| {
+        let waiting = cx.background_spawn(async move {
+            download.wait(|heard| {
                 let _ = said.unbounded_send(heard);
             });
             update::waiting()
         });
-        let mut shell: Option<WindowHandle<Shell>> = None;
         while let Some(heard) = heard.next().await {
-            if shell.is_none()
-                && let Heard::Named(version) = &heard
-            {
-                let stage = Stage::Downloading(version.clone(), 0.);
-                let asked = asked.take();
-                shell = cx
-                    .update(|cx| {
-                        open(cx, looked_at, asked, |_, cx| {
-                            cx.new(|cx| Shell::new(stage, cx))
-                        })
-                    })
-                    .await;
-            }
-            if let Some(shell) = shell {
-                let _ = shell.update(cx, |shell, _, cx| shell.hear(heard, cx));
-            }
+            let _ = shell.update(cx, |shell, _, cx| shell.hear(heard, cx));
         }
-        if let Some(version) = looking.await {
-            // Downloaded at an earlier opening, with the releases out of reach now: the
-            // window opens for the hand-over alone.
-            match shell {
-                Some(shell) => {
-                    let _ = shell.update(cx, |shell, _, cx| shell.installing(version, cx));
-                }
-                None => {
-                    let asked = asked.take();
-                    shell = cx
-                        .update(|cx| {
-                            open(cx, looked_at, asked, |_, cx| {
-                                cx.new(|cx| Shell::new(Stage::Installing(version), cx))
-                            })
-                        })
-                        .await;
-                }
-            }
+        if let Some(version) = waiting.await {
+            let _ = shell.update(cx, |shell, _, cx| shell.installing(version, cx));
             let applying = cx.background_spawn(async move {
                 let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
                 update::apply(&again, false)
@@ -221,18 +212,41 @@ fn look_first(
                 return;
             }
         }
-        match shell {
-            Some(shell) => {
-                let _ = shell.update(cx, |shell, window, cx| shell.show_viewer(page, window, cx));
-            }
-            None => cx
-                .update(|cx| {
-                    open(cx, looked_at, asked, move |window, cx| {
-                        cx.new(|cx| Viewer::new(page, window, cx))
-                    })
-                })
-                .detach(),
+        let _ = shell.update(cx, |shell, window, cx| shell.show_viewer(page, window, cx));
+    })
+    .detach();
+}
+
+/// Opens the updating window straight away on Installing for an update downloaded earlier,
+/// hands off to the updater, or turns into the viewer if it did not apply.
+fn finish_install(
+    cx: &mut App,
+    page: Page,
+    looked_at: bool,
+    asked: Option<UnboundedReceiver<Asked>>,
+    arguments: Vec<String>,
+    version: String,
+) {
+    let opening = open(cx, looked_at, asked, move |_, cx| {
+        cx.new(|cx| Shell::new(Stage::Installing(version), cx))
+    });
+    cx.spawn(async move |cx| {
+        let Some(shell) = opening.await else {
+            return;
+        };
+        let applying = cx.background_spawn(async move {
+            let again: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            update::apply(&again, false)
+        });
+        if applying.await.is_ok() {
+            // Where the window was dragged meanwhile is where the new version's opens.
+            cx.update(|cx| {
+                place::keep_all(cx);
+                cx.quit()
+            });
+            return;
         }
+        let _ = shell.update(cx, |shell, window, cx| shell.show_viewer(page, window, cx));
     })
     .detach();
 }
@@ -321,6 +335,13 @@ fn open<V: Render>(
                 return None;
             }
         };
+        if !looked_at {
+            let _ = window.update(cx, |_, window, _| {
+                if let Some(window) = player::own_window(window) {
+                    link::come_forward(window);
+                }
+            });
+        }
         if let Some(asked) = asked {
             cx.spawn(async move |cx| hear(window.into(), asked, cx).await)
                 .detach();

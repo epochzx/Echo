@@ -1,8 +1,8 @@
 //! A cold start's update, shown in the middle of the window (`main.rs`). A cold start looks
-//! for an update with no window open (`update::fetch_cold_telling`); only when the releases
-//! name a newer version, or one downloaded before is waiting, does the window open, where
-//! it was last closed and as big, showing the download and then the hand-over to the
-//! updater. Should the update not be applied after all, the same window turns into the
+//! for an update before GPUI starts its message loop (`update::ColdStart::look`); only when
+//! the releases name a newer version, or one downloaded before is waiting, does the window
+//! open showing the download and then the hand-over to the updater, where it was last closed
+//! and as big. Should the update not be applied after all, the same window turns into the
 //! viewer ([`Shell::show_viewer`]).
 
 use std::time::Duration;
