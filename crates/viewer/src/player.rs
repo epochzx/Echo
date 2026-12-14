@@ -60,8 +60,6 @@ const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 const PLAY: &str = "\u{e768}";
 const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
-/// Windows' icon for cropping a picture, which the gallery shows a cropped clip by.
-pub const CROP: &str = "\u{e7a8}";
 /// Windows' magnifying glass with a plus in it, before how far the picture is zoomed,
 /// and how far under the middle of the header it is drawn to sit level with the text.
 const ZOOM: &str = "\u{e8a3}";
@@ -3104,6 +3102,12 @@ fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement 
 /// pixel past the corner they met at.
 fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     let (side, arm, thick) = CROP_ICON;
+    crop_icon_sized(side, arm, thick, colour)
+}
+
+/// Crop icon drawn as two angled borders of equal thickness, `side` square, with each line
+/// running `arm` past the square in `colour`.
+pub fn crop_icon_sized(side: f32, arm: f32, thick: f32, colour: gpui::Rgba) -> gpui::Div {
     let angle = |left: f32, top: f32| {
         div()
             .absolute()
@@ -3114,6 +3118,7 @@ fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     };
     div()
         .relative()
+        .flex_none()
         .size(px(side))
         // Down the left from above the square, then along its foot and on past it.
         .child(angle(arm, 0.).border_l(px(thick)).border_b(px(thick)))

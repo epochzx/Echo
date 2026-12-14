@@ -274,9 +274,11 @@ pub fn checkbox(on: bool) -> Div {
 /// One of Windows' own icons, by its code in the icon font.
 pub fn icon(glyph: &'static str) -> Div {
     // An icon fills its font's square, so a line as tall as the font centres it where the
-    // box is centred. On a text line's height it sits high.
+    // box is centred. On a text line's height it sits high. Normal weight stops Windows from
+    // synthetically bolding an icon inside bold text, which thickens only its vertical lines.
     div()
         .font_family(theme::ICONS)
+        .font_weight(gpui::FontWeight::NORMAL)
         .line_height(relative(1.))
         .flex_none()
         .child(glyph)

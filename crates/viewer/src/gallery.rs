@@ -26,7 +26,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
-use crate::player::{CROP, MICROPHONE_OFF, SPEAKER_OFF, discord_off};
+use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, crop_icon_sized, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
     Autoscroll, ClipAction, Compression, STAR, STAR_FILLED, ScrollDrag, Scrollbar, TICK,
@@ -1254,13 +1254,18 @@ impl Gallery {
                                         // was cut down: before its length, in the same
                                         // white.
                                         .when(about.cropped, |badge| {
-                                            badge.child(icon_by_words(CROP).text_size(px(11.)))
+                                            badge.child(crop_icon_sized(
+                                                11.,
+                                                2.,
+                                                1.1,
+                                                theme::text(),
+                                            ))
                                         })
                                         .when(about.trimmed, |badge| {
                                             badge.child(
                                                 gpui::svg()
                                                     .data(TRIMMED)
-                                                    .size(px(14.))
+                                                    .size(px(13.))
                                                     .flex_none()
                                                     .text_color(theme::text()),
                                             )
