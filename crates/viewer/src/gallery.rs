@@ -372,8 +372,15 @@ impl Gallery {
 
     /// The window's look every few seconds: where the folders cannot be heard (not made
     /// yet, a drive unplugged) they are read instead, and heard again once they can be.
+    /// A new day has them read too, so that "Today" moves on with nothing saved.
     pub fn look(&mut self, cx: &mut Context<Self>) {
-        if self.watch.as_ref().is_some_and(folders::Watch::hearing) {
+        // A folder renamed or moved away is still heard where it went, so one no longer
+        // in its place is listened for again there.
+        let in_place = self.library.kinds().iter().all(|folder| folder.is_dir());
+        if in_place && self.watch.as_ref().is_some_and(folders::Watch::hearing) {
+            if format::day_of(SystemTime::now()) != self.today {
+                self.refresh(cx);
+            }
             return;
         }
         self.listen();
