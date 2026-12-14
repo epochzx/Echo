@@ -485,7 +485,16 @@ fn favourite_menu_item(favourite: bool) -> Stateful<Div> {
         .text_sm()
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .child(icon_by_words(glyph).text_size(px(14.)).text_color(color))
+        // The font draws its star smaller than the other lines' icons, so it is a pixel
+        // larger, in a box as wide as theirs to keep its words in line with the others.
+        .child(
+            icon_by_words(glyph)
+                .w(px(14.))
+                .flex()
+                .justify_center()
+                .text_size(px(15.))
+                .text_color(color),
+        )
         .child(label)
 }
 
