@@ -13,6 +13,7 @@ mod cursor;
 mod favourites;
 mod files;
 mod filmstrip;
+mod folders;
 mod format;
 mod gallery;
 mod link;

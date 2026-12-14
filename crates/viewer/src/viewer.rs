@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
-use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio};
+use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio, SavingClip};
 use crate::player::Player;
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
@@ -29,7 +29,8 @@ use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
 /// How often the recorder is asked how it is doing.
 const LOOK: Duration = Duration::from_secs(1);
-/// The library's folders are read again every this many looks.
+/// Every this many looks the gallery is asked to look too: its folders are heard as they
+/// change, and read now only where they cannot be (`Gallery::look`).
 const LOOKS_PER_REFRESH: u32 = 3;
 /// A recorder started from here that has not appeared after this long did not start.
 const START_PATIENCE: Duration = Duration::from_secs(4);
@@ -90,6 +91,8 @@ pub struct Viewer {
     _logo: Task<()>,
     _art: Task<()>,
     _looking: Task<()>,
+    /// Looks the moment the recorder says its note changed.
+    _told: Task<()>,
     _switched: Task<()>,
     _saved: Subscription,
     /// Check for Updates pressed in the settings.
@@ -174,6 +177,16 @@ impl Viewer {
                 }
             }
         });
+        let told = match link::told_to_look() {
+            Some(mut told) => cx.spawn(async move |this, cx| {
+                while told.next().await.is_some() {
+                    if this.update(cx, |this, cx| this.look(false, cx)).is_err() {
+                        break;
+                    }
+                }
+            }),
+            None => Task::ready(()),
+        };
         let mut viewer = Self {
             page,
             gallery,
@@ -199,6 +212,7 @@ impl Viewer {
             _logo: Task::ready(()),
             _art: Task::ready(()),
             _looking: looking,
+            _told: told,
             _switched: Task::ready(()),
             _saved: saved,
             _opened: opened,
@@ -463,7 +477,7 @@ impl Viewer {
             compressing.update(cx, |compressing, cx| compressing.played(played, cx));
         }
         if refresh && self.page == Page::Clips {
-            self.gallery.update(cx, |gallery, cx| gallery.refresh(cx));
+            self.gallery.update(cx, |gallery, cx| gallery.look(cx));
         }
     }
 
@@ -496,9 +510,10 @@ impl Viewer {
         };
     }
 
-    /// Has the gallery show a card for the session being recorded whole, with the logo as
-    /// it now is, or none. Called whenever the recorder says something else and whenever
-    /// the logo is another, so the gallery never draws one that was dropped here.
+    /// Has the gallery show a card for the session being recorded whole and for each clip
+    /// being saved, with the logo as it now is, or none. Called whenever the recorder says
+    /// something else and whenever the logo is another, so the gallery never draws one
+    /// that was dropped here.
     fn show_recording(&mut self, cx: &mut Context<Self>) {
         let status = self.status();
         let recording = format::recorded(status).map(|(game, stop)| Recording {
@@ -506,8 +521,26 @@ impl Viewer {
             logo: self.logo.clone(),
             stop,
         });
-        self.gallery
-            .update(cx, |gallery, cx| gallery.set_recording(recording, cx));
+        // The logo is the game being played's: a clip of another has none.
+        let played = status.map(|status| status.app.as_str());
+        let saving = format::saving(status)
+            .iter()
+            .rev()
+            .map(|clip| SavingClip {
+                id: clip.id,
+                game: clip.game.clone(),
+                length: Duration::from_millis(clip.length),
+                file: (!clip.file.is_empty()).then(|| clip.file.clone().into()),
+                logo: self
+                    .logo
+                    .clone()
+                    .filter(|_| played == Some(clip.game.as_str())),
+            })
+            .collect();
+        self.gallery.update(cx, |gallery, cx| {
+            gallery.set_recording(recording, cx);
+            gallery.set_saving(saving, cx);
+        });
     }
 
     /// Has the art behind the game's name be that of the game the recorder now names, made

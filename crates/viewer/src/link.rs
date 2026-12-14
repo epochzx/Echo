@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use echo_core::config::Config;
 use echo_core::control::{
     INSTANCE, RECORDER_EXE, RELOAD, REPLACE_CALLED_OFF, STATUS, STATUS_HEADER, STATUS_SIZE, STOP,
-    SWITCH, Status, VIEWER, VIEWER_CLOSE, VIEWER_SHOW, WANTED, WANTED_SIZE, newer_build,
+    SWITCH, Status, VIEWER, VIEWER_CLOSE, VIEWER_LOOK, VIEWER_SHOW, WANTED, WANTED_SIZE,
+    newer_build,
 };
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use windows::Win32::Foundation::{
@@ -94,6 +95,29 @@ pub fn claim() -> Option<UnboundedReceiver<Asked>> {
         }
     }
     Some(heard)
+}
+
+/// Hears the recorder say its note has changed ([`VIEWER_LOOK`]), so the open viewer reads
+/// it then rather than at its next look: a clip's card shows the moment its key is
+/// pressed. Each change told comes once, however many were made since the last.
+pub fn told_to_look() -> Option<UnboundedReceiver<()>> {
+    let (tell, told) = mpsc::unbounded();
+    // Auto-reset: changes made together are one look.
+    let event = unsafe { CreateEventW(None, false, false, &HSTRING::from(VIEWER_LOOK)) }.ok()?;
+    let event = event.0 as isize;
+    std::thread::Builder::new()
+        .name("told to look".into())
+        .spawn(move || {
+            let event = HANDLE(event as _);
+            while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+                if tell.unbounded_send(()).is_err() {
+                    break;
+                }
+            }
+            let _ = unsafe { CloseHandle(event) };
+        })
+        .ok()?;
+    Some(told)
 }
 
 /// Puts the viewer's window in front of the others, out of the taskbar if it was there.
@@ -431,6 +455,7 @@ unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
             art: String::new(),
             config: Config::default(),
             games: Vec::new(),
+            saving: Vec::new(),
         }
     }
 

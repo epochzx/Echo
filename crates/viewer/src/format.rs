@@ -3,7 +3,7 @@
 use std::time::{Duration, SystemTime};
 
 use echo_core::config::{Capture, ClipTarget, Hotkeys, PcAudio};
-use echo_core::control::{OpenGame, Status};
+use echo_core::control::{OpenGame, Saving, Status};
 use echo_core::hotkey::Hotkey;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -197,6 +197,12 @@ pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
     }
     let Hotkeys { clip, record } = status.config.hotkeys;
     Some((&status.app, (record != clip).then_some(record)))
+}
+
+/// The clips the recorder is saving, the oldest asked for first. None with no recorder,
+/// and none from one too old to say.
+pub fn saving(status: Option<&Status>) -> &[Saving] {
+    status.map_or(&[], |status| &status.saving)
 }
 
 /// What the card of a session being recorded says ends it: its key, pressed or held.
@@ -410,6 +416,7 @@ mod tests {
                 art: "C:\\Games\\library_hero.jpg".to_owned(),
                 config,
                 games: Vec::new(),
+                saving: Vec::new(),
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
@@ -471,6 +478,7 @@ mod tests {
                 art: String::new(),
                 config,
                 games: Vec::new(),
+                saving: Vec::new(),
             }
         };
         let game = status("Battlefield 6", false, ClipTarget::Game);
@@ -552,6 +560,7 @@ mod tests {
                         title: (*title).to_owned(),
                     })
                     .collect(),
+                saving: Vec::new(),
             }
         };
         let offered = |status: &Status| -> Vec<String> {

@@ -75,6 +75,11 @@ pub fn recording_glow() -> Rgba {
     rgb(0x13223d)
 }
 
+/// What the card of a clip being saved fades down into, the same way: grey.
+pub fn saving_glow() -> Rgba {
+    rgb(0x34363e)
+}
+
 pub fn problem() -> Rgba {
     rgb(0xf87171)
 }

@@ -296,6 +296,7 @@ mod tests {
             art: String::new(),
             config: Config::default(),
             games: Vec::new(),
+            saving: Vec::new(),
         }
     }
 

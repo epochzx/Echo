@@ -40,7 +40,7 @@ impl Library {
     }
 
     /// The folders holding a folder per game: the clips', then the recordings'.
-    fn kinds(&self) -> [PathBuf; 2] {
+    pub fn kinds(&self) -> [PathBuf; 2] {
         [self.games_dir(), self.recordings_root()]
     }
 
