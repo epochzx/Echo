@@ -190,7 +190,7 @@ enum Sort {
     Oldest,
     Largest,
     Smallest,
-    /// The favourites first, then the rest, each newest first.
+    /// The favourites alone, newest first.
     Favourite,
 }
 
@@ -536,7 +536,11 @@ impl Gallery {
             days(&self.clips, self.today, self.live)
         } else {
             vec![Day {
-                label: "All clips".into(),
+                label: if self.sort == Sort::Favourite {
+                    "Favourites".into()
+                } else {
+                    "All clips".into()
+                },
                 first: 0,
                 clips: self.clips.len(),
             }]
@@ -1720,9 +1724,10 @@ fn live_card(card: &LiveCard) -> AnyElement {
 }
 
 /// Where the card of a session being recorded for `game` goes among the clips shown, if
-/// it is shown with them: not among another game's. So too a clip being saved.
+/// it is shown with them: not among another game's, nor among the favourites, which it
+/// is not one of. So too a clip being saved.
 fn live(game: &str, narrowed_to: Option<&str>, sort: Sort) -> Option<Live> {
-    if narrowed_to.is_some_and(|only| only != game) {
+    if narrowed_to.is_some_and(|only| only != game) || sort == Sort::Favourite {
         return None;
     }
     Some(if sort == Sort::Oldest {
@@ -1865,16 +1870,15 @@ fn arranged(
     let mut clips: Vec<ClipFile> = all
         .iter()
         .filter(|clip| game.is_none_or(|game| clip.game == game))
+        .filter(|clip| sort != Sort::Favourite || favourite(&clip.path))
         .cloned()
         .collect();
     match sort {
-        Sort::Newest => {}
+        Sort::Newest | Sort::Favourite => {}
         Sort::Oldest => clips.reverse(),
         // Clips of one size stay newest first.
         Sort::Largest => clips.sort_by_key(|clip| std::cmp::Reverse(clip.size)),
         Sort::Smallest => clips.sort_by_key(|clip| clip.size),
-        // A stable sort: the favourites, and the rest, stay newest first.
-        Sort::Favourite => clips.sort_by_cached_key(|clip| !favourite(&clip.path)),
     }
     clips
 }
@@ -1932,6 +1936,14 @@ impl Render for Gallery {
                 cx.notify();
             }))
         });
+        // Favourite with none to show says so where the clips would be, under the toolbar
+        // that goes back to the rest.
+        let no_favourites = (self.sort == Sort::Favourite && self.clips.is_empty()).then(|| {
+            self.message(
+                "No favourites",
+                "Click the star on a clip to add it here.".to_owned(),
+            )
+        });
         div()
             .image_cache(self.cache.clone())
             .id("gallery")
@@ -1975,15 +1987,17 @@ impl Render for Gallery {
                             this.start_autoscroll(event, cx);
                         }),
                     )
-                    .child(
-                        list(
+                    .child(match no_favourites {
+                        Some(message) => message,
+                        None => list(
                             self.list.clone(),
                             cx.processor(|this, index: usize, _window, cx| this.row(index, cx)),
                         )
                         .flex_1()
                         .min_h_0()
-                        .w_full(),
-                    )
+                        .w_full()
+                        .into_any_element(),
+                    })
                     .when_some(bar, |area, bar| {
                         let offset = bar.offset;
                         area.child(bar.draw(cx.listener(
@@ -2435,6 +2449,7 @@ mod tests {
             Some(Live::First)
         );
         assert_eq!(live("Alpha", Some("Beta"), Sort::Newest), None);
+        assert_eq!(live("Alpha", None, Sort::Favourite), None);
     }
 
     #[test]
@@ -2524,11 +2539,11 @@ mod tests {
         assert_eq!(names(None, Sort::Smallest), "bcad");
         assert_eq!(names(Some("Wardogs"), Sort::Oldest), "ca");
         assert_eq!(names(Some("Nothing"), Sort::Newest), "");
-        // The favourites first, then the rest, each newest first.
-        assert_eq!(in_order(None, Sort::Favourite, "db"), "bdac");
-        assert_eq!(in_order(None, Sort::Favourite, ""), "abcd");
+        // The favourites alone, newest first.
+        assert_eq!(in_order(None, Sort::Favourite, "db"), "bd");
+        assert_eq!(in_order(None, Sort::Favourite, ""), "");
         assert_eq!(in_order(None, Sort::Favourite, "abcd"), "abcd");
-        assert_eq!(in_order(Some("Wardogs"), Sort::Favourite, "c"), "ca");
+        assert_eq!(in_order(Some("Wardogs"), Sort::Favourite, "cb"), "c");
         // Only that order goes by them.
         assert_eq!(in_order(None, Sort::Newest, "db"), "abcd");
         assert_eq!(games_in(&all), ["apex", "Battlefield 6", "Wardogs"]);
