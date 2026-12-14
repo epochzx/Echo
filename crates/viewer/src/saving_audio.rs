@@ -15,7 +15,7 @@ use gpui::{
     SharedString, Task, WeakEntity, Window, div, prelude::*, px,
 };
 
-use crate::player::{self, GAMEPAD, MICROPHONE, Player, SPEAKER, discord_logo};
+use crate::player::{self, MICROPHONE, Player, SPEAKER, controller_icon, discord_logo};
 use crate::widgets::{button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
@@ -305,7 +305,7 @@ impl SavingAudio {
         let on = available && self.ticked & sound != 0;
         let mark = match sound {
             PC => sound_glyph(SPEAKER),
-            GAME => sound_glyph(GAMEPAD),
+            GAME => controller_icon(15., theme::muted()).into_any_element(),
             MIC => sound_glyph(MICROPHONE),
             _ => discord_logo(14., theme::muted()).into_any_element(),
         };

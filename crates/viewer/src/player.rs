@@ -91,18 +91,28 @@ const DRAG_FROM: f32 = 3.;
 const STILL_WITHIN: (u32, u32) = (1920, 1080);
 /// A list that drops up.
 const CHEVRON_UP: &str = "\u{e70e}";
-/// A speaker, a gamepad and a microphone, and the speaker and microphone crossed out.
+/// A speaker and a microphone, and each crossed out.
 pub const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
-pub const GAMEPAD: &str = "\u{e7fc}";
 pub const MICROPHONE: &str = "\u{e720}";
 pub const MICROPHONE_OFF: &str = "\u{ec54}";
+/// A game controller outline, for a clip's isolated game audio.
+const CONTROLLER: &[u8] = include_bytes!("../assets/controller.svg");
 /// Discord's mark, one colour, for what Discord played (Simple Icons' drawing of it). It
 /// names Discord's sound, beside the font's own icons for the others.
 const DISCORD: &[u8] = include_bytes!("../assets/discord.svg");
 /// A circle crossed through, laid over the mark's corner when Discord is muted, as the
 /// microphone's own crossed-out icon has it.
 const CROSSED: &str = "\u{e733}";
+
+/// A game controller icon, `size` a side, in `color`.
+pub fn controller_icon(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
+    gpui::svg()
+        .data(CONTROLLER)
+        .size(px(size))
+        .flex_none()
+        .text_color(color)
+}
 
 /// Discord's mark, `size` a side, in `color`: a drawing takes no colour from what it is
 /// in.
@@ -2053,7 +2063,11 @@ impl Player {
         };
         let (id, mark, label) = match source {
             Source::All => ("all-sound", glyph(SPEAKER), "All audio"),
-            Source::Game => ("game-sound", glyph(GAMEPAD), "Game only"),
+            Source::Game => (
+                "game-sound",
+                controller_icon(15., theme::muted()).into_any_element(),
+                "Game only",
+            ),
             Source::Mic => ("mic-sound", glyph(MICROPHONE), "Mic"),
             Source::Discord => (
                 "discord-sound",
