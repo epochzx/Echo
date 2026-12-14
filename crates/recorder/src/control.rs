@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub use echo_core::control::{CLIP, RECORD, STOP};
 use echo_core::control::{
     INSTANCE, RELOAD, REPLACE_CALLED_OFF, REPLACING, STATUS, STATUS_HEADER, STATUS_SIZE, SWITCH,
-    Status, WANTED, WANTED_SIZE,
+    Status, VIEWER_LOOK, WANTED, WANTED_SIZE,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
@@ -127,6 +127,8 @@ impl Control {
             length.store(text.len() as u32, Ordering::Release);
             counter.fetch_add(1, Ordering::AcqRel);
         }
+        // The open viewer reads it now rather than at its next look. None open, none told.
+        let _ = signal(VIEWER_LOOK);
     }
 }
 

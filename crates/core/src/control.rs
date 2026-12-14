@@ -43,6 +43,9 @@ pub const WANTED: &str = "Local\\Echo.Recorder.Wanted";
 pub const WANTED_SIZE: usize = 4;
 /// The most open games the status lists, so the note always fits its memory.
 pub const GAMES_LISTED: usize = 8;
+/// The most clips being saved the status lists, the oldest asked for first, for the same
+/// reason. One asked for past them is saved all the same, only not listed until there is room.
+pub const SAVING_LISTED: usize = 4;
 /// The longest path the status gives for a picture of the game, in letters, for the same
 /// reason. A longer one is left out.
 pub const PICTURE_PATH: usize = 260;
@@ -52,6 +55,9 @@ pub const VIEWER: &str = "Local\\Echo.Viewer";
 /// Events anyone may set to ask the open viewer for something: to come to the front, and
 /// to close.
 pub const VIEWER_SHOW: &str = "Local\\Echo.Viewer.Show";
+/// Set by the recorder each time its note changes, so the open viewer reads it at once
+/// rather than at its next look.
+pub const VIEWER_LOOK: &str = "Local\\Echo.Viewer.Look";
 pub const VIEWER_CLOSE: &str = "Local\\Echo.Viewer.Close";
 
 /// The file name, without `.exe`, of each program that is part of this app.
@@ -121,6 +127,26 @@ pub struct Status {
     /// between. One for each title, and only those with a window to record.
     #[serde(default)]
     pub games: Vec<OpenGame>,
+    /// The clips asked for and not yet in the library, the oldest asked for first: being
+    /// written, or waiting behind one that is. At most [`SAVING_LISTED`].
+    #[serde(default)]
+    pub saving: Vec<Saving>,
+}
+
+/// A clip asked for that is not in the library yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saving {
+    /// Tells it from the others for as long as the recorder runs.
+    pub id: u64,
+    /// What it is filed under: the game's title, or "Desktop".
+    pub game: String,
+    /// How long it runs, in milliseconds.
+    pub length: u64,
+    /// The file it will be once written, from when its save starts. Empty while it waits
+    /// behind another; the name is held then, but may still move on (" (2)") if something
+    /// else takes it first.
+    #[serde(default)]
+    pub file: String,
 }
 
 /// A game that is open, as the status lists it.
@@ -180,6 +206,21 @@ mod tests {
                     title: "Mini Metro".to_owned(),
                 },
             ],
+            saving: vec![
+                Saving {
+                    id: 3,
+                    game: "Battlefield 6".to_owned(),
+                    length: 300_000,
+                    file: "D:\\Echo\\Clips\\Battlefield 6\\Battlefield 6 2026-12-14 21-32-32.mp4"
+                        .to_owned(),
+                },
+                Saving {
+                    id: 4,
+                    game: "Battlefield 6".to_owned(),
+                    length: 30_000,
+                    file: String::new(),
+                },
+            ],
         };
         let text = status.encode().unwrap();
         assert_eq!(Status::decode(&text), Some(status.clone()));
@@ -192,6 +233,7 @@ mod tests {
             art: String::new(),
             wordmark: String::new(),
             games: Vec::new(),
+            saving: Vec::new(),
             ..status
         };
         assert_eq!(Status::decode(&idle.encode().unwrap()), Some(idle));
@@ -204,6 +246,7 @@ mod tests {
         assert_eq!((status.game, status.games.len()), (None, 0));
         assert!(!status.session);
         assert!(status.logo.is_empty() && status.art.is_empty() && status.wordmark.is_empty());
+        assert!(status.saving.is_empty());
     }
 
     #[test]
@@ -228,6 +271,16 @@ mod tests {
                     title: "x".repeat(200),
                 };
                 GAMES_LISTED
+            ],
+            saving: vec![
+                Saving {
+                    // The text's numbers stop at i64's.
+                    id: i64::MAX as u64,
+                    game: "x".repeat(200),
+                    length: i64::MAX as u64,
+                    file: "\\".repeat(PICTURE_PATH),
+                };
+                SAVING_LISTED
             ],
         };
         assert!(status.encode().is_some());
@@ -264,6 +317,7 @@ mod tests {
             wordmark: String::new(),
             config: Config::default(),
             games: Vec::new(),
+            saving: Vec::new(),
         };
         assert_eq!(status.encode(), None);
     }

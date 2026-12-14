@@ -422,6 +422,14 @@ pub struct Written {
 }
 
 impl Clip {
+    /// How long the clip runs, in 100 ns units, as `write` will make it.
+    pub fn length(&self) -> i64 {
+        match (self.frames.first(), self.frames.last()) {
+            (Some(first), Some(last)) => last.time + self.last_duration - first.time,
+            _ => 0,
+        }
+    }
+
     pub fn write(&self, path: &Path) -> Result<Written> {
         let (Some(first), Some(last)) = (self.frames.first(), self.frames.last()) else {
             return Ok(Written {

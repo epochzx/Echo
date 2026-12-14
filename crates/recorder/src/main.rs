@@ -20,6 +20,7 @@ mod listen;
 mod memory;
 mod recorder;
 mod room;
+mod saving;
 mod session;
 mod spill;
 mod timeline;
@@ -32,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,7 @@ use crate::clock::SECOND;
 use crate::control::Control;
 use crate::cues::Cue;
 use crate::recorder::{Clip, Recorder};
+use crate::saving::Saved;
 use crate::tray::Tray;
 use crate::watch::{Game, Watch};
 
@@ -157,7 +159,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     }
     control.publish(&session.status(&watch, &config));
 
-    let (clips, saver) = start_saver();
+    let (clips, saver) = start_saver(Arc::clone(&session.saved));
     let mut last_clip: Option<Instant> = None;
     let mut last_look = Instant::now();
     loop {
@@ -177,16 +179,16 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         const RELOAD: usize = 2;
         const SWITCH: usize = 3;
         const RECORD: usize = 4;
-        let woken = wait(
-            &[
-                control.clip,
-                control.stop,
-                control.reload,
-                control.switch,
-                control.record,
-            ],
-            LOOK.saturating_sub(last_look.elapsed()),
-        );
+        const SAVED: usize = 5;
+        let mut events = vec![
+            control.clip,
+            control.stop,
+            control.reload,
+            control.switch,
+            control.record,
+        ];
+        events.extend(session.saved.changed());
+        let woken = wait(&events, LOOK.saturating_sub(last_look.elapsed()));
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(CLIP)) {
             last_look = Instant::now();
             // The note lists the open games too, so it is written again whenever they
@@ -223,7 +225,14 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                         cues::play(Cue::ClipSaved);
                         // In a session being recorded whole, the clip is marked too.
                         recorder.bookmark(&clip);
-                        let _ = clips.send((library.clip_path(&target.title, &local_time()), clip));
+                        // The viewer has a card for it from now until it is saved.
+                        let length = u64::try_from(clip.length() / (SECOND / 1000)).unwrap_or(0);
+                        let id = session.saved.asked(&target.title, length);
+                        let path = library.clip_path(&target.title, &local_time());
+                        if clips.send((path, clip, id)).is_err() {
+                            session.saved.ended(id);
+                        }
+                        control.publish(&session.status(&watch, &config));
                     }
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
@@ -281,6 +290,8 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                     control.publish(&session.status(&watch, &config));
                 }
             }
+            // A clip's save started or ended.
+            Wake::Event(SAVED) => control.publish(&session.status(&watch, &config)),
             Wake::Event(_) | Wake::Failed => break,
             Wake::Messages => pump_messages(),
             Wake::Nothing => {}
@@ -584,6 +595,8 @@ struct Session {
     /// last played. A file that starts while it was follows another, as when the
     /// recording starts over, and is not heard starting.
     heard: bool,
+    /// The clips asked for and not yet saved, shared with the saver's thread.
+    saved: Arc<Saved>,
 }
 
 impl Session {
@@ -838,6 +851,7 @@ impl Session {
                     title: game.title.clone(),
                 })
                 .collect(),
+            saving: self.saved.listed(),
         }
     }
 }
@@ -899,19 +913,27 @@ fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
     )
 }
 
-fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
-    let (sender, receiver) = mpsc::channel::<(PathBuf, Clip)>();
+/// Saves each clip sent, one after another, with the number `saved` lists it by, and
+/// takes it off that list once its save has ended, however it ended.
+fn start_saver(saved: Arc<Saved>) -> (Sender<(PathBuf, Clip, u64)>, JoinHandle<()>) {
+    let (sender, receiver) = mpsc::channel::<(PathBuf, Clip, u64)>();
     let thread = std::thread::Builder::new()
         .name("clip saver".into())
         .spawn(move || {
             com::enter_apartment();
-            for (path, clip) in receiver {
-                match save(&path, &clip) {
-                    Ok((line, saved)) => {
+            for (path, clip, id) in receiver {
+                match save(&path, &clip, |file| saved.started(id, file)) {
+                    Ok((line, written)) => {
                         println!("{line}");
-                        room::make_room(&saved);
+                        // It has its name by now, so the viewer's look at the folders as the
+                        // card goes finds it.
+                        saved.ended(id);
+                        room::make_room(&written);
                     }
-                    Err(e) => eprintln!("clip not saved to {}: {e}", path.display()),
+                    Err(e) => {
+                        saved.ended(id);
+                        eprintln!("clip not saved to {}: {e}", path.display());
+                    }
                 }
             }
         })
@@ -921,12 +943,18 @@ fn start_saver() -> (Sender<(PathBuf, Clip)>, JoinHandle<()>) {
 
 /// The name is held here (`claim`), when the clip before it is already written, so two
 /// clips saved in the same second, or a clip and a recording begun in it, do not take the
-/// same one. Gives what to print, and where the clip was put.
-fn save(path: &Path, clip: &Clip) -> Result<(String, PathBuf), Box<dyn Error>> {
+/// same one; `started` is told it. Gives what to print, and where the clip was put.
+fn save(
+    path: &Path,
+    clip: &Clip,
+    started: impl FnOnce(&Path),
+) -> Result<(String, PathBuf), Box<dyn Error>> {
     if clip.frames.is_empty() {
         return Err("nothing recorded".into());
     }
-    let written = clip.write(&claim(path)?)?;
+    let claimed = claim(path)?;
+    started(&claimed);
+    let written = clip.write(&claimed)?;
     let line = format!(
         "saved {} ({:.1} s, {} MB, {})",
         written.path.display(),
