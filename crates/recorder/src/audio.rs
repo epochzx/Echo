@@ -36,6 +36,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use echo_core::config::{self, PcAudio};
+use echo_core::platform;
 use echo_core::tracks::{self, DISCORD, GAME, MIC};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_FAIL;
@@ -293,37 +294,8 @@ impl Audio {
         window: i64,
         folder: Option<&Arc<Folder>>,
     ) -> Result<Option<Self>> {
-        let game = game.filter(|_| settings.pc == PcAudio::Game);
-        let apart = settings.pc != PcAudio::Off && settings.output_device.is_empty();
-        // What the PC's sound is when it is not the game's alone. The playback device
-        // chosen is also where a game's sound is looked for when Windows will not single
-        // the game out.
-        let everything = if apart { Tap::Pc } else { Tap::Device(eRender) };
-        let mut sources = Vec::new();
-        let mut said = Vec::new();
-        if settings.pc != PcAudio::Off {
-            let (label, from) = match game {
-                Some(process) => ("game audio", Tap::Process(process)),
-                None => ("pc audio", everything),
-            };
-            let mut pc = Source::new(label, from, &settings.output_device, GAME);
-            pc.instead = everything;
-            sources.push(pc);
-            said.push(label);
-        }
-        if settings.mic {
-            sources.push(Source::new(
-                "microphone",
-                Tap::Device(eCapture),
-                &settings.input_device,
-                MIC,
-            ));
-            said.push("microphone");
-        }
-        if apart {
-            sources.push(Source::new("discord", Tap::Discord, "", DISCORD));
-            said.push("discord");
-        }
+        let (sources, said, apart) =
+            sources_for(settings, game, platform::supports_process_loopback());
         let sounds = sources.iter().fold(0, |all, source| all | source.sound);
         if sounds == 0 {
             return Ok(None);
@@ -859,6 +831,50 @@ impl Engine {
             self.position += FRAME as i64;
         }
     }
+}
+
+/// The sound sources to record for these settings and game, and whether Discord is kept
+/// apart. Without Windows' per-process loopback (Windows 10), game-only and Discord-apart
+/// streams do not exist, so PC audio records the playback device cleanly beside the
+/// microphone with no silent tracks or retries.
+fn sources_for(
+    settings: &config::Audio,
+    game: Option<u32>,
+    process_loopback: bool,
+) -> (Vec<Source>, Vec<&'static str>, bool) {
+    let game = game.filter(|_| process_loopback && settings.pc == PcAudio::Game);
+    let apart =
+        process_loopback && settings.pc != PcAudio::Off && settings.output_device.is_empty();
+    // What the PC's sound is when it is not the game's alone. The playback device
+    // chosen is also where a game's sound is looked for when Windows will not single
+    // the game out.
+    let everything = if apart { Tap::Pc } else { Tap::Device(eRender) };
+    let mut sources = Vec::new();
+    let mut said = Vec::new();
+    if settings.pc != PcAudio::Off {
+        let (label, from) = match game {
+            Some(process) => ("game audio", Tap::Process(process)),
+            None => ("pc audio", everything),
+        };
+        let mut pc = Source::new(label, from, &settings.output_device, GAME);
+        pc.instead = everything;
+        sources.push(pc);
+        said.push(label);
+    }
+    if settings.mic {
+        sources.push(Source::new(
+            "microphone",
+            Tap::Device(eCapture),
+            &settings.input_device,
+            MIC,
+        ));
+        said.push("microphone");
+    }
+    if apart {
+        sources.push(Source::new("discord", Tap::Discord, "", DISCORD));
+        said.push("discord");
+    }
+    (sources, said, apart)
 }
 
 /// Where a source's sound comes from.
@@ -2061,5 +2077,43 @@ mod tests {
             assert!(frames > 0, "nothing was playing, so nothing was read");
             assert_eq!(skips, 0, "sound was lost");
         }
+    }
+
+    #[test]
+    fn without_process_loopback_only_pc_and_mic_are_recorded() {
+        let mut settings = config::Audio::default();
+        // Windows 10 with All + Mic + a game open: clean PC device loopback + mic only,
+        // no silent Discord track.
+        let (sources, said, apart) = sources_for(&settings, Some(42), false);
+        assert!(!apart);
+        assert_eq!(said, ["pc audio", "microphone"]);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].sound, GAME);
+        assert!(sources[0].from == Tap::Device(eRender));
+        assert_eq!(sources[1].sound, MIC);
+        assert!(sources[1].from == Tap::Device(eCapture));
+
+        // Even if the file says Game Only on Windows 10, it records clean PC audio + mic.
+        settings.pc = PcAudio::Game;
+        let (sources, said, apart) = sources_for(&settings, Some(42), false);
+        assert!(!apart);
+        assert_eq!(said, ["pc audio", "microphone"]);
+        assert_eq!(sources[0].sound, GAME);
+        assert!(sources[0].from == Tap::Device(eRender));
+
+        // With PC audio off, only the microphone is recorded.
+        settings.pc = PcAudio::Off;
+        let (sources, said, apart) = sources_for(&settings, Some(42), false);
+        assert!(!apart);
+        assert_eq!(said, ["microphone"]);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].sound, MIC);
+
+        // Windows 11 with All + Mic keeps PC, microphone and Discord.
+        settings.pc = PcAudio::All;
+        let (sources, said, apart) = sources_for(&settings, Some(42), true);
+        assert!(apart);
+        assert_eq!(said, ["pc audio", "microphone", "discord"]);
+        assert_eq!(sources.len(), 3);
     }
 }

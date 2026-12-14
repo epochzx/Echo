@@ -10,6 +10,15 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 pub const SECOND: i64 = 10_000_000;
 
 pub fn now() -> i64 {
+    let mut count = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut count) };
+    from_qpc(count)
+}
+
+/// Turns a performance counter reading (`QueryPerformanceCounter`, or DXGI Desktop
+/// Duplication's `LastPresentTime` / `LastMouseUpdateTime`) into 100 ns units on the same
+/// clock as [`now`].
+pub fn from_qpc(count: i64) -> i64 {
     static FREQUENCY: OnceLock<i64> = OnceLock::new();
     let frequency = *FREQUENCY.get_or_init(|| {
         let mut frequency = 0;
@@ -17,8 +26,6 @@ pub fn now() -> i64 {
         let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
         frequency.max(1)
     });
-    let mut count = 0;
-    let _ = unsafe { QueryPerformanceCounter(&mut count) };
     // Split so the multiplication cannot overflow however long the PC has been up.
     count / frequency * SECOND + count % frequency * SECOND / frequency
 }

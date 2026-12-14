@@ -11,6 +11,7 @@ mod com;
 mod control;
 mod convert;
 mod cues;
+mod duplication;
 mod encoder;
 mod foreground;
 mod gpu;
@@ -41,7 +42,9 @@ use echo_core::config::{ClipTarget, Config, Hotkeys, MEMORY_SECONDS, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library, claim, free_name};
+use echo_core::platform;
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -462,6 +465,9 @@ struct Target {
     /// The one window recorded, and its size then. `None` for the whole display.
     window: Option<isize>,
     size: (i32, i32),
+    /// The monitor the game's window is on, tracked only under Desktop Duplication so
+    /// moving a game to another monitor follows it.
+    monitor: Option<isize>,
     /// The game's process, for recording its sound alone.
     process: Option<u32>,
 }
@@ -485,24 +491,37 @@ impl Target {
                 title: game.map_or_else(|| games::DESKTOP.to_owned(), |game| game.title.clone()),
                 window: None,
                 size: (0, 0),
+                monitor: None,
                 process: game.map(|game| game.process),
             });
         }
         let game = game?;
+        let window = game.window?;
+        let monitor = recorder::uses_desktop_duplication().then(|| {
+            unsafe { MonitorFromWindow(HWND(window as _), MONITOR_DEFAULTTONEAREST) }.0 as isize
+        });
         Some(Self {
             title: game.title.clone(),
             // A game whose window has gone is not recorded until it shows another.
-            window: Some(game.window?),
+            window: Some(window),
             size: game.size,
+            monitor,
             process: Some(game.process),
         })
     }
 
     /// Whether a recording of `self` has to start over to become one of `other`.
     fn differs_in_kind(&self, other: &Self, config: &Config) -> bool {
+        self.differs_in_kind_for(other, config, platform::supports_process_loopback())
+    }
+
+    fn differs_in_kind_for(&self, other: &Self, config: &Config, process_loopback: bool) -> bool {
         self.window != other.window
             || self.size != other.size
-            || (config.audio.pc == PcAudio::Game && self.process != other.process)
+            || self.monitor != other.monitor
+            || (process_loopback
+                && config.audio.pc == PcAudio::Game
+                && self.process != other.process)
     }
 }
 
@@ -1256,11 +1275,14 @@ mod tests {
         let game = Game::for_test(7, "Wardogs", Some(99));
         let with_game = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
         // The whole display goes on being recorded when a game opens, under its name,
-        // unless the game's sound alone is wanted.
-        assert!(!alone.differs_in_kind(&with_game, &config));
-        assert!(alone.differs_in_kind(&with_game, &game_sound));
+        // unless the game's sound alone is wanted and Windows supports process loopback.
+        assert!(!alone.differs_in_kind_for(&with_game, &config, true));
+        assert!(alone.differs_in_kind_for(&with_game, &game_sound, true));
+        assert!(!alone.differs_in_kind_for(&with_game, &config, false));
+        assert!(!alone.differs_in_kind_for(&with_game, &game_sound, false));
         // From the whole display to one window is a different picture.
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
-        assert!(alone.differs_in_kind(&window, &config));
+        assert!(alone.differs_in_kind_for(&window, &config, true));
+        assert!(alone.differs_in_kind_for(&window, &config, false));
     }
 }

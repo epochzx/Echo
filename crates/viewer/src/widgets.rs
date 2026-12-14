@@ -276,7 +276,7 @@ pub fn icon(glyph: &'static str) -> Div {
     // An icon fills its font's square, so a line as tall as the font centres it where the
     // box is centred. On a text line's height it sits high.
     div()
-        .font_family(theme::ICONS)
+        .font_family(theme::icons())
         .line_height(relative(1.))
         .flex_none()
         .child(glyph)
