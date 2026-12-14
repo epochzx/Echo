@@ -1532,8 +1532,7 @@ impl Settings {
         }
         row(
             "Excluded games",
-            "Never detects these as games. They will still appear in entire screen clips or \
-             recordings",
+            "Never detects these as games. They will still appear normally in clips or recordings",
             self.list(List::Exclude, "Add a game".to_owned(), lines, cx),
         )
     }
