@@ -2326,7 +2326,7 @@ fn about_codec(h265: H265) -> &'static str {
             "H.265 provides the best quality. Only use H.264 if you have compatibility issues"
         }
         H265::NoEncoder => "Your graphics card can't record H.265",
-        H265::NoDecoder => "Windows needs HEVC Video Extensions to play H.265",
+        H265::NoDecoder => "Windows has no H.265 decoder installed",
     }
 }
 
@@ -2397,7 +2397,7 @@ mod tests {
         );
         assert_eq!(
             about_codec(H265::NoDecoder),
-            "Windows needs HEVC Video Extensions to play H.265"
+            "Windows has no H.265 decoder installed"
         );
         // The greyed-out button is built without a window, and without GPUI refusing a
         // second hover style.
