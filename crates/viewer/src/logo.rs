@@ -616,6 +616,90 @@ mod tests {
         println!("{used} of {all} used");
     }
 
+    /// Writes the pictures the top bar draws for Steam games, by their numbers, at twice
+    /// their size there, for a picture of the bar to be put together from: the art, the
+    /// logo and the wordmark, if one can be used, as `<number>-art.png` and so on. Files
+    /// in `ECHO_TEST_WORDMARKS` give `<name>-wordmark.png`. `ECHO_TEST_STEAM=<librarycache>
+    /// ECHO_TEST_GAMES=<n,n> ECHO_TEST_PICTURE=<folder> cargo test -p echo-viewer
+    /// writes_the_top_bars_pictures -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ECHO_TEST_STEAM, ECHO_TEST_GAMES and ECHO_TEST_PICTURE"]
+    fn writes_the_top_bars_pictures() {
+        let steam = std::path::PathBuf::from(std::env::var("ECHO_TEST_STEAM").unwrap());
+        let to = std::path::PathBuf::from(std::env::var("ECHO_TEST_PICTURE").unwrap());
+        let in_order = |picture: &RgbaImage| {
+            let mut picture = picture.clone();
+            for pixel in picture.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            picture
+        };
+        let wordmark_to = |file: &Path, named: &str| {
+            let picture = image::open(file).unwrap().into_rgba8();
+            match wordmark(&picture) {
+                Some(kept) => {
+                    let ratio = kept.width() as f32 / kept.height() as f32;
+                    let (wide, high) = drawn_at(ratio, 2.);
+                    let made = shrink(&kept, wide.round() as u32, high.round() as u32);
+                    made.save(to.join(format!("{named}-wordmark.png"))).unwrap();
+                    println!("{named}: wordmark {}x{}", made.width(), made.height());
+                }
+                None => println!("{named}: no wordmark that can be used"),
+            }
+        };
+        for number in std::env::var("ECHO_TEST_GAMES").unwrap().split(',') {
+            let folder = steam.join(number);
+            let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .collect();
+            let inside: Vec<_> = files
+                .iter()
+                .filter(|path| path.is_dir())
+                .flat_map(|path| std::fs::read_dir(path).unwrap().flatten())
+                .map(|entry| entry.path())
+                .collect();
+            files.extend(inside);
+            let named = |name: &str| files.iter().find(|file| file.ends_with(name)).cloned();
+            if let Some(hero) = named("library_hero.jpg") {
+                let made = backdrop(&hero, [0x16, 0x17, 0x1c]).unwrap();
+                in_order(&made)
+                    .save(to.join(format!("{number}-art.png")))
+                    .unwrap();
+            }
+            let icon = files.iter().find(|file| {
+                file.file_name()
+                    .is_some_and(|name| echo_core_icon_name(&name.to_string_lossy()))
+            });
+            if let Some(icon) = icon.and_then(|icon| pixels(icon)) {
+                in_order(&icon)
+                    .save(to.join(format!("{number}-icon.png")))
+                    .unwrap();
+            }
+            if let Some(logo) = named("logo.png") {
+                wordmark_to(&logo, number);
+            }
+        }
+        for file in std::env::var("ECHO_TEST_WORDMARKS")
+            .unwrap_or_default()
+            .split(',')
+        {
+            if !file.is_empty() {
+                let file = Path::new(file);
+                wordmark_to(file, &file.file_stem().unwrap().to_string_lossy());
+            }
+        }
+    }
+
+    /// Whether a file is Steam's small picture of a game: a JPEG named by forty hexadecimal
+    /// digits.
+    fn echo_core_icon_name(file: &str) -> bool {
+        file.rsplit_once('.').is_some_and(|(name, kind)| {
+            kind == "jpg" && name.len() == 40 && name.chars().all(|c| c.is_ascii_hexdigit())
+        })
+    }
+
     /// Writes the art in a file as it is drawn behind a game's name, to be looked at:
     /// `ECHO_TEST_ART=<jpg> ECHO_TEST_PICTURE=<jpg> cargo test -p echo-viewer
     /// writes_the_art -- --ignored`.
