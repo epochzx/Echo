@@ -1626,8 +1626,10 @@ fn select_circle(id: impl Into<ElementId>, width: f32, on: bool, rim: Rgba) -> S
         .hover(|style| style.border_color(theme::accent()))
 }
 
-/// How big the star is on a card, and the square round it that takes its click.
-const STAR_SIZE: f32 = 20.;
+/// How big the star is on a card, and the square round it that takes its click. The font
+/// draws the star well inside its square, so it is set larger than the select circle
+/// (`CARD_CIRCLE`) to look as big.
+const STAR_SIZE: f32 = 26.;
 const STAR_BOX: f32 = 30.;
 
 /// The star in the top right of a card's picture: outlined in white over a dark star of
