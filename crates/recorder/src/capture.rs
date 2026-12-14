@@ -17,15 +17,20 @@ use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{Interface, Result, factory};
 
+use crate::convert::CursorOverlay;
+use crate::duplication::{Duplication, DuplicationTarget};
 use crate::gpu::Gpu;
 
 /// Frames Windows may have out at once. One kept as the newest picture and one arriving.
 const POOL_FRAMES: i32 = 2;
 
-pub struct Capture {
-    session: GraphicsCaptureSession,
-    pool: Direct3D11CaptureFramePool,
-    token: i64,
+pub enum Capture {
+    Wgc {
+        session: GraphicsCaptureSession,
+        pool: Direct3D11CaptureFramePool,
+        token: i64,
+    },
+    Duplication(Duplication),
 }
 
 /// A monitor or a window that can be captured, before capture starts.
@@ -97,7 +102,8 @@ impl Capture {
                  cannot turn it off",
             ));
         }
-        session.SetIsCursorCaptureEnabled(true)?;
+        // Cursor capture is on by default; Windows 10 older than 2004 lacks this setter.
+        let _ = session.SetIsCursorCaptureEnabled(true);
         let _ = session.SetMinUpdateInterval(TimeSpan {
             duration: min_interval,
         });
@@ -131,18 +137,46 @@ impl Capture {
         }))?;
 
         session.StartCapture()?;
-        Ok(Self {
+        Ok(Self::Wgc {
             session,
             pool,
             token,
         })
     }
+
+    /// Starts capturing a display through DXGI Desktop Duplication (used on Windows 10,
+    /// where `Windows.Graphics.Capture` cannot turn off its yellow capture border).
+    pub fn start_duplication(
+        gpu: &Gpu,
+        target: DuplicationTarget,
+        on_frame: impl FnMut(&ID3D11Texture2D, Option<CursorOverlay>, i64) + Send + 'static,
+    ) -> Result<Self> {
+        Ok(Self::Duplication(Duplication::start(
+            gpu, target, on_frame,
+        )?))
+    }
+
+    /// True when the capture backend stopped on its own (for example, a display mode
+    /// change under Desktop Duplication).
+    pub fn ended(&self) -> bool {
+        match self {
+            Self::Wgc { .. } => false,
+            Self::Duplication(duplication) => duplication.ended(),
+        }
+    }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.pool.RemoveFrameArrived(self.token);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if let Self::Wgc {
+            session,
+            pool,
+            token,
+        } = self
+        {
+            let _ = pool.RemoveFrameArrived(*token);
+            let _ = session.Close();
+            let _ = pool.Close();
+        }
     }
 }

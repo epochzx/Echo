@@ -277,7 +277,7 @@ pub fn icon(glyph: &'static str) -> Div {
     // box is centred. On a text line's height it sits high. Normal weight stops Windows from
     // synthetically bolding an icon inside bold text, which thickens only its vertical lines.
     div()
-        .font_family(theme::ICONS)
+        .font_family(theme::icons())
         .font_weight(gpui::FontWeight::NORMAL)
         .line_height(relative(1.))
         .flex_none()

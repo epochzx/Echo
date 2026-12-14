@@ -1,6 +1,12 @@
 //! The window's colours and sizes, in one place.
 
+use std::sync::OnceLock;
+
 use gpui::{Rgba, rgb, rgba};
+use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Graphics::Gdi::{
+    DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+};
 
 pub fn background() -> Rgba {
     rgb(0x0e0f13)
@@ -104,7 +110,75 @@ pub fn close_hover() -> Rgba {
     rgb(0xc42b1c)
 }
 
-/// The font Windows 11 keeps its own icons in.
-pub const ICONS: &str = "Segoe Fluent Icons";
+/// The font Windows 11 keeps its own icons in, and Windows 10's fallback.
+const FLUENT_ICONS: &str = "Segoe Fluent Icons";
+const MDL2_ICONS: &str = "Segoe MDL2 Assets";
+
+/// The system icon font: Windows 11's Segoe Fluent Icons when installed, falling back to
+/// Windows 10's Segoe MDL2 Assets (every icon Echo uses exists in both).
+pub fn icons() -> &'static str {
+    static FONT: OnceLock<&'static str> = OnceLock::new();
+    FONT.get_or_init(|| {
+        if font_installed(FLUENT_ICONS) {
+            FLUENT_ICONS
+        } else {
+            MDL2_ICONS
+        }
+    })
+}
+
+/// Whether Windows has a font family of this exact name installed.
+fn font_installed(name: &str) -> bool {
+    unsafe extern "system" fn found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        found: LPARAM,
+    ) -> i32 {
+        unsafe { *(found.0 as *mut bool) = true };
+        // Stop on the first matching face.
+        0
+    }
+
+    let mut query = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() >= query.lfFaceName.len() {
+        return false;
+    }
+    query.lfFaceName[..units.len()].copy_from_slice(&units);
+
+    let mut installed = false;
+    unsafe {
+        let dc = GetDC(None);
+        if !dc.is_invalid() {
+            EnumFontFamiliesExW(
+                dc,
+                &query,
+                Some(found),
+                LPARAM(&raw mut installed as isize),
+                0,
+            );
+            ReleaseDC(None, dc);
+        }
+    }
+    installed
+}
 
 pub const TOP_BAR_HEIGHT: f32 = 55.;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_fonts_are_found_and_missing_ones_are_not() {
+        assert!(font_installed("Segoe UI"));
+        assert!(!font_installed("Echo Nonexistent Font"));
+        let picked = icons();
+        assert!(picked == FLUENT_ICONS || picked == MDL2_ICONS);
+        assert_eq!(picked == FLUENT_ICONS, font_installed(FLUENT_ICONS));
+    }
+}

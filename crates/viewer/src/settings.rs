@@ -11,7 +11,7 @@ use echo_core::displays::{self, Display};
 use echo_core::hotkey::{self, Hotkey};
 use echo_core::library::{self, Drive, Library};
 use echo_core::sound::{self, Devices, Kind};
-use echo_core::{encoders, games};
+use echo_core::{encoders, games, platform};
 use gpui::{
     Anchor, Bounds, Context, EventEmitter, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString,
@@ -247,6 +247,8 @@ pub struct Settings {
     problem: Option<SharedString>,
     /// Whether the recorder's graphics card can make H.265. Until that is known, it can.
     h265: bool,
+    /// Whether this copy of Windows can isolate a single program's sound (Windows 11).
+    process_loopback: bool,
     /// Where Echo's updates stand, as the viewer last said.
     updates: Updates,
     _devices: Task<()>,
@@ -388,12 +390,17 @@ impl Settings {
             startup: system::starts_with_windows(),
             problem: None,
             h265: true,
+            process_loopback: platform::supports_process_loopback(),
             updates: Updates::Unchecked,
             _devices: Task::ready(()),
             _games: Task::ready(()),
             _codecs: Task::ready(()),
             _usage: Task::ready(()),
         };
+        let pc = pc_audio_windows_supports(settings.draft.audio.pc, settings.process_loopback);
+        if pc != settings.draft.audio.pc {
+            settings.change(cx, |draft| draft.audio.pc = pc);
+        }
         settings.read_devices(cx);
         settings.read_games(cx);
         settings.read_codecs(cx);
@@ -1477,11 +1484,7 @@ impl Settings {
 
     fn pc_audio_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.audio.pc;
-        let about = if current == PcAudio::All {
-            "You can switch clips to game only audio in the editor"
-        } else {
-            ""
-        };
+        let about = about_pc_audio(current, self.process_loopback);
         row(
             "Record Audio",
             about,
@@ -1489,6 +1492,9 @@ impl Settings {
                 .flex()
                 .gap_2()
                 .children(PC_AUDIO.into_iter().enumerate().map(|(index, pc)| {
+                    if pc == PcAudio::Game && !self.process_loopback {
+                        return choice_off(("pc-audio", index), format::pc_audio(pc));
+                    }
                     choice(("pc-audio", index), format::pc_audio(pc), pc == current).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.change(cx, |draft| draft.audio.pc = pc);
@@ -2273,6 +2279,27 @@ fn codec_the_card_makes(said: Codec, h265: bool) -> Codec {
     if h265 { said } else { Codec::H264 }
 }
 
+/// The PC audio mode the settings are to say, given the one they say and whether this
+/// copy of Windows supports per-process loopback (Windows 11).
+fn pc_audio_windows_supports(said: PcAudio, process_loopback: bool) -> PcAudio {
+    if process_loopback || said != PcAudio::Game {
+        said
+    } else {
+        PcAudio::All
+    }
+}
+
+/// What Record Audio says under its name.
+fn about_pc_audio(current: PcAudio, process_loopback: bool) -> &'static str {
+    if !process_loopback {
+        "Game only audio requires Windows 11"
+    } else if current == PcAudio::All {
+        "You can switch clips to game only audio in the editor"
+    } else {
+        ""
+    }
+}
+
 /// Shown in the top bar beside the hotkey.
 pub fn hotkey_cap(hotkey: Hotkey) -> impl IntoElement {
     key_cap(hotkey.to_string())
@@ -2291,6 +2318,34 @@ mod tests {
         // The greyed-out button is built without a window, and without GPUI refusing a
         // second hover style.
         let _ = choice_off("codec", "H.265");
+    }
+
+    #[test]
+    fn windows_10_greys_out_game_only_audio_and_switches_to_all() {
+        assert_eq!(
+            pc_audio_windows_supports(PcAudio::Game, false),
+            PcAudio::All
+        );
+        assert_eq!(pc_audio_windows_supports(PcAudio::All, false), PcAudio::All);
+        assert_eq!(pc_audio_windows_supports(PcAudio::Off, false), PcAudio::Off);
+        assert_eq!(
+            pc_audio_windows_supports(PcAudio::Game, true),
+            PcAudio::Game
+        );
+        assert_eq!(
+            about_pc_audio(PcAudio::All, false),
+            "Game only audio requires Windows 11"
+        );
+        assert_eq!(
+            about_pc_audio(PcAudio::Off, false),
+            "Game only audio requires Windows 11"
+        );
+        assert_eq!(
+            about_pc_audio(PcAudio::All, true),
+            "You can switch clips to game only audio in the editor"
+        );
+        assert_eq!(about_pc_audio(PcAudio::Game, true), "");
+        let _ = choice_off("pc-audio", "Game Only");
     }
 
     #[test]

@@ -9,10 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use echo_core::{config, displays};
+use echo_core::{config, displays, platform};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+    MonitorFromWindow,
+};
 use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::core::Result;
 
@@ -23,7 +26,8 @@ use crate::capture::{Capture, Source};
 use crate::clip::{Frames, Stream, write_mp4};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
-use crate::convert::Converter;
+use crate::convert::{Converter, CursorOverlay};
+use crate::duplication::DuplicationTarget;
 use crate::encoder::{Encoder, EncoderSettings};
 use crate::gpu::Gpu;
 use crate::session::{self, SessionFile};
@@ -115,12 +119,46 @@ pub struct Recorder {
     _gpu: Gpu,
 }
 
+/// Whether this PC records through DXGI Desktop Duplication instead of
+/// `Windows.Graphics.Capture`: always on Windows 10 (where WGC draws a yellow border), or
+/// when `ECHO_DESKTOP_DUPLICATION` is set for testing on Windows 11.
+pub fn uses_desktop_duplication() -> bool {
+    !platform::supports_borderless_capture()
+        || std::env::var_os("ECHO_DESKTOP_DUPLICATION").is_some()
+}
+
+/// The display to record: the monitor holding `only`, or the monitor named by `monitor`
+/// (falling back to the primary display).
+fn chosen_monitor(only: Option<HWND>, monitor: u32) -> HMONITOR {
+    match only {
+        Some(window) => unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) },
+        None => displays::chosen(&displays::connected(), monitor).map_or_else(
+            || unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
+            |display| HMONITOR(display.handle as _),
+        ),
+    }
+}
+
+enum CapturePlan {
+    Wgc(Source),
+    Duplication(DuplicationTarget),
+}
+
+impl CapturePlan {
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Wgc(source) => (source.width, source.height),
+            Self::Duplication(target) => (target.width, target.height),
+        }
+    }
+}
+
 impl Recorder {
     /// Starts recording picture and sound into the replay buffers. The picture is `only`,
-    /// one window alone, or the whole primary monitor when there is none. `game` is the
-    /// process whose sound is wanted when the settings ask for the game's sound alone.
-    /// What a buffer longer than memory holds is kept on the drive of the capture folder
-    /// `library`.
+    /// one window alone (or its monitor on Windows 10 via Desktop Duplication), or the whole
+    /// chosen monitor when there is none. `game` is the process whose sound is wanted when
+    /// the settings ask for the game's sound alone. What a buffer longer than memory holds
+    /// is kept on the drive of the capture folder `library`.
     pub fn start(
         capture: &config::Capture,
         audio: &config::Audio,
@@ -149,19 +187,23 @@ impl Recorder {
             audio: Audio::start(audio, game, origin, window, folder.as_ref())?,
             encoder: None,
         };
-        let gpu = Gpu::new()?;
-        let source = match only {
-            Some(only) => Source::window(only)?,
-            // The display the settings name, or the primary one if that one is not there.
-            None => Source::monitor(
-                displays::chosen(&displays::connected(), capture.monitor).map_or_else(
-                    || unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) },
-                    |display| HMONITOR(display.handle as _),
-                ),
-            )?,
+        let (gpu, plan) = if uses_desktop_duplication() {
+            let target = DuplicationTarget::monitor(chosen_monitor(only, capture.monitor))?;
+            let adapter = target.adapter()?;
+            let gpu = Gpu::on_adapter(Some(&adapter))?;
+            (gpu, CapturePlan::Duplication(target))
+        } else {
+            let gpu = Gpu::new()?;
+            let source = match only {
+                Some(only) => Source::window(only)?,
+                // The display the settings name, or the primary one if that one is not there.
+                None => Source::monitor(chosen_monitor(None, capture.monitor))?,
+            };
+            (gpu, CapturePlan::Wgc(source))
         };
+        let (source_width, source_height) = plan.size();
         // The display is captured whole and scaled, if at all, on its way to the encoder.
-        let (width, height) = capture.picture_size(source.width, source.height);
+        let (width, height) = capture.picture_size(source_width, source_height);
         let settings = EncoderSettings {
             width,
             height,
@@ -199,7 +241,7 @@ impl Recorder {
             encoder: Arc::clone(&encoder),
             converter: Converter::new(
                 &gpu,
-                (source.width, source.height),
+                (source_width, source_height),
                 (settings.width, settings.height),
                 settings.fps,
             )?,
@@ -211,9 +253,18 @@ impl Recorder {
         })));
         let capture = {
             let feed = Arc::clone(&feed);
-            Capture::start(&gpu, &source, interval - EARLY, move |texture, time| {
-                feed.lock().unwrap().0.frame(texture, time);
-            })?
+            match plan {
+                CapturePlan::Wgc(source) => {
+                    Capture::start(&gpu, &source, interval - EARLY, move |texture, time| {
+                        feed.lock().unwrap().0.frame(texture, None, time);
+                    })?
+                }
+                CapturePlan::Duplication(target) => {
+                    Capture::start_duplication(&gpu, target, move |texture, cursor, time| {
+                        feed.lock().unwrap().0.frame(texture, cursor, time);
+                    })?
+                }
+            }
         };
         let stopping = Arc::new(AtomicBool::new(false));
         let pacer = {
@@ -253,7 +304,8 @@ impl Recorder {
     /// recording runs on.
     pub fn stalled(&mut self) -> bool {
         let frames = self.stats.encoded.load(Ordering::Relaxed);
-        self.heartbeat.stopped(frames, self.encoder.ended())
+        let ended = self.encoder.ended() || self.capture.as_ref().is_some_and(Capture::ended);
+        self.heartbeat.stopped(frames, ended)
     }
 
     pub fn describe(&self) -> String {
@@ -479,8 +531,9 @@ struct Feed {
     /// The moment recording started, on the clock frames are stamped with. Timestamps in
     /// the stream count from it, as the sound's do.
     origin: i64,
-    /// The newest picture, kept for `fill`. Capture keeps it valid until it sends another.
-    last: Option<ID3D11Texture2D>,
+    /// The newest picture (and its hardware cursor overlay under Desktop Duplication), kept
+    /// for `fill`. Capture keeps it valid until it sends another.
+    last: Option<(ID3D11Texture2D, Option<CursorOverlay>)>,
     stats: Arc<Stats>,
 }
 
@@ -527,11 +580,11 @@ impl Feed {
             self.next = through + 1 - stride;
         }
         while self.next + stride - 1 <= through && self.encoder.wanted() > spare {
-            let Some(texture) = self.last.clone() else {
+            let Some((texture, cursor)) = self.last.clone() else {
                 break;
             };
             let slot = self.next + stride - 1;
-            match self.encode(&texture, slot * self.interval) {
+            match self.encode(&texture, cursor.as_ref(), slot * self.interval) {
                 Ok(true) => {
                     self.stats.repeated.fetch_add(1, Ordering::Relaxed);
                     self.next = slot + 1;
@@ -545,7 +598,7 @@ impl Feed {
         }
     }
 
-    fn frame(&mut self, texture: &ID3D11Texture2D, time: i64) {
+    fn frame(&mut self, texture: &ID3D11Texture2D, cursor: Option<CursorOverlay>, time: i64) {
         let now = time - self.origin;
         let current = (now + EARLY).div_euclid(self.interval);
         if current > self.next + 1 {
@@ -554,7 +607,7 @@ impl Feed {
             // encoder's last opening is kept for this one: a new picture matters more.
             self.repeat(current - 1, 1);
         }
-        self.last = Some(texture.clone());
+        self.last = Some((texture.clone(), cursor.clone()));
         if current < self.next {
             return;
         }
@@ -571,7 +624,7 @@ impl Feed {
             self.next
         };
         // Stamping the slot, not the arrival, gives evenly spaced frames like Medal's.
-        match self.encode(texture, slot * self.interval) {
+        match self.encode(texture, cursor.as_ref(), slot * self.interval) {
             Ok(true) => self.next = slot + 1,
             Ok(false) => {
                 self.stats.skipped.fetch_add(1, Ordering::Relaxed);
@@ -585,11 +638,16 @@ impl Feed {
         }
     }
 
-    fn encode(&mut self, texture: &ID3D11Texture2D, time: i64) -> Result<bool> {
+    fn encode(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        cursor: Option<&CursorOverlay>,
+        time: i64,
+    ) -> Result<bool> {
         let Some((sample, target)) = self.encoder.allocate()? else {
             return Ok(false);
         };
-        self.converter.convert(texture, &target)?;
+        self.converter.convert(texture, cursor, &target)?;
         self.encoder.submit(&sample, time, self.interval)?;
         Ok(true)
     }
@@ -1163,7 +1221,7 @@ mod tests {
             }
             let due = feed.origin + shown * every.unwrap_or(1) * interval;
             if (shown == 0 || every.is_some()) && now >= due {
-                feed.frame(&pictures[shown as usize % pictures.len()], now);
+                feed.frame(&pictures[shown as usize % pictures.len()], None, now);
                 shown += 1;
             }
             let mut wait = feed.fill(now);
