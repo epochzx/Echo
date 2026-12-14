@@ -358,14 +358,24 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_heard_can_be_renamed_and_is_then_no_longer_heard() {
+    fn a_folder_heard_can_be_renamed_or_deleted() {
         let root = scratch("renamed");
         let clips = root.join("Clips");
         std::fs::create_dir_all(&clips).unwrap();
         let (tell, mut changed) = mpsc::unbounded();
         let watch = Watch::start(std::slice::from_ref(&clips), tell).expect("a watch");
-        std::fs::rename(&clips, root.join("Moved")).expect("renamed while listened to");
-        let _ = told(&mut changed);
+        let moved = root.join("Moved");
+        std::fs::rename(&clips, &moved).expect("renamed while listened to");
+        // Still heard where it went, which the gallery looks out for.
+        std::fs::write(moved.join("a.mp4"), b"x").unwrap();
+        assert!(told(&mut changed));
+        assert!(watch.hearing());
+        std::fs::remove_dir_all(&moved).expect("deleted while listened to");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watch.hearing() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watch.hearing(), "gone, it can no longer be heard");
         drop(watch);
         std::fs::remove_dir_all(&root).unwrap();
     }
