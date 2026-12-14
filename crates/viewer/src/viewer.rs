@@ -489,6 +489,7 @@ impl Viewer {
         if from == self.logo_from {
             return;
         }
+        let game = status.map(|status| status.app.clone()).unwrap_or_default();
         let from = from.to_vec();
         self.logo_from.clone_from(&from);
         // GPUI keeps a drawn picture until told to drop it.
@@ -500,9 +501,17 @@ impl Viewer {
             Task::ready(())
         } else {
             cx.spawn(async move |this, cx| {
-                let logo = cx.background_spawn(async move { logo::from(&from) }).await;
+                let kept = game.clone();
+                let logo = cx
+                    .background_spawn(async move { logo::from_for(&from, &kept, &logo::folder()) })
+                    .await;
                 let _ = this.update(cx, |this, cx| {
+                    let found = logo.is_some();
                     this.logo = logo.map(Arc::new);
+                    if found && !game.is_empty() {
+                        this.gallery
+                            .update(cx, |gallery, cx| gallery.reload_logo(game, cx));
+                    }
                     this.show_recording(cx);
                     cx.notify();
                 });

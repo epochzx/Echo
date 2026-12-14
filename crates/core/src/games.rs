@@ -8,6 +8,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::core::w;
+
 use crate::library::folder_name;
 
 /// The games Steam has installed, by the folder each lives in.
@@ -28,6 +31,12 @@ struct SteamGame {
 }
 
 impl SteamGames {
+    /// Reads Steam's records from wherever Steam is installed on this PC, by its own note
+    /// in the registry. No Steam installed gives no games.
+    pub fn installed() -> Self {
+        steam_folder().map_or_else(Self::default, |steam| Self::read(&steam))
+    }
+
     /// Reads Steam's records under `steam`, the folder Steam itself is installed in. Steam
     /// keeps a list of its libraries there, and in each library one small file per game
     /// naming the game and its folder. A Steam that is not there gives no games.
@@ -92,7 +101,19 @@ impl SteamGames {
     /// picture, never an error.
     pub fn icon_of(&self, program: &Path) -> Option<PathBuf> {
         let game = self.game_of(program)?;
-        fs::read_dir(self.pictures.join(&game.number))
+        self.icon_in(&game.number)
+    }
+
+    /// Steam's own small picture of the game named `game`, if Steam has it installed and
+    /// its picture on disk. Names are compared as clip folders are ([`same`]), so a clip's
+    /// folder name matches a title that holds characters Windows forbids.
+    pub fn icon_for(&self, game: &str) -> Option<PathBuf> {
+        let game = self.games.iter().find(|known| same(&known.title, game))?;
+        self.icon_in(&game.number)
+    }
+
+    fn icon_in(&self, number: &str) -> Option<PathBuf> {
+        fs::read_dir(self.pictures.join(number))
             .ok()?
             .flatten()
             .filter(|entry| named_as_an_icon(&entry.file_name().to_string_lossy()))
@@ -129,6 +150,28 @@ impl SteamGames {
             .iter()
             .find(|game| program.starts_with(game.folder.as_str()))
     }
+}
+
+/// Where Steam is installed, by its own note in the registry.
+fn steam_folder() -> Option<PathBuf> {
+    let mut letters = [0u16; 520];
+    let mut bytes = (letters.len() * 2) as u32;
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Valve\\Steam"),
+            w!("SteamPath"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(letters.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if read.is_err() {
+        return None;
+    }
+    let end = letters.iter().position(|&c| c == 0)?;
+    Some(PathBuf::from(String::from_utf16_lossy(&letters[..end])))
 }
 
 /// Whether a file in a game's folder of Steam's pictures is the game's small picture, which
@@ -423,7 +466,11 @@ mod tests {
         assert_eq!(games.icon_of(&bf6), None);
         let icon = pictures.join("3059e94fb89816fe1929a238ac2b55e8be348408.jpg");
         fs::write(&icon, "").unwrap();
-        assert_eq!(games.icon_of(&bf6), Some(icon));
+        assert_eq!(games.icon_of(&bf6), Some(icon.clone()));
+        assert_eq!(games.icon_for("Battlefield 6"), Some(icon.clone()));
+        assert_eq!(games.icon_for("battlefield 6"), Some(icon));
+        assert_eq!(games.icon_for("Wardogs"), None);
+        assert_eq!(games.icon_for("Desktop"), None);
         // A game with no folder of pictures has none, and neither has what is no game.
         assert_eq!(games.icon_of(&deep), None);
         assert_eq!(games.icon_of(Path::new("C:\\Windows\\notepad.exe")), None);

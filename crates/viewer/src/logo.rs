@@ -6,11 +6,16 @@
 //! here is fetched from anywhere: which file holds a game's art is `art.rs`'s to say.
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use echo_core::config::Config;
+use echo_core::games::{self, SteamGames};
+use echo_core::library::folder_name;
 use gpui::RenderImage;
 use image::imageops::FilterType;
-use image::{Frame, RgbaImage};
+use image::{Frame, ImageFormat, RgbaImage};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
@@ -23,11 +28,70 @@ use windows::core::HSTRING;
 /// is sharp on a display scaled up to twice over.
 const SIDE: u32 = 32;
 
-/// The logo from the first of `files` that gives one: a JPEG as it is, any other file's
+/// Where logos of games that have been played are kept, as small PNGs named after the game
+/// so the gallery still shows a game's logo when it is not open or not on Steam.
+pub fn folder() -> PathBuf {
+    Config::folder().join("Logos")
+}
+
+/// The logo from the first of `files` that gives one: a picture as it is, any other file's
 /// icon. `None` if none of them does.
-pub fn from(files: &[String]) -> Option<RenderImage> {
+#[cfg(test)]
+fn from(files: &[String]) -> Option<RenderImage> {
     let picture = files.iter().find_map(|file| pixels(Path::new(file)))?;
     Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// As [`from`], and keeps a copy for `game` in `folder` so the gallery can show it later.
+pub fn from_for(files: &[String], game: &str, folder: &Path) -> Option<RenderImage> {
+    let picture = files.iter().find_map(|file| pixels(Path::new(file)))?;
+    if !game.is_empty() && !games::same(game, games::DESKTOP) {
+        let file = kept_path(folder, game);
+        if let Err(e) = keep(&picture, &file) {
+            eprintln!("logo of {game} could not be kept: {e}");
+        }
+    }
+    Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// The logo of `game` for the gallery: Steam's own small picture if Steam has the game
+/// installed, else the copy kept in `folder` when the game was played. `None` for Desktop
+/// or a game with neither.
+pub fn for_game(game: &str, steam: &SteamGames, folder: &Path) -> Option<RenderImage> {
+    if game.is_empty() || games::same(game, games::DESKTOP) {
+        return None;
+    }
+    let picture = steam
+        .icon_for(game)
+        .and_then(|file| pixels(&file))
+        .or_else(|| {
+            let file = kept_path(folder, game);
+            file.is_file().then(|| pixels(&file)).flatten()
+        })?;
+    Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+fn kept_path(folder: &Path, game: &str) -> PathBuf {
+    folder.join(format!("{}.png", folder_name(game)))
+}
+
+/// Writes `picture` (blue first, as GPUI draws) as an RGBA PNG at `file`, whole or not at
+/// all: under another name first, then given its own.
+fn keep(picture: &RgbaImage, file: &Path) -> io::Result<()> {
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut rgba = picture.clone();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let unfinished = file.with_extension("partial");
+    rgba.save_with_format(&unfinished, ImageFormat::Png)
+        .map_err(io::Error::other)
+        .and_then(|()| fs::rename(&unfinished, file))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&unfinished);
+        })
 }
 
 /// The size the art behind a game's name is made at, in pixels: twice the place the top
@@ -88,10 +152,12 @@ fn shown(across: f32) -> f32 {
 /// A file's picture as GPUI draws one: blue, green, red, then how solid, which is not
 /// multiplied into the colours.
 fn pixels(file: &Path) -> Option<RgbaImage> {
-    let jpeg = file
-        .extension()
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("jpg") || kind.eq_ignore_ascii_case("jpeg"));
-    if jpeg {
+    let image = file.extension().is_some_and(|kind| {
+        kind.eq_ignore_ascii_case("jpg")
+            || kind.eq_ignore_ascii_case("jpeg")
+            || kind.eq_ignore_ascii_case("png")
+    });
+    if image {
         let mut picture = image::open(file).ok()?.into_rgba8();
         for pixel in picture.pixels_mut() {
             pixel.0.swap(0, 2);
@@ -262,6 +328,38 @@ mod tests {
         // A picture that cannot be read gives way to the next file.
         assert_eq!(side(&[named(&broken), explorer]), Some(SIDE as i32));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_played_games_logo_is_kept_and_read_back_for_the_gallery() {
+        let root = std::env::temp_dir().join(format!("echo-logo-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let logos = root.join("Logos");
+        // A PNG with one solid pixel (red 200, green 40, blue 10) and one clear pixel.
+        let source = root.join("source.png");
+        fs::create_dir_all(&root).unwrap();
+        let mut sample = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0]));
+        sample.put_pixel(1, 1, image::Rgba([200, 40, 10, 255]));
+        sample.save(&source).unwrap();
+
+        let files = [source.display().to_string()];
+        // A title with characters Windows forbids is kept under its folder name.
+        assert!(from_for(&files, "Call of Duty: Black Ops 7", &logos).is_some());
+        let saved = logos.join("Call of Duty Black Ops 7.png");
+        assert!(saved.is_file());
+        // Colours and transparency survive the round trip, blue first for GPUI.
+        let read = pixels(&saved).unwrap();
+        assert_eq!(read.get_pixel(1, 1).0, [10, 40, 200, 255]);
+        assert_eq!(read.get_pixel(0, 0).0, [0, 0, 0, 0]);
+
+        // Found again by clip folder name with no Steam installed, and Desktop gets none.
+        let no_steam = SteamGames::default();
+        assert!(for_game("Call of Duty Black Ops 7", &no_steam, &logos).is_some());
+        assert!(for_game("Unknown Game", &no_steam, &logos).is_none());
+        assert!(from_for(&files, games::DESKTOP, &logos).is_some());
+        assert!(!logos.join("Desktop.png").exists());
+        assert!(for_game(games::DESKTOP, &no_steam, &logos).is_none());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

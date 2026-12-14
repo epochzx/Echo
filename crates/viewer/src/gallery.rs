@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use echo_core::config::Hotkeys;
+use echo_core::games::SteamGames;
 use echo_core::hotkey::Hotkey;
-use echo_core::library::{ClipFile, Library};
+use echo_core::library::{ClipFile, Library, folder_name};
 use echo_core::mp4::About;
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -32,7 +33,7 @@ use crate::widgets::{
     autoscroll_ending, button, clip_menu, danger_button, dots, icon, icon_by_words, list_box,
     list_line, toast,
 };
-use crate::{favourites, files, folders, format, original, theme};
+use crate::{favourites, files, folders, format, logo, original, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
@@ -83,6 +84,10 @@ pub struct Gallery {
     pictures: HashMap<PathBuf, Picture>,
     /// What each clip's file says about it: how long it runs and whether it was trimmed.
     about: HashMap<PathBuf, About>,
+    /// Each game's logo, keyed by its clip folder name; `None` once looked for and not found.
+    logos: HashMap<String, Option<Arc<RenderImage>>>,
+    /// Games whose logos are being read off the window's thread right now.
+    loading_logos: HashSet<String>,
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
     drag: Option<ScrollDrag>,
@@ -316,6 +321,8 @@ impl Gallery {
             listed: false,
             pictures: HashMap::new(),
             about: HashMap::new(),
+            logos: HashMap::new(),
+            loading_logos: HashSet::new(),
             thumbnails: Thumbnails::start(made),
             cache: cx.new(|cx| PictureCache::new(PICTURES_KEPT, cx)),
             drag: None,
@@ -480,6 +487,7 @@ impl Gallery {
         }
         self.apply();
         self.read_lengths(cx);
+        self.read_logos(cx);
         cx.notify();
     }
 
@@ -752,6 +760,84 @@ impl Gallery {
         }));
     }
 
+    /// The logo of `game`, if it has been found.
+    fn logo_for(&self, game: &str) -> Option<Arc<RenderImage>> {
+        self.logos
+            .get(&folder_name(game))
+            .and_then(|logo| logo.clone())
+    }
+
+    /// Reads the logo of every game listed that has not been looked up yet, off the
+    /// window's thread.
+    fn read_logos(&mut self, cx: &mut Context<Self>) {
+        let mut missing: Vec<String> = Vec::new();
+        for clip in &self.all {
+            let key = folder_name(&clip.game);
+            if !self.logos.contains_key(&key) && self.loading_logos.insert(key.clone()) {
+                missing.push(key);
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    let steam = SteamGames::installed();
+                    let folder = logo::folder();
+                    missing
+                        .into_iter()
+                        .map(|game| {
+                            let found = logo::for_game(&game, &steam, &folder);
+                            (game, found)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for (game, found) in loaded {
+                    this.loading_logos.remove(&game);
+                    if found.is_none() && this.logos.get(&game).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if let Some(old) = this.logos.insert(game, found.map(Arc::new)).flatten() {
+                        cx.drop_image(old, None);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the logo of `game` again after the top bar kept a fresh copy of it, so a
+    /// non-Steam game played for the first time shows its logo in the gallery at once.
+    pub fn reload_logo(&mut self, game: String, cx: &mut Context<Self>) {
+        let key = folder_name(&game);
+        if key.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let load = key.clone();
+            let found = cx
+                .background_spawn(async move {
+                    let steam = SteamGames::installed();
+                    logo::for_game(&load, &steam, &logo::folder())
+                })
+                .await;
+            let Some(found) = found else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(old) = this.logos.insert(key, Some(Arc::new(found))).flatten() {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The picture for a clip if there is one, asking for it to be made if not.
     fn picture(&mut self, clip: &Path) -> Option<PathBuf> {
         match self.pictures.get(clip) {
@@ -795,7 +881,12 @@ impl Gallery {
         let mut cards: Vec<AnyElement> = clips.map(|clip| self.card(clip, cx)).collect();
         if let Some((live, those)) = live {
             let others = those.filter_map(|card| self.live_cards.get(card).cloned());
-            let others: Vec<AnyElement> = others.map(|card| live_card(&card)).collect();
+            let others: Vec<AnyElement> = others
+                .map(|card| {
+                    let fallback = self.logo_for(card.game());
+                    live_card(&card, fallback)
+                })
+                .collect();
             match live {
                 Live::First => {
                     cards.splice(0..0, others);
@@ -1020,6 +1111,7 @@ impl Gallery {
     fn card(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let clip = self.clips[index].clone();
         let picture = self.picture(&clip.path);
+        let logo = self.logo_for(&clip.game);
         let no_picture = matches!(self.pictures.get(&clip.path), Some(Picture::Missing));
         let about = self.about.get(&clip.path).copied().unwrap_or_default();
         let age = SystemTime::now()
@@ -1221,13 +1313,7 @@ impl Gallery {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(clip.game.clone()),
-                            )
+                            .child(card_game_title(clip.game.clone().into(), logo))
                             .child(
                                 div()
                                     .flex()
@@ -1590,6 +1676,35 @@ const SCISSORS: &str = "\u{e8c6}";
 /// The side of the game's logo on the card of a session being recorded. The logo is made
 /// 32 pixels a side, so this is sharp on a display scaled up by a third.
 const LIVE_LOGO: f32 = 24.;
+/// The side of the game's logo beside its name in a card's caption, matching the top bar.
+const CARD_LOGO: f32 = 16.;
+
+/// The game's name at the top of a card's caption, with its logo before it when there is
+/// one.
+fn card_game_title(name: SharedString, logo: Option<Arc<RenderImage>>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .when_some(logo, |line, logo| {
+            line.child(
+                img(logo)
+                    .flex_none()
+                    .size(px(CARD_LOGO))
+                    .rounded(px(3.))
+                    .relative()
+                    .top(px(1.)),
+            )
+        })
+        .child(
+            div()
+                .min_w_0()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .truncate()
+                .child(name),
+        )
+}
 
 /// The cards that are not clips, newest first: the session being recorded whole, then the
 /// clips being saved, the newest asked for first. A clip being saved whose file is already
@@ -1620,12 +1735,12 @@ fn live_cards<'a>(
 /// name, and under them what is under way, on black fading down: into the accent for a
 /// session being recorded, into grey for a clip being saved. It opens nothing, cannot be
 /// selected or carried out, and has no menu: there is no clip yet.
-fn live_card(card: &LiveCard) -> AnyElement {
+fn live_card(card: &LiveCard, fallback_logo: Option<Arc<RenderImage>>) -> AnyElement {
     let (id, glow, logo, doing, caption): (ElementId, _, _, AnyElement, SharedString) = match card {
         LiveCard::Recording(recording) => (
             "recording".into(),
             theme::recording_glow(),
-            recording.logo.clone(),
+            recording.logo.clone().or(fallback_logo),
             div()
                 .flex()
                 .items_center()
@@ -1644,12 +1759,13 @@ fn live_card(card: &LiveCard) -> AnyElement {
         LiveCard::Saving(clip) => (
             ("saving", clip.id as usize).into(),
             theme::saving_glow(),
-            clip.logo.clone(),
+            clip.logo.clone().or(fallback_logo),
             div().child("Saving clip...").into_any_element(),
             format!("{} clip", format::length(clip.length)).into(),
         ),
     };
     let name: SharedString = card.game().to_owned().into();
+    let caption_logo = logo.clone();
     div()
         .id(id)
         .flex_1()
@@ -1712,13 +1828,7 @@ fn live_card(card: &LiveCard) -> AnyElement {
                 .flex_col()
                 .justify_center()
                 .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(name),
-                )
+                .child(card_game_title(name, caption_logo))
                 .child(
                     div()
                         .text_xs()

@@ -20,11 +20,10 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
 };
-use windows::core::{HSTRING, w};
+use windows::core::HSTRING;
 
 /// The window in front and the id of the process it belongs to, or `None` if no window
 /// is. Costs next to nothing, so it is what gets asked every second.
@@ -239,28 +238,6 @@ fn languages_in(details: &[u8]) -> Vec<(u16, u16)> {
     )
 }
 
-/// Where Steam is installed, by its own note in the registry.
-fn steam_folder() -> Option<PathBuf> {
-    let mut letters = [0u16; 520];
-    let mut bytes = (letters.len() * 2) as u32;
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Valve\\Steam"),
-            w!("SteamPath"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(letters.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        )
-    };
-    if read.is_err() {
-        return None;
-    }
-    let end = letters.iter().position(|&c| c == 0)?;
-    Some(PathBuf::from(String::from_utf16_lossy(&letters[..end])))
-}
-
 /// What a program is called and whether it is a game.
 pub struct Titles {
     steam: SteamGames,
@@ -282,7 +259,7 @@ pub struct Titled {
 impl Titles {
     pub fn new() -> Self {
         Self {
-            steam: read_steam(),
+            steam: SteamGames::installed(),
         }
     }
 
@@ -300,7 +277,7 @@ impl Titles {
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
         if steam.is_none() && games::in_a_steam_library(&path) {
             // Installed since the records were read.
-            self.steam = read_steam();
+            self.steam = SteamGames::installed();
             steam = self.steam.title_of(&path).map(str::to_owned);
         }
         let (product, description) = if steam.is_some() {
@@ -325,10 +302,6 @@ impl Titles {
                 .collect(),
         }
     }
-}
-
-fn read_steam() -> SteamGames {
-    steam_folder().map_or_else(SteamGames::default, |steam| SteamGames::read(&steam))
 }
 
 /// A process's file name without `.exe`, or `None` if it has gone. This walks the whole
