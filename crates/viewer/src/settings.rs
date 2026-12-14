@@ -29,8 +29,8 @@ const CLIP_LENGTHS: [u32; 9] = [15, 30, 60, 120, 300, 600, 900, 1200, 1800];
 /// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
 /// with it (`Capture::set_quality`).
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
-/// The frame rates and codecs the recorder has been run with.
-const FRAME_RATES: [u32; 2] = [30, 60];
+/// Frame rates offered; only 30 and 60 have been run on the recorder.
+const FRAME_RATES: [u32; 5] = [24, 30, 60, 120, 144];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
 const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
 const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, ClipTarget::Desktop];
@@ -107,6 +107,7 @@ impl Key {
 enum List {
     Length,
     Quality,
+    FrameRate,
     Monitor,
     Output,
     Input,
@@ -222,7 +223,7 @@ pub struct Settings {
     listing: Option<List>,
     /// Where the button that opens each list is: its list hangs from it, and a click on it
     /// is not also taken as a click away from the list.
-    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 7],
+    list_buttons: [Rc<Cell<Bounds<Pixels>>>; 8],
     /// What the clips take of their drive, once read.
     usage: Option<Usage>,
     /// What a custom storage limit is being typed as, in gigabytes, while its box is up.
@@ -516,7 +517,7 @@ impl Settings {
             Some(List::Monitor) => self.displays = displays::connected(),
             Some(List::Output | List::Input) => self.read_devices(cx),
             Some(List::Exclude) => self.read_games(cx),
-            Some(List::Length | List::Quality | List::Limit) | None => {}
+            Some(List::Length | List::Quality | List::FrameRate | List::Limit) | None => {}
         }
         cx.notify();
     }
@@ -985,7 +986,7 @@ impl Settings {
             .collect();
         row(
             "Clip length",
-            "",
+            about_clip_length(current),
             self.list(List::Length, format::clip_length(current), lines, cx),
         )
     }
@@ -1216,17 +1217,17 @@ impl Settings {
 
     fn frame_rate_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.fps;
-        let rates = offered(&FRAME_RATES, current);
+        let lines = offered(&FRAME_RATES, current)
+            .into_iter()
+            .map(|fps| {
+                let set: Rc<dyn Fn(&mut Config)> = Rc::new(move |draft| draft.capture.fps = fps);
+                (fps.to_string().into(), fps == current, set)
+            })
+            .collect();
         row(
             "Frame rate",
             "",
-            div().flex().gap_2().children(rates.into_iter().map(|fps| {
-                choice(("fps", fps as usize), fps.to_string(), fps == current).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.change(cx, |draft| draft.capture.fps = fps);
-                    }),
-                )
-            })),
+            self.list(List::FrameRate, current.to_string(), lines, cx),
         )
     }
 
@@ -1531,7 +1532,7 @@ impl Settings {
         }
         row(
             "Excluded games",
-            "Never detects these as games. They will still appear in Entire screen clips or \
+            "Never detects these as games. They will still appear in entire screen clips or \
              recordings",
             self.list(List::Exclude, "Add a game".to_owned(), lines, cx),
         )
@@ -1957,6 +1958,16 @@ fn mouse_key(button: MouseButton) -> Option<&'static str> {
 /// Whether a key the window names is the hotkey's own key, whatever modifiers go with it.
 fn is_key(hotkey: Hotkey, key: &str) -> bool {
     hotkey_from(false, false, false, false, key).is_some_and(|named| named.key == hotkey.key)
+}
+
+/// What Clip length says under its name: nothing under two minutes, and a word that
+/// longer clips take longer to save from two minutes up.
+fn about_clip_length(seconds: u32) -> &'static str {
+    if seconds >= 120 {
+        "Longer clips will take longer to save"
+    } else {
+        ""
+    }
 }
 
 /// What a hotkey's row says under its name. One that is pressed while its keys, held,
@@ -2598,6 +2609,25 @@ mod tests {
             assert!((BITRATE_LEAST..=BITRATE_MOST).contains(&bitrate));
             assert_eq!((bitrate - BITRATE_LEAST) % BITRATE_STEP, 0);
         }
+    }
+
+    #[test]
+    fn clip_length_warns_about_saving_time_from_two_minutes_up() {
+        for seconds in [15, 30, 60, 119] {
+            assert_eq!(about_clip_length(seconds), "");
+        }
+        for seconds in [120, 300, 1800] {
+            assert_eq!(
+                about_clip_length(seconds),
+                "Longer clips will take longer to save"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_rate_offers_the_five_rates_and_one_written_by_hand() {
+        assert_eq!(offered(&FRAME_RATES, 60), [24, 30, 60, 120, 144]);
+        assert_eq!(offered(&FRAME_RATES, 90), [24, 30, 60, 90, 120, 144]);
     }
 
     #[test]
