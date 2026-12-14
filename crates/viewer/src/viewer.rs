@@ -1153,7 +1153,8 @@ impl Viewer {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_base()
+                            .text_size(px(15.))
+                            .line_height(px(22.))
                             .child(
                                 div()
                                     .flex_none()
@@ -1318,7 +1319,7 @@ impl Viewer {
 /// How far under the middle of the top bar the state's dot is drawn.
 const DOT_DROP: f32 = 2.;
 /// The side of the game's logo before its name.
-const LOGO: f32 = 18.;
+const LOGO: f32 = 17.;
 /// How wide the art behind the game's name is: half the pixels it is made at.
 const ART_WIDTH: f32 = (logo::ART.0 / 2) as f32;
 
