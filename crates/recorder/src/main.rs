@@ -450,7 +450,10 @@ fn announce(config: &Config, library: &Library) {
     }
     println!(
         "{}",
-        match config.capture.target {
+        match effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        ) {
             ClipTarget::Game => "recording a game's own window while one is open",
             ClipTarget::Hybrid => {
                 "recording a game's own window while one is open, and the whole display \
@@ -459,6 +462,16 @@ fn announce(config: &Config, library: &Library) {
             ClipTarget::Desktop => "recording the whole display at all times",
         }
     );
+}
+
+/// The capture target this copy of Windows can record: Windows 10 captures via Desktop
+/// Duplication (whole display only), so Game only and Hybrid fall back to Entire screen.
+fn effective_target(target: ClipTarget, borderless_capture: bool) -> ClipTarget {
+    if borderless_capture {
+        target
+    } else {
+        ClipTarget::Desktop
+    }
 }
 
 /// What a recording is of.
@@ -636,7 +649,11 @@ impl Session {
         fallback: Option<&Config>,
     ) -> windows::core::Result<bool> {
         let aimed = self.aim(watch, config, fallback);
-        let game = recorded(watch.game(), config.capture.target).map(|game| game.process);
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        let game = recorded(watch.game(), target).map(|game| game.process);
         let left_open = self.whole.game.is_some_and(|left| watch.is_open(left));
         if self.whole.played(game, config.recording.auto, left_open)
             && let Some((recorder, _)) = &mut self.running
@@ -740,7 +757,11 @@ impl Session {
             return changed;
         }
         // Nothing wanted any longer (the game closed): nothing to start again.
-        if Target::wanted(watch.game(), config.capture.target).is_none() {
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        if Target::wanted(watch.game(), target).is_none() {
             self.mending = false;
             return changed;
         }
@@ -764,7 +785,11 @@ impl Session {
         fallback: Option<&Config>,
     ) -> windows::core::Result<bool> {
         let anew = fallback.is_some();
-        let Some(wanted) = Target::wanted(watch.game(), config.capture.target) else {
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        let Some(wanted) = Target::wanted(watch.game(), target) else {
             return Ok(self.stop());
         };
         if let Some((_, now)) = &mut self.running
@@ -838,7 +863,11 @@ impl Session {
                 });
         // The game as the recording sees it, so the note never names a game beside a
         // display recorded in place of one that has no window.
-        let played = recorded(watch.game(), config.capture.target);
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        let played = recorded(watch.game(), target);
         Status {
             app,
             recording,
@@ -1276,6 +1305,31 @@ mod tests {
         // With a window it is the game in Hybrid too.
         let shown = Game::for_test(7, "Wardogs", Some(99));
         assert_eq!(recorded(Some(&shown), ClipTarget::Hybrid), Some(&shown));
+    }
+
+    #[test]
+    fn windows_10_capture_target_falls_back_to_entire_screen() {
+        assert_eq!(
+            effective_target(ClipTarget::Game, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(
+            effective_target(ClipTarget::Hybrid, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(
+            effective_target(ClipTarget::Desktop, false),
+            ClipTarget::Desktop
+        );
+        assert_eq!(effective_target(ClipTarget::Game, true), ClipTarget::Game);
+        assert_eq!(
+            effective_target(ClipTarget::Hybrid, true),
+            ClipTarget::Hybrid
+        );
+        assert_eq!(
+            effective_target(ClipTarget::Desktop, true),
+            ClipTarget::Desktop
+        );
     }
 
     #[test]
