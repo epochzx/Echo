@@ -25,6 +25,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
+use crate::logo::Wordmark;
 use crate::player::{CROP, MICROPHONE_OFF, SPEAKER_OFF, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
@@ -112,6 +113,8 @@ pub struct Recording {
     pub game: String,
     /// The game's logo, when there is a game and it has given one.
     pub logo: Option<Arc<RenderImage>>,
+    /// The game's wordmark, which stands for its name on the picture, when there is one.
+    pub wordmark: Option<Wordmark>,
     /// The key that ends the recording, if one does.
     pub stop: Option<Hotkey>,
 }
@@ -372,6 +375,7 @@ impl Gallery {
             self.recording = Some(Recording {
                 game: "Test Game".to_owned(),
                 logo: None,
+                wordmark: None,
                 stop: Some(Hotkeys::default().record),
             });
         }
@@ -692,13 +696,24 @@ impl Gallery {
                                                 .rounded(px(4.)),
                                         )
                                     })
-                                    .child(
-                                        div()
+                                    // The wordmark stands for the name, drawn as much
+                                    // bigger than the top bar's as the logo is.
+                                    .child(match recording.wordmark {
+                                        Some(wordmark) => {
+                                            let (wide, high) = wordmark.size(LIVE_WORDMARK);
+                                            img(wordmark.image)
+                                                .flex_none()
+                                                .w(px(wide))
+                                                .h(px(high))
+                                                .into_any_element()
+                                        }
+                                        None => div()
                                             .min_w_0()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .truncate()
-                                            .child(name.clone()),
-                                    ),
+                                            .child(name.clone())
+                                            .into_any_element(),
+                                    }),
                             )
                             .child(
                                 div()
@@ -1518,6 +1533,9 @@ const SCISSORS: &str = "\u{e8c6}";
 /// The side of the game's logo on the card of a session being recorded. The logo is made
 /// 32 pixels a side, so this is sharp on a display scaled up by a third.
 const LIVE_LOGO: f32 = 24.;
+/// How much bigger the game's wordmark is on that card than in the top bar: as much as
+/// the logo is.
+const LIVE_WORDMARK: f32 = 1.5;
 
 /// Where the card of a session being recorded for `game` goes among the clips shown, if
 /// it is shown with them: not among another game's.

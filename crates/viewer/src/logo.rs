@@ -1,16 +1,19 @@
 //! A game's logo, for beside its name: Steam's small picture of the game, or the icon its
-//! program file carries, which is the one Windows shows for it on the taskbar. And the
-//! art behind the name: a wide picture of the game, dimmed for the words over it.
+//! program file carries, which is the one Windows shows for it on the taskbar. The art
+//! behind the name: a wide picture of the game, dimmed for the words over it. And the
+//! game's wordmark, its title drawn on nothing, which stands in for the name when it can
+//! be read in the bar.
 //!
 //! All are read from files on disk. Nothing here goes near a running game, and nothing
 //! here is fetched from anywhere: which file holds a game's art is `art.rs`'s to say.
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::imageops::FilterType;
-use image::{Frame, RgbaImage};
+use image::{Frame, Rgba, RgbaImage};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
@@ -83,6 +86,185 @@ fn shown(across: f32) -> f32 {
     let rise = smooth(across / 0.6);
     let fall = 1. - smooth((across - 0.75) / 0.25);
     (DIMMEST + (BRIGHTEST - DIMMEST) * rise) * fall
+}
+
+/// How solid a pixel must be to count as drawn, out of 255: anything fainter is a soft
+/// shadow or glow round the letters, not the letters.
+const DRAWN: u8 = 24;
+/// The narrowest a wordmark may be, as its width over its height once trimmed to what is
+/// drawn: a badge near square, shrunk to the bar's height, cannot be read.
+const NARROWEST: f32 = 1.6;
+/// The darkest a wordmark may be, as how bright its drawn pixels are on average, from 0
+/// for black to 1 for white, each counting for as solid as it is: a darker one is lost on
+/// the dark bar.
+const DARKEST: f32 = 0.35;
+/// How many of a darker wordmark's solid pixels must be light for it to be used all the
+/// same: white letters with a dark shadow round them, which the bar does not hide.
+const LIGHT_ENOUGH: f32 = 0.25;
+/// How bright a pixel must be to count as light, from 0 to 1.
+const LIGHT: f32 = 0.5;
+/// How much of a wordmark's box must be see-through: one that is not is a picture with
+/// the title on it, which would be drawn as a block.
+const LEAST_CLEAR: f32 = 0.05;
+/// The widest a wordmark is kept, in pixels.
+pub const WORDMARK_KEPT: u32 = 1200;
+
+/// The wordmark in `picture` (red, green, blue, how solid), trimmed to what is drawn and
+/// no wider than [`WORDMARK_KEPT`], if it can stand for a game's name in the bar: wide,
+/// light, and on nothing. `None` if it cannot.
+pub fn wordmark(picture: &RgbaImage) -> Option<RgbaImage> {
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, pixel) in picture.enumerate_pixels() {
+        if pixel[3] >= DRAWN {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if right == 0 {
+        return None;
+    }
+    let (wide, high) = (right - left, bottom - top);
+    let trimmed = image::imageops::crop_imm(picture, left, top, wide, high).to_image();
+    if (wide as f32) < high as f32 * NARROWEST {
+        return None;
+    }
+    let clear = trimmed.pixels().filter(|pixel| pixel[3] < 128).count();
+    if (clear as f32) < LEAST_CLEAR * (wide * high) as f32 {
+        return None;
+    }
+    if brightness(&trimmed) < DARKEST && light(&trimmed) < LIGHT_ENOUGH {
+        return None;
+    }
+    Some(if wide > WORDMARK_KEPT {
+        shrink(
+            &trimmed,
+            WORDMARK_KEPT,
+            (high * WORDMARK_KEPT / wide).max(1),
+        )
+    } else {
+        trimmed
+    })
+}
+
+/// How bright the drawn part of a picture is on average, from 0 for black to 1 for white,
+/// each pixel counting for as solid as it is.
+fn brightness(picture: &RgbaImage) -> f32 {
+    let (mut light, mut solid) = (0., 0.);
+    for pixel in picture.pixels() {
+        let how_solid = f64::from(pixel[3]);
+        light += f64::from(luminance(pixel)) * how_solid;
+        solid += how_solid;
+    }
+    if solid == 0. {
+        0.
+    } else {
+        (light / solid) as f32
+    }
+}
+
+/// How bright a pixel's colour is, from 0 for black to 1 for white.
+fn luminance(pixel: &Rgba<u8>) -> f32 {
+    let [red, green, blue, _] = pixel.0.map(f32::from);
+    (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255.
+}
+
+/// How many of a picture's solid pixels are light, from 0 to 1.
+fn light(picture: &RgbaImage) -> f32 {
+    let solid = picture.pixels().filter(|pixel| pixel[3] >= 128);
+    let (mut light, mut all) = (0, 0);
+    for pixel in solid {
+        all += 1;
+        light += usize::from(luminance(pixel) >= LIGHT);
+    }
+    if all == 0 {
+        0.
+    } else {
+        light as f32 / all as f32
+    }
+}
+
+/// A picture made `wide` by `high`, with how solid each pixel is multiplied into its
+/// colours while it is resized, so the colours of see-through pixels do not bleed into the
+/// edges of the letters as a dark rim. Given back with it taken out again.
+fn shrink(picture: &RgbaImage, wide: u32, high: u32) -> RgbaImage {
+    let multiplied = RgbaImage::from_fn(picture.width(), picture.height(), |x, y| {
+        let pixel = picture.get_pixel(x, y);
+        let solid = u32::from(pixel[3]);
+        let times = |colour: u8| ((u32::from(colour) * solid + 127) / 255) as u8;
+        Rgba([times(pixel[0]), times(pixel[1]), times(pixel[2]), pixel[3]])
+    });
+    let mut resized = image::imageops::resize(&multiplied, wide, high, FilterType::Triangle);
+    for pixel in resized.pixels_mut() {
+        let solid = u32::from(pixel[3]);
+        for colour in &mut pixel.0[..3] {
+            // A pixel with nothing solid in it keeps its colour, which is not seen.
+            if let Some(taken_out) = (u32::from(*colour) * 255 + solid / 2).checked_div(solid) {
+                *colour = taken_out.min(255) as u8;
+            }
+        }
+    }
+    resized
+}
+
+/// The tallest and the widest a wordmark is drawn in the top bar, in pixels, and the
+/// room it is given: a wider one is drawn lower, so that a long title is no bigger to the
+/// eye than a short one.
+const WORDMARK_HIGHEST: f32 = 24.;
+const WORDMARK_WIDEST: f32 = 200.;
+const WORDMARK_ROOM: f32 = 2600.;
+/// How much bigger than its place in the top bar a wordmark is made: sharp there on a
+/// display scaled up to twice over, and on the card of a recording, which draws it bigger.
+const WORDMARK_SHARP: f32 = 3.;
+
+/// A game's wordmark as GPUI draws it, and its shape.
+#[derive(Clone)]
+pub struct Wordmark {
+    pub image: Arc<RenderImage>,
+    /// Its width over its height.
+    ratio: f32,
+}
+
+impl Wordmark {
+    /// A wordmark [`wordmark`] has passed, made to be drawn.
+    pub fn new(picture: &RgbaImage) -> Self {
+        let ratio = picture.width() as f32 / picture.height().max(1) as f32;
+        let (wide, high) = drawn_at(ratio, WORDMARK_SHARP);
+        // Never made bigger than it is.
+        let mut made = if (high.round() as u32) < picture.height() {
+            shrink(
+                picture,
+                (wide.round() as u32).max(1),
+                (high.round() as u32).max(1),
+            )
+        } else {
+            picture.clone()
+        };
+        for pixel in made.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Self {
+            image: Arc::new(RenderImage::new(vec![Frame::new(made)])),
+            ratio,
+        }
+    }
+
+    /// Its width and height where it is drawn `scale` times as big as in the top bar.
+    pub fn size(&self, scale: f32) -> (f32, f32) {
+        drawn_at(self.ratio, scale)
+    }
+}
+
+/// The width and height a wordmark of this shape is drawn at, `scale` times as big as in
+/// the top bar: the room it is given, no taller than the tallest and no wider than the
+/// widest.
+fn drawn_at(ratio: f32, scale: f32) -> (f32, f32) {
+    let high = (WORDMARK_ROOM / ratio)
+        .sqrt()
+        .min(WORDMARK_HIGHEST)
+        .min(WORDMARK_WIDEST / ratio);
+    (high * ratio * scale, high * scale)
 }
 
 /// A file's picture as GPUI draws one: blue, green, red, then how solid, which is not
@@ -323,6 +505,115 @@ mod tests {
         assert!(backdrop(&broken, under).is_none());
         assert!(art(Path::new("Q:\\no\\such\\library_hero.jpg"), under).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A wordmark of a solid block of `colour`, `wide` by `high` with every other column
+    /// left clear, as letters leave gaps, on a clear picture with a margin of 20 round it.
+    fn drawn(wide: u32, high: u32, colour: [u8; 3]) -> RgbaImage {
+        RgbaImage::from_fn(wide + 40, high + 40, |x, y| {
+            let inside = (20..wide + 20).contains(&x) && (20..high + 20).contains(&y);
+            if inside && (x % 2 == 0 || x == wide + 19) {
+                Rgba([colour[0], colour[1], colour[2], 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        })
+    }
+
+    #[test]
+    fn a_wordmark_is_trimmed_to_what_is_drawn() {
+        let kept = wordmark(&drawn(300, 60, [240, 240, 240])).expect("a wide light wordmark");
+        assert_eq!((kept.width(), kept.height()), (300, 60));
+        // A faint glow round it is not part of it.
+        let mut glowing = drawn(300, 60, [240, 240, 240]);
+        glowing.put_pixel(0, 0, Rgba([255, 255, 255, DRAWN - 1]));
+        assert_eq!(wordmark(&glowing).unwrap().dimensions(), (300, 60));
+    }
+
+    #[test]
+    fn a_wordmark_that_cannot_be_read_in_the_bar_is_not_used() {
+        // Near square, the margin round it not counting.
+        assert!(wordmark(&drawn(90, 60, [240, 240, 240])).is_none());
+        assert!(wordmark(&drawn(100, 60, [240, 240, 240])).is_some());
+        // Dark, which the bar would hide.
+        assert!(wordmark(&drawn(300, 60, [40, 30, 30])).is_none());
+        assert!(wordmark(&drawn(300, 60, [200, 40, 40])).is_none());
+        assert!(wordmark(&drawn(300, 60, [240, 200, 40])).is_some());
+        // Dark on the whole, but for white letters in a black shadow, a third of it.
+        let shadowed = RgbaImage::from_fn(300, 60, |x, _| match x % 4 {
+            0 => Rgba([255, 255, 255, 255]),
+            1 | 2 => Rgba([0, 0, 0, 255]),
+            _ => Rgba([0, 0, 0, 0]),
+        });
+        assert!(brightness(&shadowed) < DARKEST);
+        assert!(wordmark(&shadowed).is_some());
+        // A picture with no clear pixels, and one with nothing drawn.
+        let block = RgbaImage::from_pixel(300, 60, Rgba([240, 240, 240, 255]));
+        assert!(wordmark(&block).is_none());
+        assert!(wordmark(&RgbaImage::from_pixel(300, 60, Rgba([255, 255, 255, 0]))).is_none());
+    }
+
+    #[test]
+    fn a_big_wordmark_is_kept_smaller_with_no_dark_rim() {
+        let kept = wordmark(&drawn(4000, 800, [255, 255, 255])).unwrap();
+        assert_eq!(kept.dimensions(), (WORDMARK_KEPT, 240));
+        // Its colours come from the white letters, not the black of the clear pixels.
+        let rim = kept
+            .pixels()
+            .filter(|pixel| pixel[3] > 0)
+            .map(|pixel| pixel[0])
+            .min()
+            .unwrap();
+        assert!(rim >= 250, "a rim of {rim}");
+    }
+
+    #[test]
+    fn a_wordmark_is_drawn_in_the_room_it_is_given() {
+        // Short and wide alike stay within the tallest and the widest.
+        let (wide, high) = drawn_at(2.5, 1.);
+        assert!((high - WORDMARK_HIGHEST).abs() < 0.01 && (wide - 60.).abs() < 0.01);
+        let (wide, high) = drawn_at(6., 1.);
+        assert!((wide * high - WORDMARK_ROOM).abs() < 1., "{wide}x{high}");
+        let (wide, high) = drawn_at(18., 1.);
+        assert!(
+            (wide - WORDMARK_WIDEST).abs() < 0.01 && high < 12.,
+            "{wide}x{high}"
+        );
+        let (wide, high) = drawn_at(6., 1.5);
+        assert!((wide * high - WORDMARK_ROOM * 2.25).abs() < 2.);
+        // Made three times its place, blue first, and never made bigger than it is.
+        let made = Wordmark::new(&wordmark(&drawn(1200, 200, [255, 200, 0])).unwrap());
+        let size = made.image.size(0);
+        assert_eq!((size.width.0, size.height.0), (375, 62));
+        let small = Wordmark::new(&wordmark(&drawn(60, 10, [255, 200, 0])).unwrap());
+        assert_eq!(small.image.size(0).height.0, 10);
+        assert_eq!(small.image.as_bytes(0).unwrap()[..4], [0, 200, 255, 255]);
+    }
+
+    /// Says how many of Steam's wordmarks on this PC would be used, and which are not and
+    /// why: `cargo test -p echo-viewer counts_steams_wordmarks -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads this PC's Steam pictures"]
+    fn counts_steams_wordmarks() {
+        let folder = "c:\\games\\steam\\appcache\\librarycache";
+        let mut files = Vec::new();
+        for game in std::fs::read_dir(folder).unwrap().flatten() {
+            let path = game.path();
+            files.push(path.join("logo.png"));
+            for inside in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                files.push(inside.path().join("logo.png"));
+            }
+        }
+        let (mut used, mut all) = (0, 0);
+        for file in files.iter().filter(|file| file.is_file()) {
+            all += 1;
+            let picture = image::open(file).unwrap().into_rgba8();
+            match wordmark(&picture) {
+                Some(_) => used += 1,
+                None => println!("not used: {}", file.display()),
+            }
+        }
+        println!("{used} of {all} used");
     }
 
     /// Writes the art in a file as it is drawn behind a game's name, to be looked at:
