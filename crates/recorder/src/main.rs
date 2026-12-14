@@ -120,7 +120,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     // Read first, so a settings file this one cannot use leaves the running one running
     // rather than stopping it for none.
     Config::load(&Config::path())?;
-    let control = if replace {
+    let mut control = if replace {
         // Its log is the one before's, written on: what follows is this one's.
         let Some(control) = Control::replace()? else {
             println!("--- called off before the recorder before had gone ---");
@@ -302,6 +302,9 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // Mark stopping before hiding the tray icon so a viewer opened straight after Exit
+    // waits for teardown to finish instead of taking this process for a running recorder.
+    control.mark_stopping();
     // The icon goes at once, whatever stopped the recorder. Its thread is let go of only
     // at the end: Windows signing out waits on it until every file is whole.
     if let Some(tray) = &tray {

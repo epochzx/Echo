@@ -95,6 +95,7 @@ fn main() {
     // the updater starts the new viewer as Windows would have. Releases slow to answer
     // leave the update for later: the viewer stays only to finish its download, and goes.
     if at_sign_in && system::starts_unseen(&settings) {
+        link::wait_if_stopping();
         if automatic && !updated && link::look().is_none() {
             update::fetch_cold();
             if update::apply(&[system::AT_SIGN_IN], false).is_ok() {
@@ -134,6 +135,9 @@ fn main() {
     // updater, which opens the new version's window as this one was asked to open.
     // Opened with the recorder running, nothing is applied on its own: the window
     // downloads the update and offers it.
+    if asked.is_some() {
+        link::wait_if_stopping();
+    }
     let cold = asked.is_some() && automatic && !updated && link::look().is_none();
     let start = if shown("updating") {
         None
