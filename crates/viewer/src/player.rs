@@ -2062,7 +2062,7 @@ impl Player {
                 .into_any_element()
         };
         let (id, mark, label) = match source {
-            Source::All => ("all-sound", glyph(SPEAKER), "All audio"),
+            Source::All => ("all-sound", glyph(SPEAKER), "PC audio"),
             Source::Game => (
                 "game-sound",
                 controller_icon(15., theme::muted()).into_any_element(),

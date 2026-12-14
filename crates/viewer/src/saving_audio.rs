@@ -23,7 +23,7 @@ use crate::{files, format, theme, trim};
 const WIDTH: f32 = 420.;
 /// The sounds, in the order the box lists them, by their names.
 const SOUNDS: [(u8, &str); 4] = [
-    (PC, "All audio"),
+    (PC, "PC audio"),
     (GAME, "Game only"),
     (MIC, "Mic"),
     (DISCORD, "Discord"),
@@ -226,10 +226,7 @@ impl SavingAudio {
                 let has_voices = all & (MIC | DISCORD) != 0;
                 let mut rows: Vec<gpui::AnyElement> = Vec::new();
                 if has_pc {
-                    rows.push(
-                        self.sound_line(PC, "All audio", true, cx)
-                            .into_any_element(),
-                    );
+                    rows.push(self.sound_line(PC, "PC audio", true, cx).into_any_element());
                     rows.push(
                         self.sound_line(GAME, "Game only", has_game, cx)
                             .into_any_element(),
@@ -584,7 +581,7 @@ mod tests {
         );
         assert_eq!(
             suggested_name("Echo 1", Some(PC | MIC)),
-            "Echo 1 (All audio + Mic).m4a"
+            "Echo 1 (PC audio + Mic).m4a"
         );
         assert_eq!(
             suggested_name("Echo 1", Some(GAME | MIC)),
