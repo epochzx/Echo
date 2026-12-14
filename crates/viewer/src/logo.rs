@@ -32,7 +32,7 @@ pub fn from(files: &[String]) -> Option<RenderImage> {
 
 /// The size the art behind a game's name is made at, in pixels: twice the place the top
 /// bar gives it, so it is sharp on a display scaled up to twice over.
-pub const ART: (u32, u32) = (640, 110);
+pub const ART: (u32, u32) = (480, 110);
 /// How much of the art shows through at its left edge, under the words, and at its most.
 const DIMMEST: f32 = 0.12;
 const BRIGHTEST: f32 = 0.42;
