@@ -1963,11 +1963,11 @@ fn is_key(hotkey: Hotkey, key: &str) -> bool {
 
 /// What Clip length says under its name: nothing under two minutes, and a word that
 /// longer clips take longer to save from two minutes up.
-fn about_clip_length(seconds: u32) -> &'static str {
+fn about_clip_length(seconds: u32) -> About {
     if seconds >= 120 {
-        "Longer clips will take longer to save"
+        About::Caution("Longer clips will take longer to save")
     } else {
-        ""
+        About::Plain("")
     }
 }
 
@@ -2227,9 +2227,40 @@ fn section(which: Section) -> gpui::Div {
         )
 }
 
+/// The line under a setting's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum About {
+    /// What the setting does, or a tip.
+    Plain(&'static str),
+    /// A warning: something this PC cannot do, or what the choice made costs.
+    Caution(&'static str),
+}
+
+impl About {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Plain(text) | Self::Caution(text) => text,
+        }
+    }
+
+    fn colour(self) -> gpui::Rgba {
+        match self {
+            Self::Plain(_) => theme::muted(),
+            Self::Caution(_) => theme::caution(),
+        }
+    }
+}
+
+impl From<&'static str> for About {
+    fn from(text: &'static str) -> Self {
+        Self::Plain(text)
+    }
+}
+
 /// One setting: what it is on the left, the control on the right. `about` is a line under
 /// the name, left out when empty.
-fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> impl IntoElement {
+fn row(name: &'static str, about: impl Into<About>, control: impl IntoElement) -> impl IntoElement {
+    let about = about.into();
     div()
         .flex()
         .items_center()
@@ -2243,8 +2274,13 @@ fn row(name: &'static str, about: &'static str, control: impl IntoElement) -> im
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(name))
-                .when(!about.is_empty(), |text| {
-                    text.child(div().text_xs().text_color(theme::muted()).child(about))
+                .when(!about.text().is_empty(), |text| {
+                    text.child(
+                        div()
+                            .text_xs()
+                            .text_color(about.colour())
+                            .child(about.text()),
+                    )
                 }),
         )
         .child(div().flex_none().child(control))
@@ -2284,13 +2320,13 @@ fn codec_supported(said: Codec, h265: H265) -> Codec {
 }
 
 /// What Codec says under its name.
-fn about_codec(h265: H265) -> &'static str {
+fn about_codec(h265: H265) -> About {
     match h265 {
-        H265::Available => {
-            "H.265 provides the best quality. Only use H.264 if you have compatibility issues"
-        }
-        H265::NoEncoder => "Your graphics card can't record H.265",
-        H265::NoDecoder => "Windows has no H.265 decoder installed",
+        H265::Available => About::Plain(
+            "H.265 provides the best quality. Only use H.264 if you have compatibility issues",
+        ),
+        H265::NoEncoder => About::Caution("Your graphics card can't record H.265"),
+        H265::NoDecoder => About::Caution("Windows has no H.265 decoder installed"),
     }
 }
 
@@ -2305,12 +2341,14 @@ fn target_windows_supports(said: ClipTarget, borderless_capture: bool) -> ClipTa
 }
 
 /// What Capture target says under its name.
-fn about_target(borderless_capture: bool) -> &'static str {
+fn about_target(borderless_capture: bool) -> About {
     if borderless_capture {
-        "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
-         only clips your game"
+        About::Plain(
+            "Hybrid lets you clip your desktop when a game isn't open, if a game is open it \
+             only clips your game",
+        )
     } else {
-        "Game only recording requires Windows 11"
+        About::Caution("Game only recording requires Windows 11")
     }
 }
 
@@ -2325,13 +2363,13 @@ fn pc_audio_windows_supports(said: PcAudio, process_loopback: bool) -> PcAudio {
 }
 
 /// What Record Audio says under its name.
-fn about_pc_audio(current: PcAudio, process_loopback: bool) -> &'static str {
+fn about_pc_audio(current: PcAudio, process_loopback: bool) -> About {
     if !process_loopback {
-        "Game only audio requires Windows 11"
+        About::Caution("Game only audio requires Windows 11")
     } else if current == PcAudio::All {
-        "You can switch clips to game only audio in the editor"
+        About::Plain("You can switch clips to game only audio in the editor")
     } else {
-        ""
+        About::Plain("")
     }
 }
 
@@ -2357,12 +2395,13 @@ mod tests {
         assert_eq!(codec_supported(Codec::H264, H265::Available), Codec::H264);
         assert_eq!(
             about_codec(H265::NoEncoder),
-            "Your graphics card can't record H.265"
+            About::Caution("Your graphics card can't record H.265")
         );
         assert_eq!(
             about_codec(H265::NoDecoder),
-            "Windows has no H.265 decoder installed"
+            About::Caution("Windows has no H.265 decoder installed")
         );
+        assert!(matches!(about_codec(H265::Available), About::Plain(_)));
         // The greyed-out button is built without a window, and without GPUI refusing a
         // second hover style.
         let _ = choice_off("codec", "H.265");
@@ -2382,17 +2421,17 @@ mod tests {
         );
         assert_eq!(
             about_pc_audio(PcAudio::All, false),
-            "Game only audio requires Windows 11"
+            About::Caution("Game only audio requires Windows 11")
         );
         assert_eq!(
             about_pc_audio(PcAudio::Off, false),
-            "Game only audio requires Windows 11"
+            About::Caution("Game only audio requires Windows 11")
         );
         assert_eq!(
             about_pc_audio(PcAudio::All, true),
-            "You can switch clips to game only audio in the editor"
+            About::Plain("You can switch clips to game only audio in the editor")
         );
-        assert_eq!(about_pc_audio(PcAudio::Game, true), "");
+        assert_eq!(about_pc_audio(PcAudio::Game, true), About::Plain(""));
         let _ = choice_off("pc-audio", "Game Only");
     }
 
@@ -2420,9 +2459,12 @@ mod tests {
         );
         assert_eq!(
             about_target(false),
-            "Game only recording requires Windows 11"
+            About::Caution("Game only recording requires Windows 11")
         );
-        assert!(about_target(true).starts_with("Hybrid lets you clip your desktop"));
+        assert!(matches!(
+            about_target(true),
+            About::Plain(text) if text.starts_with("Hybrid lets you clip your desktop")
+        ));
         let _ = choice_off("target", "Game only");
         let _ = choice_off("target", "Hybrid");
     }
@@ -2752,14 +2794,20 @@ mod tests {
     #[test]
     fn clip_length_warns_about_saving_time_from_two_minutes_up() {
         for seconds in [15, 30, 60, 119] {
-            assert_eq!(about_clip_length(seconds), "");
+            assert_eq!(about_clip_length(seconds), About::Plain(""));
         }
         for seconds in [120, 300, 1800] {
             assert_eq!(
                 about_clip_length(seconds),
-                "Longer clips will take longer to save"
+                About::Caution("Longer clips will take longer to save")
             );
         }
+    }
+
+    #[test]
+    fn only_a_warning_under_a_setting_has_the_warning_colour() {
+        assert_eq!(About::Caution("Careful").colour(), theme::caution());
+        assert_eq!(About::from("What it does").colour(), theme::muted());
     }
 
     #[test]

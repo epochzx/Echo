@@ -90,6 +90,12 @@ pub fn problem() -> Rgba {
     rgb(0xf87171)
 }
 
+/// The line under a setting's name when it warns: of what this PC cannot do, or of what
+/// the choice made costs.
+pub fn caution() -> Rgba {
+    rgb(0xfbad3c)
+}
+
 /// A clip made smaller: the size of a compressed clip on its card, and what compressing
 /// is reckoned to bring a clip down to.
 pub fn smaller() -> Rgba {
