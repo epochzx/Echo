@@ -164,6 +164,15 @@ impl Capture {
             Self::Duplication(duplication) => duplication.ended(),
         }
     }
+
+    /// True when it stopped because the display's resolution changed or the display was
+    /// turned, under Desktop Duplication.
+    pub fn display_changed(&self) -> bool {
+        match self {
+            Self::Wgc { .. } => false,
+            Self::Duplication(duplication) => duplication.display_changed(),
+        }
+    }
 }
 
 impl Drop for Capture {

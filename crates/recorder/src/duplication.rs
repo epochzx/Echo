@@ -8,10 +8,11 @@
 //! conversion.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -21,16 +22,17 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR,
 };
-use windows::core::{Error, Interface, PCWSTR, Result};
+use windows::core::{Error, HRESULT, Interface, PCWSTR, Result};
 
 use crate::clock;
 use crate::com::{Agile, enter_apartment};
@@ -39,11 +41,38 @@ use crate::gpu::Gpu;
 
 /// How long `AcquireNextFrame` waits before checking whether capture is stopping.
 const ACQUIRE_WAIT_MS: u32 = 50;
-/// How long to keep retrying `DuplicateOutput` after `DXGI_ERROR_ACCESS_LOST` (a UAC
-/// prompt, a lock screen, or a game switching fullscreen mode) before giving up so the
-/// recorder restarts the pipeline.
+/// How long to keep retrying `DuplicateOutput` after `DXGI_ERROR_ACCESS_LOST` (a game
+/// switching fullscreen mode) before giving up so the recorder restarts the pipeline. The
+/// time the desktop is out of reach (`out_of_reach`) is not counted.
 const RECOVER_PATIENCE: Duration = Duration::from_secs(5);
 const RECOVER_STEP: Duration = Duration::from_millis(100);
+/// How often a display is asked for again once it has been out of reach for longer than
+/// [`RECOVER_PATIENCE`]: a PC left locked is asked for hours.
+const RECOVER_SLOW_STEP: Duration = Duration::from_millis(500);
+
+/// Whether `DuplicateOutput` refusing with `code` is the desktop being out of reach for
+/// now, not a fault: the lock screen or a UAC prompt is showing, or the PC is used from
+/// afar and nobody is connected. It is back when the user is, however long that takes, so
+/// it is waited for and the recording, its buffer with it, is kept.
+fn out_of_reach(code: HRESULT) -> bool {
+    code == E_ACCESSDENIED || code == DXGI_ERROR_SESSION_DISCONNECTED
+}
+
+/// Why the duplication's thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// It was told to.
+    Stopped,
+    /// The display hands over another picture than the recording was begun for: its
+    /// resolution changed, or it was turned.
+    Changed,
+    Failed,
+}
+
+/// `Duplication::ended`'s states.
+const RUNNING: u8 = 0;
+const FAILED: u8 = 1;
+const CHANGED: u8 = 2;
 
 /// A display's picture as Desktop Duplication hands it over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +187,8 @@ impl DuplicationTarget {
 
 pub struct Duplication {
     stop: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
+    /// `RUNNING`, or why the thread ended on its own.
+    ended: Arc<AtomicU8>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -178,7 +208,7 @@ impl Duplication {
             frame_texture(&gpu.device, width, height)?,
         ];
         let stop = Arc::new(AtomicBool::new(false));
-        let ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicU8::new(RUNNING));
         let stopping = Arc::clone(&stop);
         let finished = Arc::clone(&ended);
         let worker = Agile(Worker {
@@ -194,9 +224,10 @@ impl Duplication {
             .spawn(move || {
                 enter_apartment();
                 let mut worker = worker;
-                worker.0.run(&stopping, on_frame);
-                if !stopping.load(Ordering::Acquire) {
-                    finished.store(true, Ordering::Release);
+                match worker.0.run(&stopping, on_frame) {
+                    End::Stopped => {}
+                    End::Changed => finished.store(CHANGED, Ordering::Release),
+                    End::Failed => finished.store(FAILED, Ordering::Release),
                 }
             })
             .expect("spawning a thread");
@@ -209,7 +240,13 @@ impl Duplication {
 
     /// True if the duplication thread exited on its own (resolution change or error).
     pub fn ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
+        self.ended.load(Ordering::Acquire) != RUNNING
+    }
+
+    /// True if it exited because the display's resolution changed or the display was
+    /// turned: nothing is wrong, and a recording begun now gets the display as it is.
+    pub fn display_changed(&self) -> bool {
+        self.ended.load(Ordering::Acquire) == CHANGED
     }
 }
 
@@ -250,7 +287,7 @@ impl Worker {
         &mut self,
         stop: &AtomicBool,
         mut on_frame: impl FnMut(&ID3D11Texture2D, Option<CursorOverlay>, i64),
-    ) {
+    ) -> End {
         let mut current = 0usize;
         let mut has_frame = false;
         let mut pointer_shape: Option<(ID3D11Texture2D, u32, u32)> = None;
@@ -260,7 +297,7 @@ impl Worker {
 
         while !stop.load(Ordering::Acquire) {
             let Some(dupl) = self.dupl.as_ref() else {
-                return;
+                return End::Failed;
             };
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -269,8 +306,8 @@ impl Worker {
             match acquired {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    if !self.recover(stop) {
-                        return;
+                    if let Err(end) = self.recover(stop) {
+                        return end;
                     }
                     pointer_shape = None;
                     pointer_visible = false;
@@ -278,7 +315,7 @@ impl Worker {
                 }
                 Err(e) => {
                     eprintln!("desktop duplication stopped: {e}");
-                    return;
+                    return End::Failed;
                 }
                 Ok(()) => {}
             }
@@ -315,7 +352,7 @@ impl Worker {
                         desc.Width, desc.Height, self.held.size.0, self.held.size.1
                     );
                     drop(guard);
-                    return;
+                    return End::Changed;
                 }
                 let next = current ^ 1;
                 unsafe { self.context.CopyResource(&self.copies[next], &desktop) };
@@ -344,27 +381,45 @@ impl Worker {
                 on_frame(&self.copies[current], cursor, time);
             }
         }
+        End::Stopped
     }
 
-    /// Re-acquires Desktop Duplication after `DXGI_ERROR_ACCESS_LOST`. Returns `false` if
-    /// the display changed size or could not be duplicated again within [`RECOVER_PATIENCE`].
-    fn recover(&mut self, stop: &AtomicBool) -> bool {
+    /// Re-acquires Desktop Duplication after `DXGI_ERROR_ACCESS_LOST`, or says why the
+    /// thread ends: the display hands over another picture now, or it could not be
+    /// duplicated again within [`RECOVER_PATIENCE`]. A desktop out of reach (`out_of_reach`)
+    /// is waited for without end: meanwhile the frame pacer repeats the last picture, so
+    /// the recording runs on and what its buffer holds is kept.
+    fn recover(&mut self, stop: &AtomicBool) -> std::result::Result<(), End> {
         // Release the lost duplication first, or Windows can refuse the replacement.
         self.dupl = None;
-        let deadline = Instant::now() + RECOVER_PATIENCE;
-        while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(RECOVER_STEP);
+        let began = Instant::now();
+        let mut deadline = began + RECOVER_PATIENCE;
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(if began.elapsed() < RECOVER_PATIENCE {
+                RECOVER_STEP
+            } else {
+                RECOVER_SLOW_STEP
+            });
             if let Ok(desc) = unsafe { self.output.GetDesc() }
                 && Held::of(&desc) != self.held
             {
-                return false;
+                return Err(End::Changed);
             }
-            if let Ok(dupl) = unsafe { self.output.DuplicateOutput(&self.device) } {
-                self.dupl = Some(dupl);
-                return true;
+            match unsafe { self.output.DuplicateOutput(&self.device) } {
+                Ok(dupl) => {
+                    self.dupl = Some(dupl);
+                    return Ok(());
+                }
+                // Patience is for the time it is refused for anything else.
+                Err(e) if out_of_reach(e.code()) => deadline = Instant::now() + RECOVER_PATIENCE,
+                Err(e) if Instant::now() >= deadline => {
+                    eprintln!("desktop duplication stopped: the display is not given back: {e}");
+                    return Err(End::Failed);
+                }
+                Err(_) => {}
             }
         }
-        false
+        Err(End::Stopped)
     }
 }
 
@@ -501,9 +556,22 @@ mod tests {
 
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED};
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 
     use super::*;
+
+    #[test]
+    fn a_locked_pc_is_waited_for_and_a_fault_is_not() {
+        // The lock screen or a UAC prompt, and nobody connected from afar.
+        assert!(out_of_reach(E_ACCESSDENIED));
+        assert!(out_of_reach(DXGI_ERROR_SESSION_DISCONNECTED));
+        // A display that is gone, a driver that reset: the recording starts over.
+        assert!(!out_of_reach(DXGI_ERROR_NOT_FOUND));
+        assert!(!out_of_reach(DXGI_ERROR_ACCESS_LOST));
+        assert!(!out_of_reach(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(!out_of_reach(DXGI_ERROR_UNSUPPORTED));
+    }
 
     #[test]
     fn a_display_on_its_side_hands_its_picture_over_unturned() {

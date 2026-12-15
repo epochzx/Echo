@@ -736,16 +736,24 @@ impl Session {
     /// again. The broken one is stopped first, and tried again at once and on later looks
     /// as `Restarts` allows: at least `RESTART_GAP` apart, at most `RESTARTS` in
     /// `RESTART_WINDOW`. Meanwhile nothing is recorded, and the note the viewer reads says
-    /// so. Another game or window wanted is started as ever. Asked once a look; true if
-    /// what is recorded changed.
+    /// so. Another game or window wanted is started as ever. A display whose resolution
+    /// changed, or that was turned (`Recorder::display_changed`, on Windows 10), is no
+    /// fault: its recording starts over at once and is not counted as a try. Asked once a
+    /// look; true if what is recorded changed.
     fn mend(&mut self, watch: &Watch, config: &Config, library: &Library) -> bool {
         let mut changed = false;
+        let mut display_changed = false;
         if let Some((recorder, target)) = &mut self.running {
             if !recorder.stalled() {
                 self.mending = false;
                 return false;
             }
-            eprintln!("the recording of {} stopped making pictures", target.title);
+            display_changed = recorder.display_changed();
+            if display_changed {
+                println!("the display of {} changed", target.title);
+            } else {
+                eprintln!("the recording of {} stopped making pictures", target.title);
+            }
             // Not started again by the look but by the tries below.
             let target = target.clone();
             self.stop();
@@ -765,7 +773,7 @@ impl Session {
             self.mending = false;
             return changed;
         }
-        if !self.restarts.allow(Instant::now()) {
+        if !display_changed && !self.restarts.allow(Instant::now()) {
             return changed;
         }
         println!("starting the recording again");

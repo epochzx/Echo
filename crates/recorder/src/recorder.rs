@@ -316,6 +316,14 @@ impl Recorder {
         self.heartbeat.stopped(frames, self.encoder.ended()) || ended
     }
 
+    /// Whether the picture stopped for the display's resolution having changed, or the
+    /// display having been turned, after pictures of it were made: nothing is at fault,
+    /// and a recording begun now gets the display as it is.
+    pub fn display_changed(&self) -> bool {
+        self.stats.encoded.load(Ordering::Relaxed) > 0
+            && self.capture.as_ref().is_some_and(Capture::display_changed)
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "{}x{} at {} fps, {} Mbps {} on {}",
