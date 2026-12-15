@@ -1,4 +1,2 @@
 target/
-
-# Benchmarks: kept on this PC. Only the chart the README shows stays tracked.
 bench/
