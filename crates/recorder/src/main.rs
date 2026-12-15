@@ -808,15 +808,10 @@ impl Session {
             *now = wanted;
             return Ok(renamed);
         }
-        if !anew && self.refused.as_ref() == Some(&wanted) {
-            return Ok(false);
-        }
-        // Always stop the running recording before starting the next: Windows' DXGI
-        // Desktop Duplication refuses a second session on the same monitor in one process,
-        // and stopping first avoids holding two encoders and GPU pipelines at once.
-        let result = replace_recording(
+        replace_unless_refused(
             &mut self.running,
-            wanted.clone(),
+            &mut self.refused,
+            wanted,
             config,
             fallback,
             stop_recording,
@@ -830,19 +825,7 @@ impl Session {
                 }
                 Ok(recorder)
             },
-        );
-        match result {
-            Ok(()) => {
-                self.refused = None;
-                Ok(true)
-            }
-            Err(e) => {
-                if self.running.is_none() {
-                    self.refused = Some(wanted);
-                }
-                Err(e)
-            }
-        }
+        )
     }
 
     /// Stops the recording. True if there was one.
@@ -921,6 +904,41 @@ fn stop_recording(recorder: Recorder, target: &Target) {
         stats.failed.load(Ordering::Relaxed),
     );
     recorder.stop();
+}
+
+/// Has `wanted` recorded in place of whatever is (`replace_recording`), unless it is what
+/// last `refused` to start and the settings have not been read `anew` since (a `fallback`
+/// is given). True if a recording of it began.
+///
+/// What will not start is remembered whether or not the last recording was begun again in
+/// its place: wanted on every look, it would otherwise stop that one, and empty its
+/// buffer, every second. A change of settings that fails has gone back to the settings
+/// before, under which what is wanted is what is recorded, and refuses nothing.
+fn replace_unless_refused<R, E>(
+    running: &mut Option<(R, Target)>,
+    refused: &mut Option<Target>,
+    wanted: Target,
+    config: &Config,
+    fallback: Option<&Config>,
+    stop: impl FnMut(R, &Target),
+    begin: impl FnMut(&Config, &Target, bool) -> Result<R, E>,
+) -> Result<bool, E> {
+    let anew = fallback.is_some();
+    if !anew && refused.as_ref() == Some(&wanted) {
+        return Ok(false);
+    }
+    match replace_recording(running, wanted.clone(), config, fallback, stop, begin) {
+        Ok(()) => {
+            *refused = None;
+            Ok(true)
+        }
+        Err(e) => {
+            if !anew || running.is_none() {
+                *refused = Some(wanted);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Replaces any running recording with a fresh one for `wanted` under `config`. Always
@@ -1404,6 +1422,74 @@ mod tests {
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind_for(&window, &config, true));
         assert!(alone.differs_in_kind_for(&window, &config, false));
+    }
+
+    /// A window that will not be recorded is asked for once, not on every look: each try
+    /// stops the recording in its place and empties its buffer.
+    #[test]
+    fn what_will_not_start_is_not_tried_again_over_the_recording_in_its_place() {
+        use std::cell::Cell;
+
+        let config = Config::default();
+        let desktop = Target::wanted(None, ClipTarget::Desktop).unwrap();
+        let game = Target {
+            title: "A Game".to_owned(),
+            window: Some(7),
+            size: (1920, 1080),
+            monitor: None,
+            process: Some(4242),
+        };
+        let stops = Cell::new(0);
+        let mut running = Some(("first", desktop.clone()));
+        let mut refused = None;
+        let look = |running: &mut Option<(&'static str, Target)>,
+                    refused: &mut Option<Target>,
+                    wanted: &Target,
+                    fallback: Option<&Config>| {
+            replace_unless_refused(
+                running,
+                refused,
+                wanted.clone(),
+                &config,
+                fallback,
+                |_, _| stops.set(stops.get() + 1),
+                |_, target, resumed| match (target.window, resumed) {
+                    (Some(_), _) => Err("no such window"),
+                    (None, true) => Ok("again"),
+                    (None, false) => Ok("anew"),
+                },
+            )
+        };
+
+        // The first look tries it, and the display's recording is begun again.
+        assert_eq!(
+            look(&mut running, &mut refused, &game, None),
+            Err("no such window")
+        );
+        assert_eq!(running, Some(("again", desktop.clone())));
+        assert_eq!(refused, Some(game.clone()));
+        assert_eq!(stops.get(), 1);
+        // Every look after leaves that recording, and what it has kept, alone.
+        for _ in 0..5 {
+            assert_eq!(look(&mut running, &mut refused, &game, None), Ok(false));
+        }
+        assert_eq!(stops.get(), 1);
+        // The window at another size is another thing to try.
+        let resized = Target {
+            size: (1280, 720),
+            ..game.clone()
+        };
+        assert!(look(&mut running, &mut refused, &resized, None).is_err());
+        assert_eq!(stops.get(), 2);
+        // With nothing recorded it is remembered too, and settings read anew try it again.
+        let mut nothing = None;
+        assert!(look(&mut nothing, &mut refused, &game, None).is_err());
+        assert_eq!(refused, Some(game.clone()));
+        assert_eq!(look(&mut nothing, &mut refused, &game, None), Ok(false));
+        assert!(look(&mut nothing, &mut refused, &game, Some(&config)).is_err());
+        // What starts is refused no longer.
+        assert_eq!(look(&mut nothing, &mut refused, &desktop, None), Ok(true));
+        assert_eq!(refused, None);
     }
 
     #[test]
