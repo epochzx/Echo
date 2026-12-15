@@ -42,6 +42,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How long the recorder is given to stop.
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long a window waits to open for a recorder on its way out, so that opened straight
+/// after Exit it is still a cold start and looks for an update. A recorder is gone well
+/// within it; one finishing a long file is waited for behind the open window instead.
+const OPEN_PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long a recorder on its way out is waited for before the next is started anyway.
+const GONE_PATIENCE: Duration = Duration::from_secs(60);
+
 /// How long the log grows across recorders started again before it is begun anew.
 const LOG_LIMIT: u64 = 4 << 20;
 
@@ -294,25 +302,62 @@ pub fn start() -> io::Result<()> {
     spawn(begin_log(&log_path())?, &[]).map(drop)
 }
 
+/// Starts the recorder once one on its way out has gone: started beside it, the new one
+/// finds a recorder running and leaves. What an open window starts its recorder with.
+pub fn start_once_gone() -> io::Result<()> {
+    wait_while_named(STOPPING, GONE_PATIENCE);
+    start()
+}
+
 /// If a recorder is already shutting down (after Exit on its tray icon or Quit on Close),
 /// waits for it to finish exiting before checking whether one is running. Returns at once
-/// when no recorder is stopping.
+/// when no recorder is stopping. ⚠️ Only where no window is about to open: nothing shows
+/// for as long as this waits.
 pub fn wait_if_stopping() {
     wait_while_named(STOPPING, STOP_PATIENCE);
 }
 
-fn wait_while_named(event: &str, patience: Duration) {
-    let name = HSTRING::from(event);
+/// The same before a window opens, for no longer than a window may be late
+/// (`OPEN_PATIENCE`). True if no recorder is on its way out any more.
+pub fn wait_briefly_if_stopping() -> bool {
+    wait_while_named(STOPPING, OPEN_PATIENCE)
+}
+
+/// Whether a recorder is on its way out: told to stop and finishing its files.
+pub fn stopping() -> bool {
+    named(STOPPING)
+}
+
+/// What an open window goes by: [`look`], but a recorder on its way out is none running.
+/// Taken for one running, it would be gone a moment later with none started in its place.
+pub fn seen() -> Option<Option<Status>> {
+    if stopping() { None } else { look() }
+}
+
+/// Whether anything holds the event of this name.
+fn named(event: &str) -> bool {
+    let Ok(handle) =
+        (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(event)) })
+    else {
+        return false;
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    true
+}
+
+/// Waits for as long as anything holds the event of this name, `patience` at most. True
+/// if nothing holds it any more.
+fn wait_while_named(event: &str, patience: Duration) -> bool {
     let started = Instant::now();
-    while started.elapsed() < patience {
-        let Ok(handle) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) }) else {
-            return;
-        };
-        unsafe {
-            let _ = CloseHandle(handle);
+    while named(event) {
+        if started.elapsed() >= patience {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    true
 }
 
 /// Asks the running recorder to stop and waits until it has. True when none is running.
@@ -416,6 +461,39 @@ fn spawn(log: File, arguments: &[&str]) -> io::Result<Child> {
 mod tests {
     use super::*;
     use crate::format;
+
+    #[test]
+    fn a_recorder_on_its_way_out_is_waited_for_only_so_long() {
+        let name = format!("Local\\Echo.Test.Stopping.{}", std::process::id());
+        // None on its way out: no wait at all.
+        let asked = Instant::now();
+        assert!(!named(&name));
+        assert!(wait_while_named(&name, Duration::from_secs(5)));
+        assert!(asked.elapsed() < Duration::from_secs(1));
+
+        // One that takes longer than the patience is not waited out.
+        let held = unsafe { CreateEventW(None, true, false, &HSTRING::from(name.as_str())) }
+            .expect("an event");
+        assert!(named(&name));
+        let asked = Instant::now();
+        assert!(!wait_while_named(&name, Duration::from_millis(200)));
+        assert!(asked.elapsed() >= Duration::from_millis(200));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+
+        // One that goes meanwhile ends the wait.
+        let held = held.0 as isize;
+        let going = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe {
+                let _ = CloseHandle(windows::Win32::Foundation::HANDLE(held as _));
+            }
+        });
+        let asked = Instant::now();
+        assert!(wait_while_named(&name, Duration::from_secs(5)));
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        going.join().unwrap();
+        assert!(!named(&name));
+    }
 
     #[test]
     fn why_the_recorder_did_not_start_is_one_line() {

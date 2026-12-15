@@ -216,7 +216,7 @@ impl Viewer {
             // The best quality, in the clip's place: what compressing is for.
             chosen: (Quality::default(), true),
             cropping: Vec::new(),
-            recorder: link::look(),
+            recorder: link::seen(),
             starting: None,
             recorder_ours: false,
             restarting: false,
@@ -322,7 +322,8 @@ impl Viewer {
         // Off the window's thread: Windows holds the first start of a newly built program
         // while it judges it, and the window would open that much later.
         cx.spawn(async move |this, cx| {
-            let started = cx.background_spawn(async { link::start() }).await;
+            // After a recorder on its way out, if the window opened straight after Exit.
+            let started = cx.background_spawn(async { link::start_once_gone() }).await;
             let _ = this.update(cx, |this, cx| {
                 match started {
                     // It is given its time to appear from when Windows let it start.
@@ -479,9 +480,15 @@ impl Viewer {
     }
 
     fn look(&mut self, refresh: bool, cx: &mut Context<Self>) {
-        let seen = link::look();
+        let seen = link::seen();
         if seen.is_some() {
             self.starting = None;
+        } else if link::stopping() {
+            // The recorder being started waits for the one on its way out, and is given
+            // its time to appear from when that one has gone.
+            if let Some(since) = &mut self.starting {
+                *since = Instant::now();
+            }
         } else if self.starting.is_none() {
             // Gone, stopped from elsewhere: one started after is not this viewer's.
             self.recorder_ours = false;

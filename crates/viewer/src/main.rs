@@ -142,10 +142,13 @@ fn main() {
     // updater, which opens the new version's window as this one was asked to open.
     // Opened with the recorder running, nothing is applied on its own: the window
     // downloads the update and offers it.
-    if asked.is_some() {
-        link::wait_if_stopping();
-    }
-    let cold = asked.is_some() && automatic && !updated && link::look().is_none();
+    // A recorder on its way out after Exit is given a moment to go, so that this is still
+    // a cold start. One that takes longer (finishing a long file) is not waited for with
+    // nothing showing: the window opens, starts its recorder once that one has gone, and
+    // downloads and offers an update as it does beside a running recorder. Nothing waits
+    // where no update would be applied anyway.
+    let may_update = asked.is_some() && automatic && !updated;
+    let cold = may_update && link::wait_briefly_if_stopping() && link::look().is_none();
     let start = if shown("updating") {
         None
     } else if cold || shown("cold") {
