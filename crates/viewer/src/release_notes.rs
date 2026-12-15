@@ -12,8 +12,8 @@ use gpui::{
 
 use crate::update::{VersionKey, parse_version};
 use crate::widgets::{
-    Autoscroll, BOX_AIR_LESS, ScrollDrag, Scrollbar, autoscroll_ending, box_frame, box_title,
-    button, icon, redrawn_when_moved,
+    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, box_frame, box_title, button, icon,
+    redrawn_when_moved,
 };
 use crate::{format, theme, web};
 
@@ -487,8 +487,6 @@ impl Render for NotesBox {
                                     .id("notes-close")
                                     .flex_none()
                                     .size(px(28.))
-                                    // As far from the box's right edge as from its top.
-                                    .mr(px(-BOX_AIR_LESS))
                                     .flex()
                                     .items_center()
                                     .justify_center()
