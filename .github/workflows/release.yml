@@ -23,7 +23,17 @@ env:
   REPO_URL: ${{ github.server_url }}/${{ github.repository }}
 
 jobs:
+  # The ffmpeg Echo carries: its own workflow builds it, or hands back what it built
+  # before. It holds no key.
+  ffmpeg:
+    uses: ./.github/workflows/ffmpeg.yml
+    permissions:
+      contents: read
+    with:
+      check: false
+
   build:
+    needs: ffmpeg
     runs-on: windows-latest
     steps:
       # Not left in the checkout, where the build's own steps could read it.
@@ -66,35 +76,24 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target\release\echo-recorder.exe, target\release\echo-viewer.exe dist\
 
-      # Compress and Save audio run ffmpeg from beside the viewer. A GPL build, for the
-      # Processor encoder's libx264 and libx265, so its licence and where its source is go
-      # with it. Pinned to one file: a different one fails here.
-      - name: Fetch ffmpeg
+      # Compress and Save audio run ffmpeg from beside the viewer: FFmpeg built here with
+      # only what the viewer uses (.github/ffmpeg/build.sh). A GPL build, for the Processor
+      # encoder's libx264 and libx265, so its licence and where its source is go with it.
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg
+          path: ffmpeg
+
+      # Pinned to one file, the one .github/ffmpeg/check.ps1 passed: a different one fails
+      # here. A change to the build script means a new hash, from the ffmpeg workflow's run.
+      - name: Add ffmpeg
         shell: pwsh
         env:
-          FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.7z
-          FFMPEG_SHA256: a0c715acca3839bfd203e600a7775b83cfe3ff928a4eceb9ca54f2982365901c
+          FFMPEG_SHA256: d8b8e5f374e718f56423b94d00eb7841508ac0552c8e9893457605bb5ae4d95f
         run: |
-          Invoke-WebRequest $env:FFMPEG_URL -OutFile ffmpeg.7z
-          $hash = (Get-FileHash ffmpeg.7z -Algorithm SHA256).Hash
-          if ($hash -ne $env:FFMPEG_SHA256) { throw "ffmpeg.7z is not the pinned file: $hash" }
-          7z x ffmpeg.7z -offmpeg | Out-Null
-          $build = (Get-ChildItem ffmpeg -Directory | Select-Object -First 1).FullName
-          $encoders = & "$build\bin\ffmpeg.exe" -hide_banner -encoders
-          foreach ($needed in 'libx264', 'libx265', 'h264_nvenc', 'hevc_nvenc', 'h264_amf', 'hevc_amf', 'h264_qsv', 'hevc_qsv', 'aac') {
-            if (-not ($encoders -match " $needed ")) { throw "This ffmpeg has no $needed encoder." }
-          }
-          Copy-Item "$build\bin\ffmpeg.exe" dist\
-          Copy-Item "$build\LICENSE" dist\ffmpeg-LICENSE.txt
-          Copy-Item "$build\README.txt" dist\ffmpeg-README.txt
-          Set-Content dist\ffmpeg-SOURCE.txt @(
-            'ffmpeg.exe is FFmpeg 8.0.1, the "essentials" build by gyan.dev, under the GPL version 3'
-            '(ffmpeg-LICENSE.txt). Echo runs it as a separate program and gives it out as it was received.'
-            ''
-            'The build:      https://github.com/GyanD/codexffmpeg/releases/tag/8.0.1'
-            'FFmpeg source:  https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz'
-            'What it was built with, and from where: ffmpeg-README.txt and https://www.gyan.dev/ffmpeg/builds/'
-          )
+          $hash = (Get-FileHash ffmpeg\ffmpeg.exe -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) { throw "ffmpeg.exe is not the pinned file: $hash" }
+          Copy-Item ffmpeg\ffmpeg.exe, ffmpeg\ffmpeg-LICENSE.txt, ffmpeg\ffmpeg-SOURCE.txt dist\
 
       # Velopack's packer, the same version as the `velopack` crate in the viewer.
       - name: Install vpk

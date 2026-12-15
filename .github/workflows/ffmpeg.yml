@@ -3,6 +3,10 @@
 # through every call the viewer makes on Windows (.github/ffmpeg/check.ps1). It publishes
 # nothing: the result is the `ffmpeg` artifact of the run.
 #
+# The release workflow calls it for the file it packs, without the checks: two builds of
+# these sources are the same file, which the release holds to one SHA-256, so what it
+# packs is the very file the checks passed here.
+#
 # It holds no secret and uses no action outside GitHub's own.
 
 name: ffmpeg
@@ -13,6 +17,12 @@ on:
       - .github/ffmpeg/**
       - .github/workflows/ffmpeg.yml
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      check:
+        description: Run the built file through the viewer's calls on Windows.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -67,6 +77,8 @@ jobs:
   # On Windows Server 2022, which is Windows 10 underneath, and 2025, which is Windows 11.
   check:
     needs: build
+    # Always, but when the release workflow asks for the file alone.
+    if: ${{ format('{0}', inputs.check) != 'false' }}
     strategy:
       fail-fast: false
       matrix:
