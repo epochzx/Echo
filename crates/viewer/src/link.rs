@@ -664,10 +664,10 @@ unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
             .expect("its status note");
         let (state, game) = format::clipping(Some(&status));
         println!(
-            "top bar: {state} {} (session: {}, a game played: {:?})",
+            "top bar: {state} {} (session: {}, a game played: {})",
             game.unwrap_or_default(),
             status.session,
-            format::played(Some(&status))
+            status.game.is_some()
         );
     }
 }

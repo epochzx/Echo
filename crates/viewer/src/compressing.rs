@@ -21,11 +21,12 @@ use crate::{format, theme};
 
 /// How wide the box is: the three qualities side by side.
 const WIDTH: f32 = 560.;
+/// How wide it is while it warns that a game is open: a few lines of words.
+const WARNING_WIDTH: f32 = 420.;
 
 /// What the box tells the window.
 pub enum Event {
-    /// Compress was pressed: the clip is spoken for until `Ended`, though the work may
-    /// wait for a game to be closed first.
+    /// Compress was pressed: the clip is spoken for until `Ended`.
     Asked,
     /// The work has begun. A clip that is to be replaced must be let go of by its end.
     Began { replace: bool },
@@ -54,9 +55,10 @@ enum Guess {
 /// Where the box has got to.
 #[derive(Debug, Clone, PartialEq)]
 enum Stage {
+    /// Opened while a game is being played: says what compressing may do to it, and asks
+    /// whether to go on. Nothing is reckoned yet.
+    Warning,
     Asking,
-    /// Asked for while a game is being played: the work starts when the game is closed.
-    Waiting,
     /// At work, this far along from 0 to 1.
     Working(f32),
     Done {
@@ -79,8 +81,6 @@ pub struct Compressing {
     /// Which sounds the compressed clip is to say are muted, if not what the clip's file
     /// says: as the clip is in the player.
     muted: Option<Muted>,
-    /// The game being played, by name. The work waits for it to be closed.
-    game: Option<SharedString>,
     stage: Stage,
     stop: Stop,
     /// About what the clip would come to at each quality, in `QUALITIES`' order.
@@ -99,34 +99,26 @@ pub struct Compressing {
 impl EventEmitter<Event> for Compressing {}
 
 impl Compressing {
-    /// `chosen` is what was picked the last time, which the box opens on.
+    /// `chosen` is what was picked the last time, which the box opens on. `playing` is
+    /// whether a game is being played, which the box warns of first.
     pub fn new(
         clip: ClipFile,
         library: Library,
         chosen: (Quality, bool),
         muted: Option<Muted>,
-        game: Option<SharedString>,
+        playing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let keys = cx.focus_handle();
         window.focus(&keys, cx);
-        // Said before anything is asked, where there is nothing to do the work with.
-        let stage = if compress::program().is_some() {
-            Stage::Asking
-        } else {
-            Stage::Failed {
-                why: "Compressing needs ffmpeg.exe, beside Echo or installed on this PC.".into(),
-                wrong: true,
-            }
-        };
+        let stage = opens_on(compress::program().is_some(), playing);
         let mut asked = Self {
             clip,
             library,
             quality: chosen.0,
             replace: chosen.1,
             muted,
-            game,
             stage,
             stop: Stop::default(),
             guesses: [Guess::Unknown; 3],
@@ -153,11 +145,10 @@ impl Compressing {
     /// Reckons what each quality would bring the clip to: a sample of the clip
     /// compressed, a few seconds' work each. The quality picked goes first and alone,
     /// then the others together, each shown as it lands: samples made at once share the
-    /// graphics card's encoder and all land late together. Not while a game is being
-    /// played, which the graphics card is then left to: the box says no size to come
-    /// until the game is closed.
+    /// graphics card's encoder and all land late together. With a game being played, not
+    /// before Continue is pressed on the warning.
     fn reckon(&mut self, cx: &mut Context<Self>) {
-        if self.stage != Stage::Asking || self.game.is_some() {
+        if self.stage != Stage::Asking {
             return;
         }
         self.guesses = [Guess::Reckoning; 3];
@@ -213,15 +204,10 @@ impl Compressing {
         &self.clip.path
     }
 
-    /// Whether the clip is being written now.
+    /// Whether the clip is being written now, from Compress being pressed until it is
+    /// over. It goes on with the box closed.
     pub fn working(&self) -> bool {
         matches!(self.stage, Stage::Working(_))
-    }
-
-    /// Whether Compress has been pressed and it is not over: the clip is being written,
-    /// or waits for a game to be closed. It goes on with the box closed.
-    pub fn under_way(&self) -> bool {
-        matches!(self.stage, Stage::Waiting | Stage::Working(_))
     }
 
     /// Takes the keyboard, as the box comes up.
@@ -256,40 +242,23 @@ impl Compressing {
         }
     }
 
-    /// Says which game is being played now, or that none is. Work that waited for the
-    /// game to be closed starts.
-    pub fn played(&mut self, game: Option<SharedString>, cx: &mut Context<Self>) {
-        if game == self.game {
+    /// Continue was pressed on the warning: the box asks as it does with no game open.
+    fn go_on(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Warning {
             return;
         }
-        self.game = game;
-        if self.game.is_none() {
-            match self.stage {
-                Stage::Waiting => self.start(cx),
-                // The size to come can be reckoned now, if it was not before.
-                Stage::Asking if self.guesses == [Guess::Unknown; 3] => self.reckon(cx),
-                _ => {}
-            }
-        }
+        self.stage = Stage::Asking;
+        self.reckon(cx);
         cx.notify();
     }
 
-    /// Compress was pressed: the work starts, or waits for the game to be closed.
+    /// Compress was pressed: the work starts.
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if self.stage != Stage::Asking {
             return;
         }
         self.stop_reckoning();
         cx.emit(Event::Asked);
-        if self.game.is_some() {
-            self.stage = Stage::Waiting;
-            cx.notify();
-        } else {
-            self.start(cx);
-        }
-    }
-
-    fn start(&mut self, cx: &mut Context<Self>) {
         self.stage = Stage::Working(0.);
         // Where no sample finished before Compress was pressed, the first estimate will
         // come from the compression's own progress.
@@ -371,16 +340,6 @@ impl Compressing {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         match self.stage {
             Stage::Working(_) => self.stop.stop(),
-            // Nothing had begun: the clip is only let go of again.
-            Stage::Waiting => {
-                self.stage = Stage::Asking;
-                cx.emit(Event::Ended {
-                    let_go: false,
-                    muted: self.muted,
-                    written: None,
-                });
-                cx.emit(Event::Closed);
-            }
             _ => cx.emit(Event::Closed),
         }
     }
@@ -450,11 +409,6 @@ impl Compressing {
                         ))),
                 ),
             )
-            .when_some(self.game.clone(), |asking, game| {
-                asking.child(note(format!(
-                    "{game} is being played. Compressing starts when it is closed."
-                )))
-            })
             .child(
                 buttons()
                     .child(
@@ -468,20 +422,15 @@ impl Compressing {
             )
     }
 
-    /// The lines while the work waits for the game to be closed.
-    fn waiting(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let game = self.game.clone().unwrap_or_else(|| "the game".into());
+    /// The lines under the title while the box warns that a game is open.
+    fn warning(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("Waiting for {game} to be closed.")),
-            )
-            .child(note(
-                "Compressing now would take the processor and the graphics card from it.",
+            .child(div().text_sm().text_color(theme::muted()).child(
+                "Compression uses your GPU and CPU which may negatively affect performance \
+                 in your game. Do you still wish to continue?",
             ))
             .child(
                 buttons()
@@ -490,8 +439,8 @@ impl Compressing {
                             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                     )
                     .child(
-                        button("now", "Start now", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                        button("continue", "Continue", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.go_on(cx))),
                     ),
             )
     }
@@ -557,6 +506,19 @@ impl Compressing {
     }
 }
 
+/// What the box opens on: what is missing, with no ffmpeg to do the work; the warning,
+/// with a game being played; else the questions.
+fn opens_on(program: bool, playing: bool) -> Stage {
+    match (program, playing) {
+        (false, _) => Stage::Failed {
+            why: "Compressing needs ffmpeg.exe, beside Echo or installed on this PC.".into(),
+            wrong: true,
+        },
+        (true, true) => Stage::Warning,
+        (true, false) => Stage::Asking,
+    }
+}
+
 /// Keeps an estimate already known, or locks in the first one reckoned from the work.
 fn keep_first_guess(current: Guess, live: Option<u64>) -> Guess {
     match (current, live) {
@@ -571,9 +533,6 @@ fn after_figure(stage: &Stage, guess: Guess, now: u64) -> Option<(String, Rgba, 
     match (stage, guess) {
         (Stage::Failed { .. }, _) => None,
         (Stage::Done { is, .. }, _) => Some((format::size(*is), theme::smaller(), "Compressed")),
-        // Waiting for a game to be closed with no sample done: nothing is estimated while
-        // the game holds the graphics card.
-        (Stage::Waiting, Guess::Reckoning | Guess::Unknown) => None,
         (_, Guess::Reckoning) => Some(("...".to_owned(), theme::faint(), "Estimating")),
         (_, Guess::Unknown) => Some(("?".to_owned(), theme::faint(), "No estimate")),
         (_, Guess::About(is)) if compress::worth_it(now, is) => {
@@ -628,14 +587,6 @@ fn group(name: &'static str) -> gpui::Div {
     )
 }
 
-/// A line of small, dim words.
-fn note(words: impl Into<SharedString>) -> gpui::Div {
-    div()
-        .text_xs()
-        .text_color(theme::muted())
-        .child(words.into())
-}
-
 /// The box's buttons, at its right.
 fn buttons() -> gpui::Div {
     div().flex().justify_end().gap_2()
@@ -651,9 +602,10 @@ impl Render for Compressing {
             .to_string_lossy()
             .into_owned()
             .into();
+        let warning = self.stage == Stage::Warning;
         let lines = match self.stage.clone() {
+            Stage::Warning => self.warning(cx).into_any_element(),
             Stage::Asking => self.asking(cx).into_any_element(),
-            Stage::Waiting => self.waiting(cx).into_any_element(),
             Stage::Working(done) => self.at_work(done, cx).into_any_element(),
             Stage::Done { .. } => self.over(None, cx).into_any_element(),
             Stage::Failed { why, wrong } => {
@@ -672,6 +624,9 @@ impl Render for Compressing {
             .track_focus(&self.keys)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match (event.keystroke.key.as_str(), &this.stage) {
+                    // Enter held down on the warning does not press Compress too.
+                    ("enter", _) if event.is_held => {}
+                    ("enter", Stage::Warning) => this.go_on(cx),
                     ("enter", Stage::Asking) => this.confirm(cx),
                     // The box goes, and work under way goes on: only Cancel stops it.
                     ("escape", _) | ("enter", Stage::Done { .. } | Stage::Failed { .. }) => {
@@ -689,28 +644,34 @@ impl Render for Compressing {
                 ..theme::background()
             })
             .child(
-                box_frame(WIDTH)
+                box_frame(if warning { WARNING_WIDTH } else { WIDTH })
                     .relative()
                     // A press anywhere else in the window closes the box, and work under
                     // way goes on without it.
                     .on_mouse_down_out(
                         cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(Event::Closed)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(box_title("Compress clip"))
+                    .map(|frame| {
+                        if warning {
+                            return frame.child(box_title("A game is currently open"));
+                        }
+                        frame
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .truncate()
-                                    .child(name),
-                            ),
-                    )
-                    .child(self.sizes())
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(box_title("Compress clip"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::muted())
+                                            .truncate()
+                                            .child(name),
+                                    ),
+                            )
+                            .child(self.sizes())
+                    })
                     .child(lines)
                     // The clip's picture shows around the box, not through it.
                     .child(player::box_hole(self.under.clone())),
@@ -766,8 +727,17 @@ mod tests {
             estimated.as_ref().map(|(w, _, u)| (w.as_str(), *u)),
             Some(("60.0 MB", "Estimated"))
         );
-        // Waiting for a game to close with no sample yet still hides the estimate.
-        assert!(after_figure(&Stage::Waiting, Guess::Unknown, now).is_none());
-        assert!(after_figure(&Stage::Waiting, Guess::Reckoning, now).is_none());
+    }
+
+    #[test]
+    fn an_open_game_is_warned_of_first_unless_there_is_nothing_to_compress_with() {
+        assert_eq!(opens_on(true, true), Stage::Warning);
+        assert_eq!(opens_on(true, false), Stage::Asking);
+        for playing in [true, false] {
+            assert!(matches!(
+                opens_on(false, playing),
+                Stage::Failed { wrong: true, .. }
+            ));
+        }
     }
 }

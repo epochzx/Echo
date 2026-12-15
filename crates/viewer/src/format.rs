@@ -176,16 +176,6 @@ fn shown(status: Option<&Status>) -> Shown<'_> {
     }
 }
 
-/// The game being played, by name, when the recorder says one is: what compressing a clip
-/// waits for the end of. A game recorded with the whole display is not named.
-pub fn played(status: Option<&Status>) -> Option<&str> {
-    let status = status.filter(|status| status.game.is_some())?;
-    Some(match shown(Some(status)) {
-        Shown::Game(game) => game,
-        _ => "A game",
-    })
-}
-
 /// The session being recorded whole, as its card among the clips says it: what its file
 /// is filed under, which is the game's title or "Desktop", and the key that ends it. No
 /// key does while the record key is the clip key too. The clip key's own keys, one
@@ -431,20 +421,6 @@ mod tests {
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
         let game = status("Battlefield 6", false, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
-        // A game is being played only while the recorder names its process, and one
-        // recorded with the whole display goes unnamed.
-        assert_eq!(played(None), None);
-        assert_eq!(played(Some(&game)), None);
-        let playing = Status {
-            game: Some(7),
-            ..game.clone()
-        };
-        assert_eq!(played(Some(&playing)), Some("Battlefield 6"));
-        let whole = Status {
-            game: Some(7),
-            ..status("Desktop", true, ClipTarget::Desktop)
-        };
-        assert_eq!(played(Some(&whole)), Some("A game"));
         assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
         assert_eq!(
             art(Some(&game)),

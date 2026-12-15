@@ -519,11 +519,6 @@ impl Viewer {
         if self.switching && format::switchable(status).is_empty() {
             self.switch_list(false, cx);
         }
-        // A clip waiting to be compressed until the game is closed hears that it has been.
-        if let Some(compressing) = self.compressing.clone() {
-            let played = self.played();
-            compressing.update(cx, |compressing, cx| compressing.played(played, cx));
-        }
         if refresh && self.page == Page::Clips {
             self.gallery.update(cx, |gallery, cx| gallery.look(cx));
         }
@@ -732,7 +727,7 @@ impl Viewer {
         // reading.
         let spoken_for = self.compressing.as_ref().is_some_and(|compressing| {
             let compressing = compressing.read(cx);
-            compressing.under_way() && compressing.clip() == clip.path
+            compressing.working() && compressing.clip() == clip.path
         }) || self.cropping.iter().any(|(held, _)| *held == clip.path);
         if spoken_for {
             return;
@@ -741,7 +736,7 @@ impl Viewer {
         let elsewhere = self
             .compressing
             .as_ref()
-            .is_some_and(|compressing| compressing.read(cx).under_way());
+            .is_some_and(|compressing| compressing.read(cx).working());
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
         // The card's picture stands where the clip will show until the clip does.
         let poster = self.gallery.read(cx).picture_of(&clip.path, cx);
@@ -809,9 +804,10 @@ impl Viewer {
             return;
         }
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
-        let (chosen, played) = (self.chosen, self.played());
+        let chosen = self.chosen;
+        let playing = self.status().is_some_and(|status| status.game.is_some());
         let compressing =
-            cx.new(|cx| Compressing::new(clip, library, chosen, muted, played, window, cx));
+            cx.new(|cx| Compressing::new(clip, library, chosen, muted, playing, window, cx));
         self._compressing = Some(cx.subscribe_in(
             &compressing,
             window,
@@ -881,7 +877,7 @@ impl Viewer {
                     this.chosen = compressing.read(cx).chosen();
                     this.boxed = false;
                     // Work under way goes on without its box.
-                    if !compressing.read(cx).under_way() {
+                    if !compressing.read(cx).working() {
                         this.compressing_over();
                     }
                     this.cover(cx);
@@ -1073,11 +1069,6 @@ impl Viewer {
     /// What the recorder says about itself, if one is running and has said.
     fn status(&self) -> Option<&Status> {
         self.recorder.as_ref().and_then(Option::as_ref)
-    }
-
-    /// The game being played, by name, if the recorder says one is.
-    fn played(&self) -> Option<SharedString> {
-        format::played(self.status()).map(|game| game.to_owned().into())
     }
 
     /// Keeps the picture of a clip being played out of the way of what the window shows
