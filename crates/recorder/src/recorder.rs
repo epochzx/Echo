@@ -1087,6 +1087,43 @@ mod tests {
         }
     }
 
+    /// The whole of what Windows 10 records with, on any Windows: the display found and
+    /// sized, duplicated, converted with its cursor and encoded.
+    #[test]
+    #[ignore = "records the main display, without sound, into memory for 3 s, through Desktop \
+                Duplication: set ECHO_DESKTOP_DUPLICATION"]
+    fn the_display_is_recorded_through_desktop_duplication() {
+        assert!(
+            uses_desktop_duplication(),
+            "set ECHO_DESKTOP_DUPLICATION to run this on Windows 11"
+        );
+        start_media_foundation();
+        let capture = Capture {
+            target: ClipTarget::Desktop,
+            ..Capture::default()
+        };
+        let audio = Audio {
+            pc: PcAudio::Off,
+            mic: false,
+            ..Audio::default()
+        };
+        let mut recorder =
+            Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
+        println!("{}", recorder.describe());
+        std::thread::sleep(Duration::from_secs(3));
+        let stalled = recorder.stalled();
+        let (encoded, failed) = (
+            recorder.stats().encoded.load(Ordering::Relaxed),
+            recorder.stats().failed.load(Ordering::Relaxed),
+        );
+        recorder.stop();
+        println!("{encoded} frames encoded, {failed} failed");
+        assert!(!stalled, "the display's capture ended");
+        // A still screen is a repeat every few slots, so far fewer than its frame rate.
+        assert!(encoded > 20, "only {encoded} frames in 3 s");
+        assert_eq!(failed, 0);
+    }
+
     #[test]
     #[ignore = "records the main display, without sound, into memory ten times over"]
     fn a_stopped_recording_gives_its_memory_back() {
