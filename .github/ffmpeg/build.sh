@@ -133,6 +133,9 @@ make -C "$work/nvenc" PREFIX="$prefix" install
     -DBUILD_EXPERIMENTAL=OFF
 make -C "$work/vpl-build" -j"$jobs"
 make -C "$work/vpl-build" install
+# It is C++, which its own description leaves out for mingw: ffmpeg, linked as C, must be
+# told of the C++ library.
+sed -i 's/^Libs: .*/& -lstdc++ -lwinpthread/' "$prefix/lib/pkgconfig/vpl.pc"
 
 # ffmpeg looks for `AMF/core/Version.h`.
 mkdir -p "$work/amf"
