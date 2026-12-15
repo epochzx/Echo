@@ -223,7 +223,7 @@ fn finish_download(
                 // Where the window was dragged meanwhile is where the new version's opens.
                 cx.update(|cx| {
                     place::keep_all(cx);
-                    cx.quit()
+                    update::end()
                 });
                 return;
             }
@@ -258,7 +258,7 @@ fn finish_install(
             // Where the window was dragged meanwhile is where the new version's opens.
             cx.update(|cx| {
                 place::keep_all(cx);
-                cx.quit()
+                update::end()
             });
             return;
         }

@@ -427,7 +427,7 @@ impl Viewer {
                 // The new viewer the updater opens comes up where this one was.
                 cx.update(|cx| {
                     crate::place::keep_all(cx);
-                    cx.quit()
+                    update::end()
                 });
                 return;
             }

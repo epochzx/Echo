@@ -375,6 +375,15 @@ fn wait_while_named(event: &str, patience: Duration) -> bool {
     true
 }
 
+/// Lets the next program that asks put its window in front. A process may do that only
+/// while it has the window in front or has just been opened by the user, and one about to
+/// end hands the right on to whatever opens in its place.
+pub fn hand_on_the_front() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
 /// Asks the running recorder to stop and waits until it has. True when none is running.
 /// A recorder [`restart`] started that is still waiting to take over is called off first.
 pub fn stop_and_wait() -> bool {

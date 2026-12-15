@@ -537,7 +537,8 @@ pub fn may_apply_asked(recorder: Option<Option<&Status>>) -> bool {
 /// ([`may_apply_asked`]), otherwise only with the recorder idle ([`may_apply`]). The
 /// recorder is stopped first, since the updater replaces the folder it runs from; once the
 /// viewer has ended, the updater swaps the files in and starts the new viewer with `again`
-/// and [`UPDATED`]. On `Ok` the caller ends the viewer at once.
+/// and [`UPDATED`]. On `Ok` the caller ends the viewer at once with [`end`], and the
+/// viewer is ended after [`END_PATIENCE`] if the caller has not.
 pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     let manager = manager().ok_or("this copy of Echo was not installed")?;
     let waiting = manager
@@ -556,7 +557,34 @@ pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     }
     manager
         .wait_exit_then_apply_updates(&waiting, true, true, started_with(again))
-        .map_err(|e| format!("the update could not be started: {e}"))
+        .map_err(|e| format!("the update could not be started: {e}"))?;
+    end_within(END_PATIENCE, end);
+    Ok(())
+}
+
+/// How long the viewer may go on once the updater has been started. The updater waits
+/// 60 s for the viewer to be gone, with the window still saying "Installing", then kills
+/// it: a viewer whose window's thread has not ended it by now is ended from here. Long
+/// enough for the window's place to be kept first.
+const END_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Ends the viewer, for the updater that waits for it to be gone. The process itself, not
+/// the window's message loop, which a viewer has outlived by the updater's whole wait.
+/// Nothing the viewer holds needs putting away: its files are written as they change.
+pub fn end() {
+    // The updater opens the new viewer, not the user: the right to put a window in front
+    // goes with it.
+    link::hand_on_the_front();
+    std::process::exit(0)
+}
+
+/// Calls `end` once `limit` has passed, on a thread of its own, whatever the rest of the
+/// viewer is doing.
+fn end_within(limit: Duration, end: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        end();
+    })
 }
 
 /// What the updater starts the new viewer with.
@@ -617,6 +645,23 @@ mod tests {
     fn the_new_viewer_is_told_it_was_updated() {
         assert_eq!(started_with(&[]), [UPDATED]);
         assert_eq!(started_with(&["settings"]), ["settings", UPDATED]);
+    }
+
+    /// A viewer that has started the updater is ended when its time is up, from a thread
+    /// that waits on nothing else of the viewer's.
+    #[test]
+    fn a_viewer_that_started_the_updater_is_ended_when_its_time_is_up() {
+        let (said, heard) = mpsc::channel();
+        let began = Instant::now();
+        end_within(SHORT, move || {
+            let _ = said.send(began.elapsed());
+        });
+        let after = heard
+            .recv_timeout(LONG)
+            .expect("the viewer was never ended");
+        assert!(after >= SHORT);
+        // Well inside the updater's own 60 s wait.
+        assert!(END_PATIENCE < Duration::from_secs(10));
     }
 
     /// A package's limit covers its whole transfer, so it leaves the whole app room on a
