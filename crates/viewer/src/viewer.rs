@@ -1185,7 +1185,9 @@ impl Viewer {
                 div()
                     .relative()
                     .h_full()
-                    .pl_4()
+                    // As far from the window's edge as the words end from the line
+                    // after them, which is this box's right side and the next's left.
+                    .pl_5()
                     .pr_3()
                     .flex()
                     .flex_none()
