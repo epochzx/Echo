@@ -30,6 +30,8 @@ const WIDTH: f32 = 460.;
 const SHARE: f32 = 0.6;
 /// Windows' cross.
 const CLOSE: &str = "\u{e8bb}";
+/// The heading of the box that holds every release's notes.
+const EVERY: &str = "Release notes";
 
 /// A release with notes.
 #[derive(Debug, Clone, PartialEq)]
@@ -373,7 +375,7 @@ impl EventEmitter<Closed> for NotesBox {}
 impl NotesBox {
     /// Every release's notes, fetched as the box opens.
     pub fn every(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut every = Self::holding("Release notes".into(), Holds::Loading, window, cx);
+        let mut every = Self::holding(EVERY.into(), Holds::Loading, window, cx);
         every.fetch(cx);
         every
     }
@@ -399,6 +401,12 @@ impl NotesBox {
             keys,
             _fetching: Task::ready(()),
         }
+    }
+
+    /// Turns the box into the one of every release's notes, where it is.
+    fn show_every(&mut self, cx: &mut Context<Self>) {
+        self.heading = EVERY.into();
+        self.fetch(cx);
     }
 
     fn fetch(&mut self, cx: &mut Context<Self>) {
@@ -454,6 +462,19 @@ impl Render for NotesBox {
                 )
                 .into_any_element(),
         };
+        // Under one release's notes, a link that turns the box into every release's.
+        let foot = matches!(self.holds, Holds::One(_)).then(|| {
+            div().flex().justify_end().child(
+                div()
+                    .id("notes-every")
+                    .text_xs()
+                    .text_color(theme::faint())
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_every(cx)))
+                    .child("Full release notes"),
+            )
+        });
         // Everything under the box is dimmed and out of the mouse's reach.
         div()
             .id("notes-box")
@@ -500,7 +521,8 @@ impl Render for NotesBox {
                                     .child(icon(CLOSE).text_size(px(11.))),
                             ),
                     )
-                    .child(held),
+                    .child(held)
+                    .children(foot),
             )
     }
 }
