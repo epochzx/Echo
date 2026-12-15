@@ -1,25 +1,15 @@
-//! What's new: the notes of the release Echo was just updated to, in a box over the window
-//! the first time it opens after the update, and once only. Which version's notes were last
-//! seen is kept in a file of the viewer's own.
+//! When What's new is due: the notes of the release Echo was just updated to, shown the
+//! first time the window opens after the update, and once only (`release_notes.rs` has the
+//! box). Which version's notes were last seen is kept in a file of the viewer's own.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use echo_core::config::Config;
-use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
-    SharedString, Window, div, prelude::*, px,
-};
 
-use crate::release_notes::{self, NotesList, Release};
-use crate::theme;
+use crate::release_notes::{self, Release};
 use crate::update::{self, VersionKey, parse_version};
-use crate::widgets::icon;
 
-/// How wide the box is.
-const WIDTH: f32 = 460.;
-/// Windows' cross.
-const CLOSE: &str = "\u{e8bb}";
 /// Written for a copy that was updated and has no word of which notes were seen: older
 /// than any release.
 const NONE_SEEN: &str = "0.0.0";
@@ -96,97 +86,6 @@ pub fn fetch_due() -> Option<Release> {
 pub fn mark_seen() {
     if let Err(e) = write(&file(), env!("CARGO_PKG_VERSION")) {
         eprintln!("what's new could not be marked as seen: {e}");
-    }
-}
-
-/// The box is to go.
-pub struct Closed;
-
-pub struct WhatsNew {
-    heading: SharedString,
-    notes: Entity<NotesList>,
-    keys: FocusHandle,
-}
-
-impl EventEmitter<Closed> for WhatsNew {}
-
-impl WhatsNew {
-    pub fn new(release: Release, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let keys = cx.focus_handle();
-        window.focus(&keys, cx);
-        Self {
-            heading: format!("What's new in {}", release_notes::named(release.version)).into(),
-            notes: cx.new(|_| NotesList::new(vec![release], true)),
-            keys,
-        }
-    }
-}
-
-impl Render for WhatsNew {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Everything under the box is dimmed and out of the mouse's reach.
-        div()
-            .id("whats-new")
-            .occlude()
-            .track_focus(&self.keys)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.emit(Closed);
-                }
-            }))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(Rgba {
-                a: 0.6,
-                ..theme::background()
-            })
-            .child(
-                div()
-                    .w(px(WIDTH))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::panel())
-                    .shadow_lg()
-                    // A press anywhere else in the window closes the box.
-                    .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(Closed)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.heading.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("whats-new-close")
-                                    .flex_none()
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .text_color(theme::muted())
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(theme::hover()).text_color(theme::text())
-                                    })
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed)))
-                                    .child(icon(CLOSE).text_size(px(11.))),
-                            ),
-                    )
-                    .child(self.notes.clone()),
-            )
     }
 }
 

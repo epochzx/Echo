@@ -318,7 +318,7 @@ impl Updates {
     }
 }
 
-/// Release notes pressed, at the page's foot: the viewer shows them in the page's place.
+/// Release notes pressed, at the page's foot: the viewer shows them in a box over it.
 pub struct ReadNotes;
 
 impl EventEmitter<ReadNotes> for Settings {}

@@ -1,18 +1,18 @@
-//! The notes of Echo's releases, as GitHub has them: fetching and reading them, the list
-//! that draws them, and the page the settings open, which holds every release's. The box
-//! shown once after an update (`whats_new.rs`) draws the one release's with the same list.
+//! The notes of Echo's releases, as GitHub has them: fetching and reading them, and the box
+//! over the window that shows them. Opened from the settings it holds every release's; once
+//! after an update (`whats_new.rs`), that release's alone.
 
 use std::time::Instant;
 
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ScrollHandle, SharedString, Task, Window, div, point,
+    MouseDownEvent, MouseMoveEvent, Rgba, ScrollHandle, SharedString, Task, Window, div, point,
     prelude::*, px,
 };
 
 use crate::update::{VersionKey, parse_version};
 use crate::widgets::{
-    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, icon_by_words, redrawn_when_moved,
+    Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, icon, redrawn_when_moved,
 };
 use crate::{format, theme, web};
 
@@ -22,10 +22,13 @@ const RELEASES: &str = "https://api.github.com/repos/epochzx/Echo/releases?per_p
 /// The most taken of its answer: a release is about 8 KB of it.
 const MOST: usize = 8 * 1024 * 1024;
 
-/// How wide the page's notes are at the most, as the settings are.
-const PAGE_WIDTH: f32 = 820.;
-/// Windows' arrow back.
-const BACK: &str = "\u{e72b}";
+/// How wide the box is.
+const WIDTH: f32 = 460.;
+/// How much of the window's height the notes in it take: every release's always, one
+/// release's at the most.
+const SHARE: f32 = 0.6;
+/// Windows' cross.
+const CLOSE: &str = "\u{e8bb}";
 
 /// A release with notes.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,11 +149,11 @@ pub fn made_up() -> Vec<Release> {
 }
 
 /// Releases' notes, one under another, scrolling where they do not fit.
-pub struct NotesList {
+struct NotesList {
     releases: Vec<Release>,
-    /// In the box: one release, named by the box itself, as tall as its notes up to a
-    /// part of the window. Otherwise it fills what it is in, with a card a release.
-    boxed: bool,
+    /// Every release, each under its version, filling what it is in. Otherwise the one
+    /// release the box's heading names, as tall as its notes up to [`SHARE`].
+    every: bool,
     scroll: ScrollHandle,
     /// The scrollbar's handle being dragged.
     drag: Option<ScrollDrag>,
@@ -159,10 +162,10 @@ pub struct NotesList {
 }
 
 impl NotesList {
-    pub fn new(releases: Vec<Release>, boxed: bool) -> Self {
+    fn new(releases: Vec<Release>, every: bool) -> Self {
         Self {
             releases,
-            boxed,
+            every,
             scroll: ScrollHandle::new(),
             drag: None,
             autoscroll: None,
@@ -223,12 +226,12 @@ impl Render for NotesList {
         });
         let bar = self.scrollbar();
         let moved = redrawn_when_moved(&self.scroll);
-        let boxed = self.boxed;
-        let most = window.viewport_size().height * BOX_SHARE;
+        let every = self.every;
+        let most = window.viewport_size().height * SHARE;
         div()
             .relative()
             .w_full()
-            .when(!boxed, |list| list.h_full())
+            .when(every, |list| list.h_full())
             .on_mouse_move(cx.listener(|this, event, _, cx| this.drag_scrollbar(event, cx)))
             .on_mouse_up(
                 MouseButton::Left,
@@ -240,10 +243,10 @@ impl Render for NotesList {
                     .id("release-notes")
                     .w_full()
                     .map(|page| {
-                        if boxed {
-                            page.max_h(most)
-                        } else {
+                        if every {
                             page.h_full()
+                        } else {
+                            page.max_h(most)
                         }
                     })
                     .overflow_y_scroll()
@@ -260,15 +263,15 @@ impl Render for NotesList {
                             }
                         }),
                     )
-                    .children(self.releases.iter().map(|release| {
-                        if boxed {
-                            // Clear of the bar, which lies over the right edge.
-                            notes(&release.lines).pr_4()
+                    .children(self.releases.iter().enumerate().map(|(place, release)| {
+                        let notes = if every {
+                            under_its_version(release, place == 0)
                         } else {
-                            card(release)
-                        }
-                    }))
-                    .when(!boxed, |page| page.child(div().h_6())),
+                            notes(&release.lines)
+                        };
+                        // Clear of the bar, which lies over the right edge.
+                        div().pr_5().child(notes)
+                    })),
             )
             // After the scrolling box, so it is laid out by the time this looks.
             .child(moved)
@@ -287,46 +290,35 @@ impl Render for NotesList {
     }
 }
 
-/// How much of the window's height the notes in the box take at the most.
-const BOX_SHARE: f32 = 0.6;
-
-/// A release on the page: its version, its day and its notes.
-fn card(release: &Release) -> gpui::Div {
+/// A release among the others: its version, its day and its notes, under a line that sets
+/// it off from the one before it.
+fn under_its_version(release: &Release, first: bool) -> gpui::Div {
     div()
-        .mx_auto()
-        .w_full()
-        .max_w(px(PAGE_WIDTH))
-        .px_6()
-        .pt_4()
+        .pb_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .when(!first, |release| {
+            release.pt_4().border_t_1().border_color(theme::border())
+        })
         .child(
             div()
-                .p_4()
                 .flex()
-                .flex_col()
-                .gap_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme::border())
-                .bg(theme::panel())
+                .items_center()
+                .justify_between()
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(named(release.version)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .child(release.day.clone()),
-                        ),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(named(release.version)),
                 )
-                .child(notes(&release.lines)),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::muted())
+                        .child(release.day.clone()),
+                ),
         )
+        .child(notes(&release.lines))
 }
 
 /// A release's notes, a line under another.
@@ -356,50 +348,60 @@ fn notes(lines: &[Line]) -> gpui::Div {
         }))
 }
 
-/// Back pressed, or Escape: the settings are to show again.
-pub struct Back;
+/// The box is to go.
+pub struct Closed;
 
-/// The page of every release's notes, in the settings' place.
-pub struct NotesPage {
-    /// The notes, once fetched. They stay while they are fetched again.
-    list: Option<Entity<NotesList>>,
-    /// Why there are none.
-    problem: Option<SharedString>,
+/// What the box holds.
+enum Holds {
+    Loading,
+    Failed(SharedString),
+    Every(Entity<NotesList>),
+    One(Entity<NotesList>),
+}
+
+/// The box over the window that shows notes.
+pub struct NotesBox {
+    heading: SharedString,
+    holds: Holds,
     keys: FocusHandle,
     _fetching: Task<()>,
 }
 
-impl EventEmitter<Back> for NotesPage {}
+impl EventEmitter<Closed> for NotesBox {}
 
-impl NotesPage {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+impl NotesBox {
+    /// Every release's notes, fetched as the box opens.
+    pub fn every(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut every = Self::holding("Release notes".into(), Holds::Loading, window, cx);
+        every.fetch(cx);
+        every
+    }
+
+    /// What's new: the notes of the release Echo was updated to.
+    pub fn whats_new(release: Release, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let heading = format!("What's new in {}", named(release.version)).into();
+        let list = cx.new(|_| NotesList::new(vec![release], false));
+        Self::holding(heading, Holds::One(list), window, cx)
+    }
+
+    fn holding(
+        heading: SharedString,
+        holds: Holds,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let keys = cx.focus_handle();
+        window.focus(&keys, cx);
         Self {
-            list: None,
-            problem: None,
-            keys: cx.focus_handle(),
+            heading,
+            holds,
+            keys,
             _fetching: Task::ready(()),
         }
     }
 
-    /// The page is about to be shown: at its top, with the keyboard, and fetched again, as
-    /// there may be a release newer than when it last was.
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.take_keys(window, cx);
-        if let Some(list) = &self.list {
-            list.update(cx, |list, _| {
-                list.scroll.set_offset(point(px(0.), px(0.)));
-            });
-        }
-        self.fetch(cx);
-    }
-
-    /// Takes the keyboard, for Escape.
-    pub fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.keys, cx);
-    }
-
     fn fetch(&mut self, cx: &mut Context<Self>) {
-        self.problem = None;
+        self.holds = Holds::Loading;
         cx.notify();
         let looked_at = std::env::var_os("ECHO_SHOW").is_some();
         self._fetching = cx.spawn(async move |this, cx| {
@@ -407,29 +409,22 @@ impl NotesPage {
                 .background_spawn(async move { if looked_at { Ok(made_up()) } else { fetch() } })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match (fetched, &this.list) {
-                    (Ok(releases), Some(list)) => list.update(cx, |list, cx| {
-                        list.releases = releases;
-                        cx.notify();
-                    }),
-                    (Ok(releases), None) => {
-                        this.list = Some(cx.new(|_| NotesList::new(releases, false)));
+                this.holds = match fetched {
+                    Ok(releases) => Holds::Every(cx.new(|_| NotesList::new(releases, true))),
+                    Err(e) => {
+                        Holds::Failed(format!("The release notes could not be loaded: {e}").into())
                     }
-                    // The notes fetched before are still right.
-                    (Err(_), Some(_)) => {}
-                    (Err(e), None) => {
-                        this.problem =
-                            Some(format!("The release notes could not be loaded: {e}").into());
-                    }
-                }
+                };
                 cx.notify();
             });
         });
     }
 }
 
-impl Render for NotesPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for NotesBox {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // As tall before the notes come as with them, so the box does not jump.
+        let tall = div().h(window.viewport_size().height * SHARE);
         let middle = || {
             div()
                 .size_full()
@@ -441,62 +436,86 @@ impl Render for NotesPage {
                 .text_sm()
                 .text_color(theme::muted())
         };
-        let notes = match (&self.list, &self.problem) {
-            (Some(list), _) => list.clone().into_any_element(),
-            (None, Some(problem)) => middle()
-                .child(problem.clone())
+        let held = match &self.holds {
+            Holds::One(list) => list.clone().into_any_element(),
+            Holds::Every(list) => tall.child(list.clone()).into_any_element(),
+            Holds::Loading => tall
+                .child(middle().child("Loading\u{2026}"))
+                .into_any_element(),
+            Holds::Failed(why) => tall
                 .child(
-                    button("notes-again", "Try again", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
+                    middle()
+                        .child(div().text_center().child(why.clone()))
+                        .child(
+                            button("notes-again", "Try again", false)
+                                .on_click(cx.listener(|this, _, _, cx| this.fetch(cx))),
+                        ),
                 )
                 .into_any_element(),
-            (None, None) => middle().child("Loading\u{2026}").into_any_element(),
         };
+        // Everything under the box is dimmed and out of the mouse's reach.
         div()
-            .id("notes-page")
+            .id("notes-box")
+            .occlude()
             .track_focus(&self.keys)
             .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
-                    cx.emit(Back);
+                    cx.emit(Closed);
                 }
             }))
             .size_full()
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(Rgba {
+                a: 0.6,
+                ..theme::background()
+            })
             .child(
                 div()
-                    .flex_none()
-                    .mx_auto()
-                    .w_full()
-                    .max_w(px(PAGE_WIDTH))
-                    .px_6()
-                    .pt_4()
+                    .w(px(WIDTH))
+                    .p_5()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .shadow_lg()
+                    // A press anywhere else in the window closes the box.
+                    .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(Closed)))
                     .child(
                         div()
-                            .id("notes-back")
-                            .size(px(30.))
                             .flex()
-                            .flex_none()
                             .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .text_color(theme::muted())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
-                            .child(icon_by_words(BACK).text_size(px(14.))),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.heading.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("notes-close")
+                                    .flex_none()
+                                    .size(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .text_color(theme::muted())
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(theme::hover()).text_color(theme::text())
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Closed)))
+                                    .child(icon(CLOSE).text_size(px(11.))),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Release notes"),
-                    ),
+                    .child(held),
             )
-            .child(div().flex_1().min_h_0().child(notes))
     }
 }
 
