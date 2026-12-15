@@ -711,11 +711,21 @@ impl Gallery {
         self.compressing.as_deref() == Some(clip) || self.cropping.iter().any(|held| held == clip)
     }
 
-    /// Lets go of the pictures decoded for the cards while something else takes the
-    /// gallery's place: GPUI would otherwise keep them, on the GPU too, for the gallery's
-    /// return. Those on screen are read from their files again when it is back.
+    /// Lets go of the GPU's copies of the cards' pictures while the player takes the
+    /// gallery's place: GPUI would otherwise keep them there for the gallery's return.
+    /// The pictures themselves are kept, so the cards show them again the moment the
+    /// gallery is back, with no file read and no card left empty meanwhile.
     pub fn let_go_of_pictures(&mut self, cx: &mut Context<Self>) {
-        self.cache.update(cx, |cache, cx| cache.clear(cx));
+        self.cache.update(cx, |cache, cx| cache.rest(cx));
+    }
+
+    /// The picture a clip's card shows, if it has been read: what the player draws
+    /// where the clip will show, until the clip does.
+    pub fn picture_of(&self, clip: &Path, cx: &App) -> Option<Arc<RenderImage>> {
+        let Some(Picture::Ready(picture)) = self.pictures.get(clip) else {
+            return None;
+        };
+        self.cache.read(cx).read(picture)
     }
 
     /// Drops what is remembered of a clip whose file was written again under the same
@@ -2338,15 +2348,20 @@ impl PictureCache {
         ImageSource::Resource(resource).remove_asset(cx);
     }
 
-    /// Lets go of every picture, here and on the GPU. Each is read from its file again
-    /// the next time it is shown.
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        self.order.clear();
-        for (_, picture) in self.pictures.drain() {
+    /// Lets go of every picture's copy on the GPU and keeps the pictures: each is drawn
+    /// again from memory the next time it is shown, which puts it back on the GPU.
+    fn rest(&self, cx: &mut Context<Self>) {
+        for picture in self.pictures.values() {
             if let Some(Ok(image)) = picture.get() {
                 cx.drop_image(image, None);
             }
         }
+    }
+
+    /// The picture read from the file at `picture`, if it is kept here and read.
+    fn read(&self, picture: &Path) -> Option<Arc<RenderImage>> {
+        let key = hash(&Resource::Path(picture.into()));
+        self.pictures.get(&key)?.get()?.ok()
     }
 }
 

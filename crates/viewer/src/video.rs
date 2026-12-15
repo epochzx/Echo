@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
     IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_MEDIA_ENGINE_CALLBACK,
-    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDDATA,
     MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_PAUSE,
     MF_MEDIA_ENGINE_EVENT_PLAYING, MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE,
     MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_REAL_TIME_MODE, MF_VERSION, MFCreateAttributes,
@@ -28,7 +29,7 @@ use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassW, SW_HIDE,
     SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
 };
 use windows::core::{BSTR, Interface, Result, implement, w};
 
@@ -39,8 +40,11 @@ use crate::sharing;
 pub enum Happened {
     /// The clip's length and size are known.
     Loaded,
-    /// The first picture is ready to show.
+    /// The clip can be played from its start.
     Ready,
+    /// The engine has the clip's first picture ready to paint: from here its window
+    /// shows the clip, and is shown.
+    FirstFrame,
     Playing,
     Paused,
     /// Play reached the end of the clip.
@@ -78,6 +82,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
         let happened = [
             (MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, Happened::Loaded),
             (MF_MEDIA_ENGINE_EVENT_LOADEDDATA, Happened::Ready),
+            (MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, Happened::FirstFrame),
             (MF_MEDIA_ENGINE_EVENT_PLAYING, Happened::Playing),
             (MF_MEDIA_ENGINE_EVENT_PAUSE, Happened::Paused),
             (MF_MEDIA_ENGINE_EVENT_ENDED, Happened::Ended),
@@ -96,7 +101,8 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 impl Video {
     /// Opens `clip`, paused at its start, in a window inside `parent`. What happens to it
-    /// from then on is sent to `events`. The window has no size until it is placed.
+    /// from then on is sent to `events`. The window has no size until it is placed, and
+    /// is not on the parent until it is shown (`show`).
     /// `volume` is how loud it plays, from 0 to 1.
     pub fn open(
         parent: HWND,
@@ -189,6 +195,15 @@ impl Video {
             if self.hole.get().is_some() {
                 self.shape();
             }
+        }
+    }
+
+    /// Has the engine paint the picture again where it is, as after a move: a clip
+    /// standing still is painted once, and that may have been before its window showed.
+    pub fn paint_again(&self) {
+        let (_, _, width, height) = self.placed.get();
+        if width > 0 && height > 0 {
+            let _ = self.update_stream();
         }
     }
 
@@ -454,8 +469,10 @@ fn rounded(hole: (i32, i32, i32, i32), corner: i32) -> Vec<(i32, i32, i32, i32)>
     rows
 }
 
-/// The window the engine paints in, inside `parent`, with no size yet. It paints nothing
-/// of its own: the viewer draws the black around and under it.
+/// The window the engine paints in, inside `parent`, with no size yet and not shown: it
+/// has nothing of the clip to show until the engine has the first picture
+/// (`Happened::FirstFrame`). It paints nothing of its own: the viewer draws what is
+/// around and under it.
 unsafe fn picture_window(parent: HWND) -> Result<HWND> {
     unsafe extern "system" fn handle(
         window: HWND,
@@ -484,7 +501,7 @@ unsafe fn picture_window(parent: HWND) -> Result<HWND> {
             WINDOW_EX_STYLE::default(),
             class,
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_CLIPSIBLINGS,
             0,
             0,
             0,
@@ -515,6 +532,62 @@ mod tests {
             rounded((0, 1032, 1920, 1080), 0),
             vec![(0, 1032, 1920, 1080)]
         );
+    }
+
+    /// How long a clip takes to open, and where the time goes: what the player reads of
+    /// its file, the engine being made, the engine saying the clip is loaded and then
+    /// that its first picture is ready, which is what the player waits for before it
+    /// shows the picture's window, and the engine being closed. Six times over, the
+    /// first three played as soon as they are ready, as the player plays a clip, and the
+    /// rest left standing still, as a clip opened again after a save is. Nothing shows,
+    /// plays or is heard: `ECHO_TEST_CLIP=<silent pattern> cargo test -p echo-viewer
+    /// how_long_opening_takes -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ECHO_TEST_CLIP, a silent test pattern"]
+    fn how_long_opening_takes() {
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        for round in 0..6 {
+            let played = round < 3;
+            let since = Instant::now();
+            let _ = echo_core::mp4::about(&clip);
+            let _ = echo_core::mp4::streams(&clip);
+            let _ = echo_core::mp4::bookmarks(&clip);
+            let read = since.elapsed();
+            let (events, mut happened) = mpsc::unbounded();
+            let since = Instant::now();
+            let video = Video::open(HWND_MESSAGE, &clip, true, 0., events).unwrap();
+            let made = since.elapsed();
+            let (mut loaded, mut ready, mut first) = (None, None, None);
+            while first.is_none() && since.elapsed() < Duration::from_secs(10) {
+                match happened.try_recv() {
+                    Ok(Happened::Loaded) => loaded = Some(since.elapsed()),
+                    Ok(Happened::Ready) => {
+                        ready = Some(since.elapsed());
+                        if played {
+                            video.play();
+                        }
+                    }
+                    Ok(Happened::FirstFrame) => first = Some(since.elapsed()),
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            let closing = Instant::now();
+            video.close();
+            let closed = closing.elapsed();
+            println!(
+                "{}: its file read in {read:.1?}, the engine made in {made:.1?}, loaded \
+                 at {loaded:.0?}, ready at {ready:.0?}, its first picture at {first:.0?}, \
+                 closed in {closed:.1?}",
+                if played { "played" } else { "standing still" },
+            );
+            // The player shows the picture when it hears of the first one.
+            assert!(first.is_some(), "no first picture was reported");
+            assert!(ready <= first, "{ready:?} {first:?}");
+        }
     }
 
     /// The clip named by `ECHO_TEST_CLIP`, open at `volume` with no window on screen, and

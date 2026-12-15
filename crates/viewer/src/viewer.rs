@@ -743,11 +743,14 @@ impl Viewer {
             .as_ref()
             .is_some_and(|compressing| compressing.read(cx).under_way());
         let library = Library::new(&self.settings.read(cx).saved().library_dir);
-        // The gallery is not drawn under the player, and its pictures would be held for it.
+        // The card's picture stands where the clip will show until the clip does.
+        let poster = self.gallery.read(cx).picture_of(&clip.path, cx);
+        // The gallery is not drawn under the player, and the GPU would hold its pictures
+        // for it.
         self.gallery
             .update(cx, |gallery, cx| gallery.let_go_of_pictures(cx));
         let player = cx.new(|cx| {
-            let mut player = Player::new(clip, library, window, cx);
+            let mut player = Player::new(clip, library, poster, window, cx);
             player.compressing_elsewhere(elsewhere, cx);
             player
         });

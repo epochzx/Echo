@@ -156,6 +156,11 @@ const WRITE_WAIT: Duration = Duration::from_millis(50);
 /// picture of it finishes that one first.
 const FREE_TRIES: u32 = 10;
 const FREE_WAIT: Duration = Duration::from_millis(100);
+/// How long after the engine says a clip is ready its picture is shown, should the
+/// engine never say its first picture is: that came 25 to 30 ms after on a 1440p clip.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
+/// How long the card's picture stays drawn under the engine's once that is on the window.
+const POSTER_STAYS: Duration = Duration::from_millis(100);
 /// How long until a clip another program is reading is tried again, to write what was
 /// muted in it here.
 const HELD_WAIT: Duration = Duration::from_secs(1);
@@ -339,6 +344,20 @@ pub struct Player {
     deleting: bool,
     /// The picture is off the window, for something of the window's own to show there.
     covered: bool,
+    /// The engine has the clip's first picture. Its window is kept off this one until
+    /// then: it has nothing of the clip to show.
+    first_frame: bool,
+    /// The clip's picture as its card showed it, drawn where the clip will show until
+    /// the engine's own is there, so that opening a clip is never a black space. The
+    /// gallery's own picture: never dropped from GPUI here.
+    poster: Option<Arc<RenderImage>>,
+    /// How long the clip's file says it is, in seconds: what the time reads until the
+    /// engine has read the clip. Nothing in a file that does not say.
+    said_length: f64,
+    /// Shows the picture if the engine never says its first one is ready.
+    _first_frame: Task<()>,
+    /// Stops drawing the card's picture once the engine's is over it.
+    _poster: Task<()>,
     /// The clip's menu is open, and shows through a hole cut in the picture.
     menu: bool,
     /// Where the button that opens the menu is on the window.
@@ -405,9 +424,12 @@ pub struct Player {
 impl EventEmitter<Event> for Player {}
 
 impl Player {
+    /// Opens `clip` to be played. `poster` is its picture as its card showed it, if the
+    /// gallery had it: it is drawn where the clip will show until the clip does.
     pub fn new(
         clip: ClipFile,
         library: Library,
+        poster: Option<Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -449,6 +471,11 @@ impl Player {
             saving: false,
             deleting: false,
             covered: false,
+            first_frame: false,
+            poster: None,
+            said_length: 0.,
+            _first_frame: Task::ready(()),
+            _poster: Task::ready(()),
             // `ECHO_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
@@ -496,6 +523,8 @@ impl Player {
             }),
         };
         player.open(window, cx);
+        // After the clip is opened, which lets go of any picture of the file before.
+        player.poster = poster;
         window.focus(&player.keys, cx);
         player
     }
@@ -520,6 +549,10 @@ impl Player {
         self.crop = None;
         // A new engine shows the whole picture.
         (self.zoom, self.pan_hold, self.panned) = (Zoom::default(), None, false);
+        // Its window shows once it has the clip's first picture. The card's picture is
+        // of the file as it was, and a clip opened again has none in its place.
+        (self.first_frame, self.poster) = (false, None);
+        (self._first_frame, self._poster) = (Task::ready(()), Task::ready(()));
         self.picture_size = echo_core::mp4::streams(&self.clip.path).and_then(|holds| holds.size);
         // Read each time: the file may be another, compressed since or a cut of this one.
         let about = echo_core::mp4::about(&self.clip.path);
@@ -533,6 +566,7 @@ impl Player {
         // Started here, not when the engine has loaded the clip: the file says how long
         // it is at once. The bar has not been drawn the first time, so its width is
         // taken from the window's; it only decides which pictures are made first.
+        self.said_length = about.duration.map_or(0., |length| length.as_secs_f64());
         if let Some(length) = about.duration {
             let drawn = f32::from(self.track.get().size.width);
             let width = if drawn > 0. {
@@ -617,6 +651,14 @@ impl Player {
                     video.play();
                     self.playing = true;
                 }
+                // The engine says its first picture is ready a few hundredths of a
+                // second after this. Should it never, the picture is shown all the same.
+                if !self.first_frame {
+                    self._first_frame = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(FIRST_FRAME_WAIT).await;
+                        let _ = this.update(cx, |this: &mut Self, cx| this.picture_came(cx));
+                    });
+                }
                 // `ECHO_SHOW=crop` opens with the crop's frame moved in, for a look.
                 if crate::shown("crop")
                     && self.crop.is_none()
@@ -634,6 +676,7 @@ impl Player {
                     self.open_crop(cx);
                 }
             }
+            Happened::FirstFrame => self.picture_came(cx),
             Happened::Playing => {
                 self.playing = true;
                 self.rolling = true;
@@ -1015,8 +1058,34 @@ impl Player {
     /// the crop's frame is drawn there over a still of it.
     fn show_picture(&self) {
         if let Some(video) = &self.video {
-            video.show(!self.covered && self.still.is_none());
+            video.show(self.first_frame && !self.covered && self.still.is_none());
         }
+    }
+
+    /// The engine has the clip's first picture: its window, kept off this one while it
+    /// had nothing of the clip to show, goes on it. The card's picture stays drawn under
+    /// it for a moment more, so that the space is never empty between the two, and is
+    /// then let go of: left there, it would show wherever the picture is taken off or
+    /// has a hole.
+    fn picture_came(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.first_frame, true) {
+            return;
+        }
+        self.show_picture();
+        if let Some(video) = &self.video {
+            // A clip standing still is painted once, perhaps before its window showed.
+            video.paint_again();
+        }
+        if self.poster.is_some() {
+            self._poster = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(POSTER_STAYS).await;
+                let _ = this.update(cx, |this: &mut Self, cx| {
+                    this.poster = None;
+                    cx.notify();
+                });
+            });
+        }
+        cx.notify();
     }
 
     /// The size of the picture the crop's frame is in, once it is known.
@@ -2264,6 +2333,42 @@ impl Player {
                     .left_0()
                     .size_full(),
             )
+            // Until the engine's own picture is on the window, the card's, where that
+            // one will be and as big.
+            .when_some(self.poster.clone(), |space, poster| {
+                let own = poster.size(0);
+                let shape = self
+                    .video
+                    .as_ref()
+                    .and_then(|video| video.size())
+                    .or(self.picture_size)
+                    .unwrap_or((own.width.0.max(1) as u32, own.height.0.max(1) as u32));
+                space.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let scale = window.scale_factor();
+                            let (left, top, width, height) = fitted(bounds, shape, scale);
+                            let at = Bounds::new(
+                                point(px(left as f32 / scale), px(top as f32 / scale)),
+                                gpui::size(px(width as f32 / scale), px(height as f32 / scale)),
+                            );
+                            let _ = window.paint_image(
+                                at,
+                                at,
+                                gpui::Corners::default(),
+                                poster.clone(),
+                                0,
+                                false,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
             .children(self.crop_frame())
             .when(self.saving && self.video.is_none(), |space| {
                 space.child("Saving\u{2026}")
@@ -2527,7 +2632,7 @@ impl Player {
         let times = format!(
             "{} / {}",
             format::moment(self.at),
-            format::moment(self.length)
+            format::moment(shown_length(self.length, self.said_length))
         );
         div()
             .h(px(52.))
@@ -2616,7 +2721,7 @@ impl Player {
         let times = format!(
             "{} / {}",
             format::moment(self.at),
-            format::moment(self.length)
+            format::moment(shown_length(self.length, self.said_length))
         );
         let held = self.holding.is_some();
         div()
@@ -3075,6 +3180,13 @@ fn in_pixels(space: Bounds<Pixels>, corner: f32, scale: f32) -> crate::video::Ho
     )
 }
 
+/// The length the time reads, in seconds: the engine's once it has read the clip
+/// (`length`), and until then what the clip's file says (`said`), so that a clip just
+/// opened does not read as no time long.
+fn shown_length(length: f64, said: f64) -> f64 {
+    if length > 0. { length } else { said }
+}
+
 /// The largest box of the picture's shape inside `space`, in the middle of it, as left,
 /// top, width and height in the screen's own pixels.
 fn fitted(space: Bounds<Pixels>, picture: (u32, u32), scale: f32) -> (i32, i32, i32, i32) {
@@ -3430,6 +3542,16 @@ mod tests {
         assert!(marks(&saved, 0.).is_empty());
         assert_eq!(marks(&saved, 7200.), [0., 12.5, 3600.]);
         assert!(marks(&[], 30.).is_empty());
+    }
+
+    #[test]
+    fn the_time_reads_the_files_length_until_the_engine_has_its_own() {
+        // Just opened: the engine has read nothing, and the file says thirty seconds.
+        assert_eq!(shown_length(0., 30.), 30.);
+        // The engine's, once it has read the clip, whatever the file said.
+        assert_eq!(shown_length(29.97, 30.), 29.97);
+        // A file that does not say reads as nothing until then.
+        assert_eq!(shown_length(0., 0.), 0.);
     }
 
     #[test]
