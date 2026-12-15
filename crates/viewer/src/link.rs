@@ -323,9 +323,24 @@ pub fn wait_briefly_if_stopping() -> bool {
     wait_while_named(STOPPING, OPEN_PATIENCE)
 }
 
-/// Whether a recorder is on its way out: told to stop and finishing its files.
+/// Whether a recorder is on its way out, told to stop and finishing its files, with none
+/// waiting to take its place. One being replaced (`echo-recorder replace`, which a window
+/// does to a recorder it did not start) is a recorder running throughout: the next holds
+/// its place already, and the top bar goes on saying what is recorded.
 pub fn stopping() -> bool {
-    named(STOPPING)
+    named(STOPPING) && !replacing()
+}
+
+/// Whether a recorder waits to take the running one's place.
+fn replacing() -> bool {
+    let name = HSTRING::from(echo_core::control::REPLACING);
+    let Ok(handle) = (unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) }) else {
+        return false;
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    true
 }
 
 /// What an open window goes by: [`look`], but a recorder on its way out is none running.
