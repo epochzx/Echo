@@ -340,9 +340,10 @@ impl Settings {
             Err(e) => (Config::default(), Some(e.to_string().into())),
         };
         let keys = [cx.focus_handle(), cx.focus_handle()];
-        // A box that loses the keyboard, to a click elsewhere or another window, stops
-        // waiting: a key that went down in it would never be heard coming up, and would
-        // be taken for one that is held.
+        // A box that loses the keyboard, as to another window, stops waiting: a key that
+        // went down in it would never be heard coming up, and would be taken for one that
+        // is held. A click elsewhere on the page takes no keyboard: the box hears that
+        // itself (`hotkey_row`).
         let _blurred = [Key::Clip, Key::Record].map(|key| {
             cx.on_blur(&keys[key as usize], window, move |this, _, cx| {
                 if this.capturing == Some(key) {
@@ -352,8 +353,7 @@ impl Settings {
                 }
             })
         });
-        // Clicking away from the box a limit is typed in gives the typing up: what is
-        // typed only counts once Enter is pressed, so a limit half typed is never set.
+        // So does the box a limit is typed in, which gives up what is typed (`limit_box`).
         let limit_box = cx.focus_handle();
         let _limit_blurred = cx.on_blur(&limit_box, window, |this, _, cx| {
             if this.typing.take().is_some() {
@@ -948,9 +948,18 @@ impl Settings {
             .capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
                 this.mouse_pressed(key, event, window, cx);
             }))
-            .on_mouse_down_out(cx.listener(move |this, event, window, cx| {
-                this.mouse_pressed(key, event, window, cx);
-            }));
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if mouse_key(event.button).is_some() {
+                        this.mouse_pressed(key, event, window, cx);
+                    } else if this.capturing == Some(key) {
+                        // A click away gives up. It still does what it does where it landed.
+                        this.capturing = None;
+                        this.pressing = None;
+                        cx.notify();
+                    }
+                }),
+            );
         for button in MOUSE_BUTTONS {
             hotkey_box = hotkey_box
                 .on_mouse_up(
@@ -1222,6 +1231,12 @@ impl Settings {
             .text_sm()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.limit_key(event, cx);
+            }))
+            // A click away puts the box away, and what is typed with it: a size only
+            // counts once Enter is pressed, so one half typed is never set.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.typing = None;
+                cx.notify();
             }))
             .child(typed)
             .child(div().text_color(theme::muted()).child("GB"))
