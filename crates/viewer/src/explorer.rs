@@ -1,0 +1,268 @@
+//! Explorer's tabs. Asked to show a file whose folder is open in a tab behind another,
+//! Windows selects the file there and leaves the tab where it is, so nothing is seen to
+//! happen. This brings such a tab to the front first.
+//!
+//! Explorer has no call that switches tabs. The tab is picked the way a screen reader
+//! picks it, through UI Automation, and only ever inside Explorer's own window.
+
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, IServiceProvider,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationSelectionItemPattern, TreeScope_Descendants,
+    UIA_ControlTypePropertyId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
+};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    IFolderView, ILClone, ILFree, ILIsEqual, ILRemoveLastID, IPersistFolder2, IShellBrowser,
+    IShellWindows, SID_STopLevelBrowser, ShellWindows,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GA_ROOT, GetAncestor, GetWindowTextW, IsIconic, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
+};
+use windows::core::{Interface, PCWSTR, Result, w};
+
+/// How long a tab is given to come to the front once it has been picked.
+const SWITCH: Duration = Duration::from_millis(500);
+
+/// A tab of an Explorer window that has the folder open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tab {
+    /// The window the tab is in.
+    window: HWND,
+    /// The tab's own window, inside that one.
+    tab: HWND,
+    /// Whether it is the tab its window is showing.
+    shown: bool,
+}
+
+/// Brings to the front the tab the file's folder is open in, where every tab it is open
+/// in sits behind another. Where the folder is not open, or is on show already, this
+/// does nothing: Windows deals with those itself. Whatever fails here leaves Explorer as
+/// it was. To be called with COM set up on this thread.
+///
+/// # Safety
+/// `file` is a whole item list, as `ILCreateFromPathW` gives one.
+pub unsafe fn bring_forward(file: *const ITEMIDLIST) {
+    unsafe {
+        let folder = ILClone(file);
+        if folder.is_null() {
+            return;
+        }
+        let tabs = if ILRemoveLastID(Some(folder)).as_bool() {
+            open_on(folder)
+        } else {
+            Vec::new()
+        };
+        ILFree(Some(folder));
+        let Some(tab) = behind(&tabs) else {
+            return;
+        };
+        if show(tab).unwrap_or(false) {
+            if IsIconic(tab.window).as_bool() {
+                let _ = ShowWindow(tab.window, SW_RESTORE);
+            }
+            // Allowed: the click that asked for this was in our window.
+            let _ = SetForegroundWindow(tab.window);
+        }
+    }
+}
+
+/// The tab to bring to the front: the first with the folder open, unless one of them is
+/// on show already.
+fn behind(tabs: &[Tab]) -> Option<Tab> {
+    if tabs.iter().any(|tab| tab.shown) {
+        return None;
+    }
+    tabs.first().copied()
+}
+
+/// Every open Explorer tab that has the folder open.
+unsafe fn open_on(folder: *const ITEMIDLIST) -> Vec<Tab> {
+    unsafe {
+        let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        (0..windows.Count().unwrap_or(0))
+            .filter_map(|index| tab_at(&windows, index, folder).ok().flatten())
+            .collect()
+    }
+}
+
+/// The tab at a place in Windows' list of them, if it has the folder open. Every tab is
+/// listed on its own, and all those of a window give that window's handle: the tab's own
+/// is its browser's.
+unsafe fn tab_at(
+    windows: &IShellWindows,
+    index: i32,
+    folder: *const ITEMIDLIST,
+) -> Result<Option<Tab>> {
+    unsafe {
+        let browser: IShellBrowser = windows
+            .Item(&VARIANT::from(index))?
+            .cast::<IServiceProvider>()?
+            .QueryService(&SID_STopLevelBrowser)?;
+        let view: IFolderView = browser.QueryActiveShellView()?.cast()?;
+        let at = view.GetFolder::<IPersistFolder2>()?.GetCurFolder()?;
+        let same = ILIsEqual(at, folder).as_bool();
+        ILFree(Some(at));
+        if !same {
+            return Ok(None);
+        }
+        let tab = browser.GetWindow()?;
+        let window = GetAncestor(tab, GA_ROOT);
+        Ok(Some(Tab {
+            window,
+            tab,
+            // An Explorer without tabs has the one browser, which is on show.
+            shown: tab == window || shown(window) == Some(tab),
+        }))
+    }
+}
+
+/// The tab a window is showing: the topmost of its tabs' windows. They all count as
+/// visible to Windows and are the same size, so nothing else tells them apart.
+unsafe fn shown(window: HWND) -> Option<HWND> {
+    unsafe {
+        FindWindowExW(
+            Some(window),
+            None,
+            w!("ShellTabWindowClass"),
+            PCWSTR::null(),
+        )
+        .ok()
+    }
+}
+
+/// Has the tab's window show it, and says whether it does now.
+///
+/// The row of tabs names each by its folder, which is all that ties one to its tab, and
+/// two folders can share a name (a game's clips and its recordings). So a tab of the
+/// right name is picked, and the next of that name tried where another came up.
+unsafe fn show(tab: Tab) -> Result<bool> {
+    unsafe {
+        let mut name = [0u16; 512];
+        let length = GetWindowTextW(tab.tab, &mut name).max(0) as usize;
+        let name = &name[..length];
+        if name.is_empty() {
+            return Ok(false);
+        }
+        // The row of tabs is a child of the window itself. Looking only under it keeps
+        // the folder's own items, thousands in a clip folder, out of the search.
+        let row = FindWindowExW(
+            Some(tab.window),
+            None,
+            w!("Microsoft.UI.Content.DesktopChildSiteBridge"),
+            PCWSTR::null(),
+        )?;
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let a_tab = automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TabItemControlTypeId.0),
+        )?;
+        let items = automation
+            .ElementFromHandle(row)?
+            .FindAll(TreeScope_Descendants, &a_tab)?;
+        for index in 0..items.Length()? {
+            let item = items.GetElement(index)?;
+            if *item.CurrentName()? != *name {
+                continue;
+            }
+            let Ok(pick) = item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            ) else {
+                continue;
+            };
+            // The one on show is not ours: ours is behind it.
+            if pick.CurrentIsSelected()?.as_bool() {
+                continue;
+            }
+            let before = shown(tab.window);
+            pick.Select()?;
+            if came_up(tab, before) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Waits for the window to show another tab than `before`, and says whether it is ours.
+/// Picking a tab returns before the window has changed.
+unsafe fn came_up(tab: Tab, before: Option<HWND>) -> bool {
+    let asked = Instant::now();
+    loop {
+        let now = unsafe { shown(tab.window) };
+        if now == Some(tab.tab) {
+            return true;
+        }
+        if now != before || asked.elapsed() > SWITCH {
+            return false;
+        }
+        sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(window: usize, tab: usize, shown: bool) -> Tab {
+        Tab {
+            window: HWND(window as _),
+            tab: HWND(tab as _),
+            shown,
+        }
+    }
+
+    #[test]
+    fn a_folder_that_is_not_open_has_no_tab_to_bring_forward() {
+        assert_eq!(behind(&[]), None);
+    }
+
+    #[test]
+    fn a_folder_open_only_behind_other_tabs_has_its_first_brought_forward() {
+        let tabs = [tab(1, 10, false), tab(2, 20, false)];
+        assert_eq!(behind(&tabs), Some(tabs[0]));
+    }
+
+    #[test]
+    fn a_folder_on_show_somewhere_is_left_to_windows() {
+        assert_eq!(behind(&[tab(1, 10, false), tab(2, 20, true)]), None);
+    }
+
+    /// Reads Explorer's open tabs, whatever they are, and changes nothing: the looking
+    /// must not fail, and a tab found is inside a window.
+    #[test]
+    fn the_open_tabs_are_read_without_touching_them() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::ILCreateFromPathW;
+        let folder: Vec<u16> = std::env::temp_dir()
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        unsafe {
+            let ours = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let item = ILCreateFromPathW(PCWSTR(folder.as_ptr()));
+            assert!(!item.is_null());
+            let tabs = open_on(item);
+            ILFree(Some(item));
+            if ours {
+                CoUninitialize();
+            }
+            assert!(tabs.iter().all(|tab| !tab.window.is_invalid()));
+        }
+    }
+}

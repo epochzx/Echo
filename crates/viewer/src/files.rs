@@ -23,8 +23,9 @@ fn wide(file: &Path) -> Vec<u16> {
 }
 
 /// Opens the file's folder in Explorer with the file selected. Where that folder is open
-/// already, its window comes forward and the file is selected there. To be called off the
-/// main thread: it sets COM up for the thread it is on, and Explorer may take a moment.
+/// already, its window comes forward and the file is selected there, in a tab behind
+/// another too (`explorer::bring_forward`). To be called off the main thread: it sets COM
+/// up for the thread it is on, and Explorer may take a moment.
 pub fn show_in_folder(file: &Path) -> io::Result<()> {
     let path = wide(file);
     unsafe {
@@ -33,6 +34,8 @@ pub fn show_in_folder(file: &Path) -> io::Result<()> {
         let shown = if item.is_null() {
             Err(io::Error::new(io::ErrorKind::NotFound, "no such file"))
         } else {
+            // Windows selects the file in a tab behind another and leaves the tab there.
+            crate::explorer::bring_forward(item);
             // With nothing listed to select, the item itself is selected in its folder.
             let shown = SHOpenFolderAndSelectItems(item, None, 0).map_err(io::Error::other);
             ILFree(Some(item));
