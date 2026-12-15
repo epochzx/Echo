@@ -108,6 +108,7 @@ fn main() {
         if automatic && !updated && link::look().is_none() {
             update::fetch_cold();
             if update::apply(&[system::AT_SIGN_IN], false).is_ok() {
+                update::end();
                 return;
             }
         }

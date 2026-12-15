@@ -31,6 +31,8 @@ use velopack::{
     VelopackAssetFeed,
 };
 
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
 use crate::{link, system};
 
 /// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
@@ -568,13 +570,19 @@ pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
 /// enough for the window's place to be kept first.
 const END_PATIENCE: Duration = Duration::from_secs(2);
 
-/// Ends the viewer, for the updater that waits for it to be gone. The process itself, not
-/// the window's message loop, which a viewer has outlived by the updater's whole wait.
-/// Nothing the viewer holds needs putting away: its files are written as they change.
+/// Ends the viewer, for the updater that waits for it to be gone. The process is ended
+/// outright: not by quitting the window's message loop, and not by leaving as a program
+/// ordinarily does, which runs what every library has left to do as it is unloaded. A
+/// viewer that quit its loop outlived the updater's whole wait. Nothing the viewer holds
+/// needs putting away: its files are written as they change.
 pub fn end() {
     // The updater opens the new viewer, not the user: the right to put a window in front
     // goes with it.
     link::hand_on_the_front();
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+    // Only if Windows refused that.
     std::process::exit(0)
 }
 
