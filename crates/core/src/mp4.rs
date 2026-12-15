@@ -9,7 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::tracks::{DISCORD, GAME, MIC, PC, boxes};
+use crate::tracks::{DISCORD, GAME, MIC, PC, boxes, sounds as sounds_of, wanted};
 
 /// The largest `moov` box read into memory. A clip's is a few hundred kilobytes.
 const MOOV_LIMIT: u64 = 64 * 1024 * 1024;
@@ -92,8 +92,9 @@ pub struct Bookmark {
 }
 
 /// Which of a clip's sounds the viewer plays it without, and whether the game's own sound
-/// replaces all PC audio in a clip that holds both. Every sound track stays in the file,
-/// and other players go by none of this.
+/// replaces all PC audio in a clip that holds both. Every sound track stays in the file.
+/// Other players go by none of this: they play the first sound track, which is made the
+/// one that holds what is heard here (`tracks::lead`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Muted {
     /// Neither all PC audio nor the game's own sound plays.
@@ -145,6 +146,9 @@ pub struct About {
     pub cropped: bool,
     /// The file says where the clip as it was recorded is (`original`).
     pub original: bool,
+    /// Its first sound track, which other players play, is not what the viewer plays
+    /// with those sounds muted (`tracks::lead` puts that right).
+    pub out_of_place: bool,
 }
 
 impl About {
@@ -168,6 +172,8 @@ pub struct Streams {
     pub sounds: usize,
     /// How many bytes of the file its sound tracks' frames are, all told.
     pub sound_bytes: u64,
+    /// How many its picture's frames are.
+    pub picture_bytes: u64,
 }
 
 /// How much a file says its picture asks of whatever plays it. A player that cannot
@@ -270,8 +276,8 @@ pub fn sounds(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Writes into the clip at `path` what each of its sound tracks holds, as a box of our
-/// own added to the end of the file. A file is given it once: of two such boxes the last
-/// is the one read.
+/// own added to the end of the file, or over the one there if it lists as many tracks. Of
+/// two such boxes the last is the one read.
 pub fn mark_sounds(path: &Path, held: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
@@ -340,8 +346,22 @@ fn sounds_mark_in(
     length: u64,
     held: &[u8],
 ) -> io::Result<()> {
-    let whole = each_box(file, length, |_, _, _| Ok(()))?;
-    add_box(file, length, whole, &SOUNDS, held)
+    // Where in the file the last such box lists the tracks, if it lists as many.
+    let mut listed_at = None;
+    let whole = each_box(file, length, |kind, contents, file| {
+        if our_box(kind, contents, file)? == Some(SOUNDS) {
+            let same = contents == (SOUNDS.len() + held.len()) as u64;
+            listed_at = same.then_some(file.stream_position()?);
+        }
+        Ok(())
+    })?;
+    match listed_at {
+        Some(at) => {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(held)
+        }
+        None => add_box(file, length, whole, &SOUNDS, held),
+    }
 }
 
 fn sounds_in(file: &mut (impl Read + Seek), length: u64) -> Option<Vec<u8>> {
@@ -448,6 +468,7 @@ fn streams_of(moov: &[u8]) -> Streams {
                         streams.picture = Some(named);
                         streams.level = level;
                         streams.size = size;
+                        streams.picture_bytes = frames_bytes(media).unwrap_or(0);
                     }
                 }
                 _ => {}
@@ -568,6 +589,7 @@ fn add_box(
 /// tables beside it and the frames themselves, nearly all of the file, are stepped over.
 fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
     let mut about = About::default();
+    let mut held: Option<Vec<u8>> = None;
     // A file that stops making sense part of the way through keeps what it said until then.
     let _ = each_box(file, length, |kind, contents, file| {
         if kind == b"moov" {
@@ -594,10 +616,21 @@ fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
                 file.read_exact(&mut byte)?;
                 about.muted = Muted::from_byte(byte[0]);
             }
+            Some(SOUNDS) if contents <= SOUNDS_LIMIT => {
+                let mut listed = vec![0; contents as usize - SOUNDS.len()];
+                file.read_exact(&mut listed)?;
+                held = Some(listed);
+            }
             _ => {}
         }
         Ok(())
     });
+    about.out_of_place = match held.as_deref() {
+        Some([_]) => false,
+        Some(held @ [first, ..]) => *first != wanted(sounds_of(held), about.muted.byte()),
+        // A file that does not say holds its mix first, as it was written.
+        _ => about.muted.any(),
+    };
     about
 }
 
@@ -907,13 +940,14 @@ mod tests {
         let length = file.len() as u64;
         assert_eq!(
             streams_in(&mut Cursor::new(file), length),
-            // The sound's frames are counted, the picture's are not.
+            // The sound's frames are counted apart from the picture's.
             Some(Streams {
                 picture: Some(*b"hvc1"),
                 level: None,
                 size: None,
                 sounds: 3,
                 sound_bytes: 1800,
+                picture_bytes: 600,
             })
         );
         // A file with no tracks holds nothing; one that is no MP4 does not say.
@@ -1179,6 +1213,7 @@ mod tests {
         mark_muted(&clip, no_mic).unwrap();
         let expected = About {
             muted: no_mic,
+            out_of_place: about(&clip).out_of_place,
             ..before
         };
         assert_eq!(about(&clip), expected);

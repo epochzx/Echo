@@ -27,7 +27,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HSTRING};
 
-use crate::{files, original};
+use crate::{files, mutes, original};
 
 pub type Problem = Box<dyn Error + Send + Sync>;
 
@@ -109,13 +109,15 @@ fn carried(bookmarks: &[Bookmark], cut: Cut) -> Vec<Bookmark> {
 }
 
 /// Has a cut say which of its sounds are muted, as the clip it was cut from is in the
-/// player. The cut is whole and plays either way, so a failure here is not a failed cut.
+/// player, and play without them elsewhere too. The cut is whole and plays either way, so
+/// a failure here is not a failed cut.
 fn mute(cut: &Path, muted: Muted) {
     if muted.any()
         && let Err(e) = echo_core::mp4::mark_muted(cut, muted)
     {
         eprintln!("the cut does not say what is muted in it: {e}");
     }
+    mutes::settle_made(cut);
 }
 
 /// Saves the part of `clip` from `start` to `end` as a new clip of the same game, dated

@@ -543,6 +543,84 @@ mod tests {
         seen
     }
 
+    /// The engine counts a clip's sound tracks in the file's order, also once a mute has
+    /// moved one of them before the others (`echo_core::tracks::lead`). The tracks are told
+    /// apart by their sample rates. Nothing shows, plays or is heard:
+    /// `cargo test -p echo-viewer counts_tracks -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn the_engine_counts_tracks_in_the_files_order_after_a_mute() {
+        use std::os::windows::process::CommandExt;
+
+        use echo_core::mp4::{self, Muted};
+        use echo_core::tracks::{self, DISCORD, MIC, PC};
+        use windows::Win32::Media::MediaFoundation::MF_MT_AUDIO_SAMPLES_PER_SECOND;
+        use windows::Win32::System::Variant::VT_UI4;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let rates = [48_000, 44_100, 32_000, 24_000];
+        let clip = std::env::temp_dir().join("echo-engine-order.mp4");
+        let mut made = std::process::Command::new(crate::compress::program().expect("ffmpeg"));
+        made.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=3"]);
+        for rate in rates {
+            made.args(["-f", "lavfi", "-t", "3", "-i"])
+                .arg(format!("anullsrc=r={rate}:cl=stereo"));
+        }
+        made.args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-map", "3:a", "-map", "4:a", "-c:v", "libx264"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        let made = made
+            .arg(&clip)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        tracks::settle(&clip);
+        mp4::mark_sounds(&clip, &tracks::layout(PC | MIC | DISCORD)).unwrap();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // The sample rate of each sound track, as the engine counts them.
+        let counted = || -> Vec<u32> {
+            let (events, mut happened) = mpsc::unbounded();
+            let video = Video::open(HWND_MESSAGE, &clip, true, 0., events).unwrap();
+            let seen = reported(
+                &mut happened,
+                Some(Happened::Ready),
+                Duration::from_secs(10),
+            );
+            assert!(seen.contains(&Happened::Ready), "not ready: {seen:?}");
+            let engine = video.engine.cast::<IMFMediaEngineEx>().unwrap();
+            let sounds = video.tracks().into_iter().enumerate();
+            let found = sounds
+                .filter(|(_, (sound, _))| *sound)
+                .map(|(track, _)| unsafe {
+                    let said = engine
+                        .GetStreamAttribute(track as u32, &MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                        .unwrap();
+                    assert_eq!(said.Anonymous.Anonymous.vt, VT_UI4);
+                    said.Anonymous.Anonymous.Anonymous.ulVal
+                })
+                .collect();
+            video.close();
+            found
+        };
+        assert_eq!(counted(), rates);
+        for (muted, expected) in [
+            (MIC | DISCORD, [44_100, 48_000, 32_000, 24_000]),
+            (PC | MIC, [24_000, 44_100, 48_000, 32_000]),
+            (0, [48_000, 24_000, 44_100, 32_000]),
+        ] {
+            mp4::mark_muted(&clip, Muted::from_byte(muted)).unwrap();
+            assert_eq!(tracks::lead(&clip).unwrap(), tracks::Lead::First);
+            let now = counted();
+            println!("muted {muted:03b}: the engine counts {now:?}");
+            assert_eq!(now, expected);
+        }
+        std::fs::remove_file(&clip).unwrap();
+    }
+
     #[test]
     fn a_hole_is_cut_where_it_lies_over_the_picture() {
         // The picture at 100, 50 in the window, 800 wide and 450 high.

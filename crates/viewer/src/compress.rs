@@ -31,7 +31,7 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
-use crate::trim;
+use crate::{mutes, trim};
 
 /// The program that does the work: beside the viewer, or wherever this PC keeps one.
 const FFMPEG: &str = "ffmpeg.exe";
@@ -298,6 +298,7 @@ pub fn compress(
         return Err(e);
     }
     carry_marks(clip, &partial, asked.muted, true);
+    mutes::settle_made(&partial);
     let is = fs::metadata(&partial)?.len();
     let placed = if asked.replace {
         trim::take_the_place_of(&partial, clip, saved).map_err(|e| Failed::Problem(e.to_string()))
@@ -362,6 +363,7 @@ pub fn crop(
         return Err(e);
     }
     carry_marks(clip, into, Some(muted), false);
+    mutes::settle_made(into);
     Ok(())
 }
 
@@ -743,7 +745,7 @@ fn kept_level(kind: Picture, with: Encoder) -> &'static str {
 }
 
 /// Runs ffmpeg to its end, telling `progress` how far along it says it is.
-fn run(
+pub(crate) fn run(
     program: &Path,
     arguments: &[OsString],
     length: Duration,
@@ -895,7 +897,7 @@ fn checked(made: &Path, holds: Streams, length: Duration, was: u64) -> Result<u6
 
 /// Checks what ffmpeg wrote is the whole clip it was made from: a picture, the same
 /// sounds, the same length. Returns its size.
-fn whole(made: &Path, holds: Streams, length: Duration) -> Result<u64, Failed> {
+pub(crate) fn whole(made: &Path, holds: Streams, length: Duration) -> Result<u64, Failed> {
     let wrong = |what: &str| Failed::Problem(format!("what was written {what}"));
     let written = mp4::streams(made).ok_or_else(|| wrong("is not a clip"))?;
     if written.picture.is_none() {
@@ -919,7 +921,7 @@ pub fn worth_it(was: u64, is: u64) -> bool {
 /// Gives what was written the marks the clip carries, and the one that says it was
 /// compressed if `compressed`. It is whole and plays without any of them, so a failure
 /// here is not a failed compression.
-fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>, compressed: bool) {
+pub(crate) fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>, compressed: bool) {
     // Read now, not when the work began: the player may have written a mute meanwhile.
     let about = mp4::about(clip);
     tracks::settle(made);

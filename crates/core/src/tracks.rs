@@ -12,11 +12,18 @@
 //! at once. Windows' own players go by neither mark: they play the track that says it is
 //! the most sound a second, the last of those alike, so every track but the first is made
 //! to say it is less. Nothing moves in the file for either; a few bytes per track change.
+//!
+//! So that a clip with sounds muted plays without them everywhere, the track holding
+//! exactly what is left is made the first (`lead`): the tracks' descriptions change places
+//! and the frames stay where they are. A clip with no such track is given one by the
+//! viewer, and one with every sound muted a silent one, whose byte is 0.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
+
+use crate::mp4;
 
 /// The sounds a track can hold, one bit each, together in a byte: all PC audio (or, in
 /// older clips, the single desktop/game track), the microphone, Discord, and the game's
@@ -118,6 +125,78 @@ pub fn sounds(held: &[u8]) -> u8 {
     held.iter().fold(0, |all, held| all | held)
 }
 
+/// What came of `lead`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lead {
+    /// The first sound track holds exactly what is heard with the clip's mutes.
+    First,
+    /// No track does. These, counted among the sound tracks, make it together; none of
+    /// them when every sound is muted, and what is missing is a silent track.
+    Missing(Vec<usize>),
+    /// The file does not say what its tracks hold, or they cannot make what is wanted.
+    Unknown,
+}
+
+/// Makes the sound track that holds what is heard of the clip at `path`, with the sounds
+/// its file says are muted left out, the first, which is the one other players play. No
+/// frame moves: the tracks' descriptions change places, and the file keeps its length
+/// (but for a box saying what each track holds, where it had none) and its date. Nothing
+/// must hold the clip open.
+pub fn lead(path: &Path) -> io::Result<Lead> {
+    let count = mp4::streams(path).map_or(0, |streams| streams.sounds);
+    let marked = mp4::sounds(path);
+    let said = marked.as_ref().is_some_and(|marked| marked.len() == count);
+    let Some(mut held) = held(count, marked) else {
+        return Ok(Lead::Unknown);
+    };
+    let wanted = wanted(sounds(&held), mp4::about(path).muted.byte());
+    let Some(at) = held.iter().position(|held| *held == wanted) else {
+        return Ok(match tracks_for(&held, wanted) {
+            Some(tracks) => Lead::Missing(tracks),
+            None if wanted == 0 => Lead::Missing(Vec::new()),
+            None => Lead::Unknown,
+        });
+    };
+    if at == 0 {
+        return Ok(Lead::First);
+    }
+    let saved = path.metadata()?.modified()?;
+    // Said before anything moves: what the tracks hold is guessed by their usual order
+    // in a file that does not say.
+    if !said {
+        mp4::mark_sounds(path, &held)?;
+    }
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    edit_moov(&mut file, length, |moov| {
+        bring_first(moov, at)?;
+        turn_on_first_sound_track(moov);
+        turn_off_extra_sound_tracks(moov);
+        Ok(())
+    })?;
+    drop(file);
+    held[..=at].rotate_right(1);
+    mp4::mark_sounds(path, &held)?;
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(saved)?;
+    Ok(Lead::First)
+}
+
+/// Marks the first sound track of a file just written as the one to play, however the
+/// others were marked, and the rest off, as `lead` leaves them.
+pub fn play_first(path: &Path) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let length = file.metadata()?.len();
+    edit_moov(&mut file, length, |moov| {
+        turn_on_first_sound_track(moov);
+        turn_off_extra_sound_tracks(moov);
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// As `play_first_sound_track_only`, of a file just written: it is whole and plays
 /// either way, so a failure is said and is not a failure of whatever wrote the file.
 pub fn settle(path: &Path) {
@@ -133,14 +212,23 @@ pub fn settle(path: &Path) {
 pub fn play_first_sound_track_only(path: &Path) -> io::Result<bool> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let details = file.metadata()?;
-    let changed = first_sound_track_only_in(&mut file, details.len())?;
+    let changed = edit_moov(&mut file, details.len(), |moov| {
+        turn_off_extra_sound_tracks(moov);
+        Ok(())
+    })?;
     if changed {
         file.set_modified(details.modified()?)?;
     }
     Ok(changed)
 }
 
-fn first_sound_track_only_in(file: &mut std::fs::File, length: u64) -> io::Result<bool> {
+/// Puts the contents of the file's `moov` box through `change`, which leaves them as long
+/// as they were, and writes them back where they are. True when they changed.
+fn edit_moov(
+    file: &mut File,
+    length: u64,
+    change: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut at = 0;
     // The file is a row of boxes. The one named `moov` describes the tracks; the rest,
     // nearly all of the file, is the frames themselves and is stepped over unread.
@@ -165,9 +253,12 @@ fn first_sound_track_only_in(file: &mut std::fs::File, length: u64) -> io::Resul
             let mut moov = vec![0; (size - start) as usize];
             file.read_exact(&mut moov)?;
             let before = moov.clone();
-            turn_off_extra_sound_tracks(&mut moov);
+            change(&mut moov)?;
             if moov == before {
                 return Ok(false);
+            }
+            if moov.len() != before.len() {
+                return Err(io::Error::other("the tracks' descriptions changed length"));
             }
             file.seek(SeekFrom::Start(at + start))?;
             file.write_all(&moov)?;
@@ -178,27 +269,95 @@ fn first_sound_track_only_in(file: &mut std::fs::File, length: u64) -> io::Resul
     Ok(false)
 }
 
+/// The contents of each sound track's box in the contents of a `moov` box.
+fn sound_tracks(moov: &[u8]) -> Vec<Range<usize>> {
+    boxes(moov, b"trak")
+        .filter(|track| {
+            let inside = &moov[track.clone()];
+            boxes(inside, b"mdia").any(|media| {
+                boxes(&inside[media.clone()], b"hdlr").any(|handler| {
+                    // Version and flags, four unused bytes, then what the track holds.
+                    inside[media.clone()][handler].get(8..12) == Some(b"soun")
+                })
+            })
+        })
+        .collect()
+}
+
+/// Moves the `at`th sound track of a `moov` box's contents before the other sound tracks,
+/// which keep their order. Everything else stays in its place among the boxes.
+fn bring_first(moov: &mut Vec<u8>, at: usize) -> io::Result<()> {
+    let wrong = |what| io::Error::new(io::ErrorKind::InvalidData, what);
+    let mut tracks = Vec::new();
+    for track in sound_tracks(moov) {
+        // The box with its header: its length and its name, 8 bytes, or 16 for a box that
+        // says its length in the longer way.
+        let start = if &moov[track.start - 4..track.start] == b"trak" {
+            track.start - 8
+        } else {
+            track.start - 16
+        };
+        // One that runs "to the end" could be nowhere but last.
+        if moov[start..start + 4] == [0; 4] {
+            return Err(wrong("a track does not say its length"));
+        }
+        tracks.push(start..track.end);
+    }
+    if at >= tracks.len() {
+        return Err(wrong("there is no such sound track"));
+    }
+    let mut order = tracks.clone();
+    order[..=at].rotate_right(1);
+    let mut made = Vec::with_capacity(moov.len());
+    let mut from = 0;
+    for (place, track) in tracks.iter().zip(order) {
+        made.extend_from_slice(&moov[from..place.start]);
+        made.extend_from_slice(&moov[track]);
+        from = place.end;
+    }
+    made.extend_from_slice(&moov[from..]);
+    *moov = made;
+    Ok(())
+}
+
+/// Marks the first sound track in a `moov` box's contents on, and has it say it holds as
+/// much sound a second as any other says: a microphone's track says half what a mix does,
+/// and Windows' own players would pass it over.
+fn turn_on_first_sound_track(moov: &mut [u8]) {
+    let tracks = sound_tracks(moov);
+    let Some(first) = tracks.first().cloned() else {
+        return;
+    };
+    let mut most = [0; 2];
+    for track in tracks {
+        let inside = &moov[track];
+        for at in stated_rates(inside) {
+            let says = read_rates(&inside[at..]);
+            most = [most[0].max(says[0]), most[1].max(says[1])];
+        }
+    }
+    for at in stated_rates(&moov[first.clone()]) {
+        let at = first.start + at;
+        moov[at..at + 4].copy_from_slice(&most[0].to_be_bytes());
+        moov[at + 4..at + 8].copy_from_slice(&most[1].to_be_bytes());
+    }
+    let header = boxes(&moov[first.clone()], b"tkhd").next();
+    if let Some(flags) = header.and_then(|header| moov[first][header].get_mut(3)) {
+        *flags |= 1;
+    }
+}
+
 /// Works on the contents of a `moov` box. Returns how many tracks it turned off.
 fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
-    let mut sound_tracks = 0;
+    let mut seen = 0;
     let mut turned_off = 0;
     // What the first sound track says it holds a second: at most, and on average.
     let mut first = None;
-    let tracks: Vec<_> = boxes(moov, b"trak").collect();
-    for track in tracks {
+    for track in sound_tracks(moov) {
         let inside = &moov[track.clone()];
-        let is_sound = boxes(inside, b"mdia").any(|media| {
-            boxes(&inside[media.clone()], b"hdlr").any(|handler| {
-                // Version and flags, four unused bytes, then what the track holds.
-                inside[media.clone()][handler].get(8..12) == Some(b"soun")
-            })
-        });
-        if !is_sound {
-            continue;
-        }
-        sound_tracks += 1;
+        seen += 1;
         let rates = stated_rates(inside);
-        if sound_tracks == 1 {
+        if seen == 1 {
             first = rates.first().map(|&at| read_rates(&inside[at..]));
             continue;
         }
@@ -743,6 +902,143 @@ mod tests {
         let moov_at = 12 + 108 + 8;
         assert_eq!(on(&after[moov_at..]), [true, true, false]);
         assert_eq!(after[..moov_at], file[..moov_at]);
+    }
+
+    /// A clip of four sound tracks, each saying what it holds a second, as the recorder
+    /// leaves one: the mix on, the rest off, and what each holds listed if `said`.
+    fn four(name: &str, said: bool) -> std::path::PathBuf {
+        let moov = [
+            track(b"vide"),
+            rated([192_000; 2], None, false),
+            rated([191_000; 2], None, false),
+            rated([96_000; 2], None, false),
+            rated([95_000; 2], None, false),
+        ]
+        .concat();
+        let file = [
+            make(b"ftyp", b"isom"),
+            make(b"mdat", &[5; 100]),
+            make(b"moov", &moov),
+        ]
+        .concat();
+        let path =
+            std::env::temp_dir().join(format!("echo-lead-test-{name}-{}", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        settle(&path);
+        if said {
+            mp4::mark_sounds(&path, &layout(PC | MIC | DISCORD)).unwrap();
+        }
+        path
+    }
+
+    /// What each track of the file says it holds a second, and which are on.
+    fn says(path: &Path) -> (Vec<u32>, Vec<bool>) {
+        let file = std::fs::read(path).unwrap();
+        let moov = &file[12 + 108 + 8..];
+        let rates = rates(moov)
+            .into_iter()
+            .filter_map(|says| says.first().copied());
+        (rates.map(|says| says[1]).collect(), on(moov))
+    }
+
+    #[test]
+    fn the_track_left_by_a_mute_is_made_the_first() {
+        for said in [true, false] {
+            let path = four(if said { "said" } else { "unsaid" }, said);
+            let then =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            let date = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(then).unwrap();
+            drop(file);
+            let mute = |byte| mp4::mark_muted(&path, mp4::Muted::from_byte(byte)).unwrap();
+
+            // Nothing muted: the mix is first as it is.
+            assert_eq!(lead(&path).unwrap(), Lead::First);
+            assert!(!mp4::about(&path).out_of_place);
+
+            // The microphone and Discord muted leave the PC's own track.
+            mute(MIC | DISCORD);
+            assert!(mp4::about(&path).out_of_place);
+            assert_eq!(lead(&path).unwrap(), Lead::First);
+            let all = PC | MIC | DISCORD;
+            assert_eq!(mp4::sounds(&path), Some(vec![PC, all, MIC, DISCORD]));
+            assert!(!mp4::about(&path).out_of_place);
+            let (rates, on) = says(&path);
+            assert_eq!(rates, [192_000, 191_000, 96_000, 95_000]);
+            assert_eq!(on, [true, true, false, false, false]);
+            assert_eq!(date(&path), then);
+
+            // A microphone's track says as much as the mix did, once it is the first.
+            mute(PC | DISCORD);
+            assert_eq!(lead(&path).unwrap(), Lead::First);
+            assert_eq!(mp4::sounds(&path), Some(vec![MIC, PC, all, DISCORD]));
+            assert_eq!(says(&path).0, [192_000, 191_000, 191_000, 95_000]);
+            assert_eq!(says(&path).1, [true, true, false, false, false]);
+
+            // Heard again, the mix is the first again, however often it changes.
+            for _ in 0..5 {
+                mute(PC | DISCORD);
+                assert_eq!(lead(&path).unwrap(), Lead::First);
+                mute(0);
+                assert!(mp4::about(&path).out_of_place);
+                assert_eq!(lead(&path).unwrap(), Lead::First);
+            }
+            assert_eq!(mp4::sounds(&path).unwrap()[0], all);
+            assert_eq!(says(&path).0[0], 192_000);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mute_that_leaves_no_ready_made_track_says_what_would_make_it() {
+        let path = four("missing", true);
+        let before = std::fs::read(&path).unwrap();
+        mp4::mark_muted(&path, mp4::Muted::from_byte(DISCORD)).unwrap();
+        assert_eq!(lead(&path).unwrap(), Lead::Missing(vec![1, 2]));
+        mp4::mark_muted(&path, mp4::Muted::from_byte(PC | MIC | DISCORD)).unwrap();
+        assert_eq!(lead(&path).unwrap(), Lead::Missing(vec![]));
+        assert!(mp4::about(&path).out_of_place);
+        // Neither moved anything.
+        assert_eq!(std::fs::read(&path).unwrap()[..before.len()], before);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_silent_track_holds_nothing_and_changes_nothing_of_the_rest() {
+        let held = [&[0][..], &layout(PC | MIC | DISCORD)].concat();
+        assert_eq!(sounds(&held), PC | MIC | DISCORD);
+        assert_eq!(heard(&held, 0), Some(vec![1]));
+        assert_eq!(heard(&held, DISCORD), Some(vec![2, 3]));
+        assert_eq!(heard(&held, PC | MIC | DISCORD), None);
+    }
+
+    #[test]
+    fn a_track_brought_first_keeps_what_is_around_it() {
+        let sound = |rate| rated([rate; 2], None, false);
+        let tail = make(b"udta", &[3; 9]);
+        let mut moov = [
+            make(b"mvhd", &[0; 20]),
+            sound(1),
+            track(b"vide"),
+            sound(2),
+            sound(3),
+            tail.clone(),
+        ]
+        .concat();
+        bring_first(&mut moov, 2).unwrap();
+        let expected = [
+            make(b"mvhd", &[0; 20]),
+            sound(3),
+            track(b"vide"),
+            sound(1),
+            sound(2),
+            tail,
+        ]
+        .concat();
+        assert_eq!(moov, expected);
+        assert!(bring_first(&mut moov, 3).is_err());
+        assert_eq!(moov, expected);
     }
 
     #[test]

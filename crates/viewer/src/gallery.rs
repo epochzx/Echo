@@ -26,6 +26,7 @@ use gpui::{
 };
 use jiff::civil::Date;
 
+use crate::mutes::{self, Settled};
 use crate::player::{MICROPHONE_OFF, SPEAKER_OFF, crop_icon_sized, discord_off};
 use crate::thumbnails::{Done, Job, Thumbnails};
 use crate::widgets::{
@@ -84,6 +85,13 @@ pub struct Gallery {
     pictures: HashMap<PathBuf, Picture>,
     /// What each clip's file says about it: how long it runs and whether it was trimmed.
     about: HashMap<PathBuf, About>,
+    /// A clip is being made to play elsewhere as it plays here (`settle_sounds`).
+    settling: bool,
+    /// The clips this was tried on, by what was muted in them then: not tried again until
+    /// that changes.
+    tried: HashMap<PathBuf, u8>,
+    /// Those that were open when it was, tried again once the folders are next read.
+    open: HashSet<PathBuf>,
     /// Each game's logo, keyed by its clip folder name; `None` once looked for and not found.
     logos: HashMap<String, Option<Arc<RenderImage>>>,
     /// Games whose logos are being read off the window's thread right now.
@@ -321,6 +329,9 @@ impl Gallery {
             listed: false,
             pictures: HashMap::new(),
             about: HashMap::new(),
+            settling: false,
+            tried: HashMap::new(),
+            open: HashSet::new(),
             logos: HashMap::new(),
             loading_logos: HashSet::new(),
             thumbnails: Thumbnails::start(made),
@@ -456,6 +467,8 @@ impl Gallery {
                 if this.library == library && number > this.shown_reading {
                     this.shown_reading = number;
                     this.show(clips, number, cx);
+                    this.open.clear();
+                    this.settle_sounds(cx);
                 }
             });
         })
@@ -750,7 +763,13 @@ impl Gallery {
                     })
                     .await;
                 let kept = this.update(cx, |this, cx| {
-                    this.about.extend(read);
+                    for (clip, about) in read {
+                        if !about.out_of_place {
+                            this.tried.remove(&clip);
+                        }
+                        this.about.insert(clip, about);
+                    }
+                    this.settle_sounds(cx);
                     cx.notify();
                 });
                 if kept.is_err() {
@@ -758,6 +777,54 @@ impl Gallery {
                 }
             }
         }));
+    }
+
+    /// Has the next clip that other players play with sounds muted here play without them
+    /// there too (`mutes`), off the window's thread and one at a time: one just muted, or
+    /// muted before Echo did this.
+    fn settle_sounds(&mut self, cx: &mut Context<Self>) {
+        if self.settling {
+            return;
+        }
+        let next = self.all.iter().find_map(|clip| {
+            let about = self.about.get(&clip.path)?;
+            let muted = about.muted.byte();
+            let due = about.out_of_place
+                && self.tried.get(&clip.path) != Some(&muted)
+                && !self.open.contains(&clip.path)
+                && !self.held(&clip.path);
+            due.then(|| (clip.path.clone(), muted))
+        });
+        let Some((clip, muted)) = next else {
+            return;
+        };
+        self.settling = true;
+        cx.spawn(async move |this, cx| {
+            let file = clip.clone();
+            let settled = cx
+                .background_spawn(async move { mutes::settle(&file).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settling = false;
+                match settled {
+                    Ok(Settled::Held) => {
+                        this.open.insert(clip);
+                    }
+                    settled => {
+                        if let Err(e) = settled {
+                            eprintln!(
+                                "other players play what is muted in {}: {e}",
+                                clip.display()
+                            );
+                        }
+                        this.tried.insert(clip.clone(), muted);
+                        this.read_again(&clip, cx);
+                    }
+                }
+                this.settle_sounds(cx);
+            });
+        })
+        .detach();
     }
 
     /// The logo of `game`, if it has been found.

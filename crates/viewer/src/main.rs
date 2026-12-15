@@ -18,6 +18,7 @@ mod format;
 mod gallery;
 mod link;
 mod logo;
+mod mutes;
 mod original;
 mod place;
 mod player;

@@ -30,7 +30,7 @@ use crate::widgets::{
     list_box, toast,
 };
 use crate::zoom::Zoom;
-use crate::{compress, favourites, files, filmstrip, format, original, theme, trim};
+use crate::{compress, favourites, files, filmstrip, format, mutes, original, theme, trim};
 
 /// Height of the trim bar, and width of each of its two handles.
 const BAR: f32 = 56.;
@@ -283,8 +283,6 @@ pub struct Player {
     /// What each of the clip's sound tracks holds, when it holds its sounds apart so that
     /// any can be muted; not known until the engine has read the clip.
     apart: Option<Vec<u8>>,
-    /// What the clip's file says its sound tracks hold, read when it is opened.
-    marked: Option<Vec<u8>>,
     /// Which sounds are muted or switched to game only: as the clip's file says when it is
     /// opened, then as the Audio tracks list leaves it.
     muted: Muted,
@@ -399,7 +397,6 @@ impl Player {
     ) -> Self {
         // A clip is opened as it was left: with what was muted in it still muted.
         let about = echo_core::mp4::about(&clip.path);
-        let marked = echo_core::mp4::sounds(&clip.path);
         let said = about.muted;
         let mut player = Self {
             clip,
@@ -413,7 +410,6 @@ impl Player {
             at: 0.,
             playing: false,
             apart: None,
-            marked,
             muted: said,
             said,
             compressed: about.compressed,
@@ -470,6 +466,7 @@ impl Player {
                 // Closed with the window and not left: what was muted is written here.
                 if let Some((clip, muted)) = this.leave() {
                     write_muted(&clip, muted);
+                    mutes::settle_on_closing(&clip);
                 }
                 // GPUI keeps a drawn picture until told to drop it.
                 for picture in this.strip.drain(..).flatten().chain(this.still.take()) {
@@ -564,7 +561,10 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
-                self.apart = held_apart(&video.tracks(), self.marked.clone());
+                // Read now that the clip is held open: its tracks change places when what
+                // is muted in it does (`mutes`), and cannot from here on.
+                let marked = echo_core::mp4::sounds(&self.clip.path);
+                self.apart = held_apart(&video.tracks(), marked);
                 self.sound(&video);
                 if let Some(length) = video.length() {
                     self.length = length;
@@ -2835,11 +2835,18 @@ impl Player {
 }
 
 /// Writes into a clip's file which of its sounds are muted, once nothing holds the clip
-/// open: it is tried again for half a second while something does.
+/// open: it is tried again for half a second while something does. Where the clip has a
+/// track of just the sounds left, other players play that one from here on; a clip that
+/// has to be given one is left to the gallery (`mutes::settle`), as that takes longer.
 pub fn write_muted(clip: &Path, muted: Muted) {
     for attempt in 1..=WRITE_TRIES {
         match echo_core::mp4::mark_muted(clip, muted) {
-            Ok(()) => return,
+            Ok(()) => {
+                if let Err(e) = tracks::lead(clip) {
+                    eprintln!("other players play what is muted in the clip: {e}");
+                }
+                return;
+            }
             Err(e) if attempt == WRITE_TRIES => {
                 eprintln!(
                     "what is muted in {} was not written into it: {e}",
