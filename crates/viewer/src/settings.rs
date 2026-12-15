@@ -1031,8 +1031,8 @@ impl Settings {
         let current = self.draft.capture.buffer;
         row(
             "Buffer",
-            "Memory is the fastest. Disk will substantially reduce memory usage, but writes \
-             to your drive constantly and clips will save slower",
+            "Memory is the fastest. Disk will substantially reduce memory usage,\n\
+             but writes to your drive constantly and clips will save slower",
             div()
                 .flex()
                 .gap_2()
