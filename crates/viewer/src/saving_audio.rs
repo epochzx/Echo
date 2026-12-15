@@ -78,10 +78,7 @@ impl SavingAudio {
     ) -> Self {
         let keys = cx.focus_handle();
         window.focus(&keys, cx);
-        let count = mp4::streams(&clip.path).map_or(0, |streams| streams.sounds);
-        let held = (count > 1)
-            .then(|| tracks::held(count, mp4::sounds(&clip.path)))
-            .flatten();
+        let (count, held) = tracks_of(&clip.path);
         let all = held.as_deref().map_or(0, tracks::sounds);
         let muted = muted.unwrap_or_else(|| mp4::about(&clip.path).muted);
         let ticked = match tracks::wanted(all, muted.byte()) {
@@ -126,12 +123,10 @@ impl SavingAudio {
 
     /// Asks Windows where the file goes, then writes it there.
     fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(sounds) = self.tracks() else {
-            return;
-        };
-        if self.stage != Stage::Asking {
+        if self.tracks().is_none() || self.stage != Stage::Asking {
             return;
         }
+        let (count, ticked) = (self.count, self.ticked);
         self.stage = Stage::Saving;
         cx.notify();
         let stem = self
@@ -178,6 +173,10 @@ impl SavingAudio {
             let written = into.clone();
             let saved = cx
                 .background_spawn(async move {
+                    // Read again: the clip's tracks may have changed places, or it been
+                    // given one more, since the box came up (`mutes`).
+                    let sounds = saved_tracks(tracks_of(&clip).1.as_deref(), count, ticked)
+                        .ok_or("the clip no longer says what its sound tracks hold")?;
                     trim::save_sounds(&clip, &written, &sounds, start, end)
                         .map_err(|e| e.to_string())
                 })
@@ -374,6 +373,16 @@ fn toggle_sound(ticked: u8, sound: u8) -> u8 {
     } else {
         ticked | sound
     }
+}
+
+/// How many sound tracks the clip has, and what each holds where it holds its sounds
+/// apart and that is known.
+fn tracks_of(clip: &Path) -> (usize, Option<Vec<u8>>) {
+    let count = mp4::streams(clip).map_or(0, |streams| streams.sounds);
+    let held = (count > 1)
+        .then(|| tracks::held(count, mp4::sounds(clip)))
+        .flatten();
+    (count, held)
 }
 
 /// The clip's tracks that make the sounds `ticked` together and nothing else: of the

@@ -17,13 +17,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFMediaType_Video,
     MFSTARTUP_FULL, MFStartup, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{HSTRING, Interface};
+use windows::core::Interface;
 
-use crate::trim;
+use crate::{sharing, trim};
 
 /// A thumbnail fits inside this, keeping the clip's shape.
 const WIDTH: u32 = 480;
@@ -178,8 +178,10 @@ impl Stills {
             // ⚠️ Has the decoder hand each picture over as soon as it has it. Without
             // this the first picture after a seek took about a second to come.
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
+            // Not by its path, which would shut a mute out of the clip until the last
+            // picture along the player's bar was made.
             let reader: IMFSourceReader =
-                MFCreateSourceReaderFromURL(&HSTRING::from(clip.as_os_str()), &attributes)?;
+                MFCreateSourceReaderFromByteStream(&sharing::stream(clip)?, &attributes)?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(VIDEO, true)?;
 

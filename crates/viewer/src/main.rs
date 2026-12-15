@@ -25,6 +25,7 @@ mod player;
 mod release_notes;
 mod saving_audio;
 mod settings;
+mod sharing;
 mod system;
 mod theme;
 mod thumbnails;

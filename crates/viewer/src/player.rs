@@ -23,6 +23,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
 use crate::crop::{self, Area, Grip as CropGrip};
+use crate::mutes::Settled;
+use crate::sharing::SHARING_VIOLATION;
 use crate::video::{Happened, Video};
 use crate::volume::{self, Volume};
 use crate::widgets::{
@@ -154,8 +156,9 @@ const WRITE_WAIT: Duration = Duration::from_millis(50);
 /// picture of it finishes that one first.
 const FREE_TRIES: u32 = 10;
 const FREE_WAIT: Duration = Duration::from_millis(100);
-/// Windows' error for a file something else holds open.
-const SHARING_VIOLATION: i32 = 32;
+/// How long until a clip another program is reading is tried again, to write what was
+/// muted in it here.
+const HELD_WAIT: Duration = Duration::from_secs(1);
 
 /// The sounds a clip can hold apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +246,8 @@ pub enum Event {
     /// The player has let go of the clip at this path for another, and this is to be
     /// written into its file (`write_muted`): which of its sounds are muted.
     Left(PathBuf, Muted),
+    /// Which of the clip's sounds are muted was written into its file as it plays.
+    Muted(PathBuf),
     /// Compress was picked from the clip's menu. What comes of it is to be muted as the
     /// clip is here.
     Compress(ClipFile, Muted),
@@ -288,6 +293,16 @@ pub struct Player {
     muted: Muted,
     /// Which of them the clip's file says are muted.
     said: Muted,
+    /// One was muted or let be heard here, and that is not yet all written into the
+    /// clip's file, whatever `said` is: it is, as it plays (`write_sounds`).
+    unwritten: bool,
+    /// The clip's file, kept from being deleted or replaced while it is open here.
+    kept: Option<mutes::Kept>,
+    /// Leave to write into it, while that is being done.
+    writing: Option<mutes::Leave>,
+    /// What the clip's tracks hold (`apart`) was read of the file the engine has open.
+    /// Until then their places in it are not to change.
+    mapped: bool,
     /// The clip's file says it was compressed already, and its menu does not offer it.
     compressed: bool,
     /// The viewer has cut, compressed or cropped the clip, and its menu offers its
@@ -383,6 +398,7 @@ pub struct Player {
     _events: Task<()>,
     _pictures: Task<()>,
     _still: Task<()>,
+    _writing: Task<()>,
     _released: Subscription,
 }
 
@@ -412,6 +428,10 @@ impl Player {
             apart: None,
             muted: said,
             said,
+            unwritten: false,
+            kept: None,
+            writing: None,
+            mapped: false,
             compressed: about.compressed,
             edited: about.edited(),
             compressing: false,
@@ -462,6 +482,7 @@ impl Player {
             _events: Task::ready(()),
             _pictures: Task::ready(()),
             _still: Task::ready(()),
+            _writing: Task::ready(()),
             _released: cx.on_release(|this: &mut Self, cx| {
                 // Closed with the window and not left: what was muted is written here.
                 if let Some((clip, muted)) = this.leave() {
@@ -481,7 +502,8 @@ impl Player {
 
     /// Opens the clip's file afresh, paused at its start with the handles at its ends.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.video = None;
+        self.release_file();
+        self.mapped = false;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
         self.plays_on = false;
@@ -538,11 +560,16 @@ impl Player {
         let opened = own_window(window)
             .ok_or_else(|| "the window has no handle".to_owned())
             .and_then(|parent| {
+                // Kept first: nothing can take the file's place from here on, so what is
+                // read of it later is of the file the engine has.
+                let kept = mutes::Kept::new(&self.clip.path).map_err(|e| e.to_string())?;
                 Video::open(parent, &self.clip.path, muted, self.volume.heard(), events)
+                    .map(|video| (kept, video))
                     .map_err(|e| e.to_string())
             });
         match opened {
-            Ok(video) => {
+            Ok((kept, video)) => {
+                self.kept = Some(kept);
                 if self.covered {
                     video.show(false);
                 }
@@ -561,11 +588,16 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
-                // Read now that the clip is held open: its tracks change places when what
-                // is muted in it does (`mutes`), and cannot from here on.
+                // Read now that the clip is held open, and once: its tracks change places
+                // when what is muted in it does (`mutes`), which nothing but this player
+                // can do from here on, and the engine goes on counting them as they were
+                // when it opened it.
                 let marked = echo_core::mp4::sounds(&self.clip.path);
                 self.apart = held_apart(&video.tracks(), marked);
+                self.mapped = true;
                 self.sound(&video);
+                // Muted before the clip was this far, or as it was being saved.
+                self.write_sounds(cx);
                 if let Some(length) = video.length() {
                     self.length = length;
                     self.end = length;
@@ -665,25 +697,93 @@ impl Player {
     }
 
     /// Lets go of the clip's file for good, and gives what is then to be written into it
-    /// (`write_muted`): which of its sounds are muted, if that is not what the file says.
-    /// The file cannot be written while the clip is open to play. Nothing while a save is
-    /// under way: the cut is written muted as the clip is here.
+    /// (`write_muted`): which of its sounds are muted, if that was not all written as it
+    /// played. Nothing while a save is under way: the cut is written muted as the clip is
+    /// here.
     pub fn leave(&mut self) -> Option<(PathBuf, Muted)> {
         let muted = self.muted();
         // Nor for a clip that is being deleted: there is no file left to write it into.
-        if muted == self.said || self.busy() {
+        if (muted == self.said && !self.unwritten) || self.busy() {
             return None;
         }
-        self.said = muted;
         self.release_file();
+        (self.said, self.unwritten) = (muted, false);
         Some((self.clip.path.clone(), muted))
     }
 
-    /// Lets go of the clip's file: it cannot be written, moved or replaced while it is
-    /// held open to play, or while pictures are being made of it.
+    /// Writes into the clip's file which of its sounds are muted, as it plays, and has
+    /// other players play it without them (`mutes::settle_played`): it can be sent
+    /// somewhere or opened elsewhere with the player still open. What cannot be done as
+    /// it plays is done once it is left (`leave`).
+    fn write_sounds(&mut self, cx: &mut Context<Self>) {
+        // Not a clip something of ours is reading, or about to: its tracks would change
+        // places under it.
+        let spoken_for = self.busy() || self.compressing || self.under_box;
+        if !self.unwritten || !self.mapped || spoken_for || self.writing.is_some() {
+            return;
+        }
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        let leave = mutes::Leave::new(kept);
+        self.writing = Some(leave.clone());
+        let (clip, muted) = (self.clip.path.clone(), self.muted());
+        self._writing = cx.spawn(async move |this, cx| {
+            let settled = loop {
+                let (file, given) = (clip.clone(), leave.clone());
+                let settled = cx
+                    .background_spawn(async move {
+                        mutes::settle_played(&file, muted, &given).map_err(|e| e.to_string())
+                    })
+                    .await;
+                // Another program is reading it: again once it may have done.
+                if matches!(settled, Ok(Settled::Held)) && !leave.taken_back() {
+                    cx.background_executor().timer(HELD_WAIT).await;
+                    continue;
+                }
+                break settled;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if leave.taken_back() {
+                    return;
+                }
+                this.writing = None;
+                match settled {
+                    Ok(Settled::Done | Settled::Never) => {
+                        (this.said, this.unwritten) = (muted, false);
+                        if let Ok(file) = std::fs::metadata(&clip) {
+                            this.clip.size = file.len();
+                        }
+                    }
+                    Ok(Settled::Held | Settled::Later) => {}
+                    Err(e) => eprintln!(
+                        "what is muted in {} was not written as it plays: {e}",
+                        clip.display()
+                    ),
+                }
+                cx.emit(Event::Muted(clip));
+                cx.notify();
+            });
+        });
+    }
+
+    /// Stops what is muted being written into the clip's file. Whatever is left of it is
+    /// still to be written. Nothing changes the file after this.
+    fn stop_writing(&mut self) {
+        if let Some(leave) = self.writing.take() {
+            leave.take_back();
+        }
+    }
+
+    /// Lets go of the clip's file: it cannot be moved or replaced while it is held open
+    /// to play.
     fn release_file(&mut self) {
+        self.stop_writing();
         if let Some(video) = self.video.take() {
             video.close();
+        }
+        if let Some(kept) = self.kept.take() {
+            kept.let_go();
         }
         self.making = None;
         self.playing = false;
@@ -692,6 +792,7 @@ impl Player {
     /// Stands still while the clip is saved or compressed, letting go of its file if
     /// that is to replace it.
     fn stand_still(&mut self, let_go: bool) {
+        self.stop_writing();
         if let Some(video) = &self.video {
             video.pause();
         }
@@ -731,6 +832,10 @@ impl Player {
                 self.sound_due = true;
             }
         }
+        // What was being written is of the sounds as they were before this.
+        self.stop_writing();
+        self.unwritten = true;
+        self.write_sounds(cx);
         cx.notify();
     }
 
@@ -897,8 +1002,12 @@ impl Player {
                 self.sounds_list = false;
                 cx.notify();
             }
-        } else if let Some(video) = &self.video {
-            video.cut(None);
+        } else {
+            if let Some(video) = &self.video {
+                video.cut(None);
+            }
+            // What was muted just before the box came up.
+            self.write_sounds(cx);
         }
     }
 
@@ -1150,6 +1259,8 @@ impl Player {
                     video.pause();
                 }
                 self.playing = false;
+                // The box reads what the clip holds.
+                self.stop_writing();
                 cx.emit(Event::Compress(self.clip.clone(), self.muted()));
             }
             ClipAction::Compress => {}
@@ -1163,6 +1274,8 @@ impl Player {
                     video.pause();
                 }
                 self.playing = false;
+                // The box reads what the clip's tracks hold, and then the tracks.
+                self.stop_writing();
                 let kept = self.trimmed().then(|| {
                     (
                         Duration::from_secs_f64(self.start),
@@ -1261,6 +1374,7 @@ impl Player {
                         let said = echo_core::mp4::about(&clip).muted;
                         this.said = said;
                         this.muted = said;
+                        this.unwritten = false;
                         if let Ok(file) = std::fs::metadata(&clip) {
                             this.clip.size = file.len();
                             this.clip.saved = file.modified().unwrap_or(this.clip.saved);
@@ -1624,6 +1738,7 @@ impl Player {
                 if let_go {
                     self.open(window, cx);
                 }
+                self.write_sounds(cx);
                 cx.notify();
             }
         }
@@ -1650,7 +1765,7 @@ impl Player {
                     cx.emit(Event::Left(clip, muted));
                 }
                 // The cut's file says what the cut was given.
-                self.said = muted;
+                (self.said, self.unwritten) = (muted, self.muted() != muted);
                 let file = std::fs::metadata(&cut).ok();
                 self.clip = ClipFile {
                     size: file.as_ref().map_or(self.clip.size, |file| file.len()),
@@ -1671,6 +1786,7 @@ impl Player {
                     self.open(window, cx);
                     self.crop = crop;
                 }
+                self.write_sounds(cx);
             }
         }
         cx.notify();

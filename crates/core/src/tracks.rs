@@ -147,10 +147,23 @@ pub enum Lead {
 /// open is a sharing violation and left as it was, and nothing can open one whose tracks
 /// have moved and which does not say so yet.
 pub fn lead(path: &Path) -> io::Result<Lead> {
+    lead_sharing(path, 0)
+}
+
+/// As [`lead`], of a clip that is open to play in a way that lets it be written. Others
+/// can go on reading it meanwhile, though one opened in the millisecond its tracks take
+/// to move may find them half moved. Still a sharing violation where anything has it open
+/// in a way that does not let it be written, as most programs reading it do.
+pub fn lead_while_played(path: &Path) -> io::Result<Lead> {
+    const FILE_SHARE_READ: u32 = 1;
+    lead_sharing(path, FILE_SHARE_READ)
+}
+
+fn lead_sharing(path: &Path, share: u32) -> io::Result<Lead> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .share_mode(0)
+        .share_mode(share)
         .open(path)?;
     let details = file.metadata()?;
     let length = details.len();

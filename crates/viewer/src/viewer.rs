@@ -765,6 +765,10 @@ impl Viewer {
                         .update(cx, |gallery, cx| gallery.forget(clip, cx));
                 }
                 player::Event::Left(clip, muted) => this.write_muted(clip.clone(), *muted, cx),
+                player::Event::Muted(clip) => {
+                    this.gallery
+                        .update(cx, |gallery, cx| gallery.read_again(clip, cx));
+                }
                 player::Event::Compress(clip, muted) => {
                     this.compress(clip.clone(), Some(*muted), window, cx);
                 }

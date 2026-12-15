@@ -32,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BSTR, Interface, Result, implement, w};
 
+use crate::sharing;
+
 /// What the engine says has happened. It says so on a thread of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Happened {
@@ -129,8 +131,13 @@ impl Video {
                 // Before the clip is given, so not one sample of it is heard.
                 engine.SetMuted(muted)?;
                 engine.SetVolume(volume.clamp(0., 1.))?;
-                engine.SetSource(&BSTR::from(clip.to_string_lossy().as_ref()))?;
-                engine.Load()?;
+                // Through a stream of ours, so that the clip's file can be written while it
+                // plays. ⚠️ `Load` is not called: the engine loads what it is given by
+                // itself, and told to, drops the stream and opens the name in its place.
+                // The name only says what kind of file it is.
+                engine
+                    .cast::<IMFMediaEngineEx>()?
+                    .SetSourceFromByteStream(&sharing::stream(clip)?, &BSTR::from("clip.mp4"))?;
                 Ok(engine)
             })();
             match engine {
@@ -619,6 +626,116 @@ mod tests {
             assert_eq!(now, expected);
         }
         std::fs::remove_file(&clip).unwrap();
+    }
+
+    /// A clip of 20 minutes goes on playing, to wherever it is moved and to its end, with
+    /// all that its file says of where its frames are wiped under it and then the file
+    /// itself replaced: the engine reads that once, as it opens the clip, which is what
+    /// lets a mute be written while the clip plays. Nothing shows and nothing is heard:
+    /// `cargo test -p echo-viewer written_under_it -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn a_clip_plays_on_with_its_file_written_under_it() {
+        use std::os::windows::fs::FileExt;
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let folder = std::env::temp_dir().join("echo-written-under");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("clip.mp4");
+        let mut made = std::process::Command::new(crate::compress::program().expect("ffmpeg"));
+        made.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=1200"])
+            .args(["-f", "lavfi", "-t", "1200", "-i", "sine=f=440:r=48000"])
+            .args(["-f", "lavfi", "-t", "1200", "-i", "sine=f=880:r=48000"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "30"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac"]);
+        let done = made.arg(&clip).creation_flags(CREATE_NO_WINDOW).status();
+        assert!(done.unwrap().success());
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (events, mut happened) = mpsc::unbounded();
+        let kept = sharing::keep(&clip).unwrap();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 0., events).unwrap();
+        let seen = reported(
+            &mut happened,
+            Some(Happened::Ready),
+            Duration::from_secs(10),
+        );
+        assert!(seen.contains(&Happened::Ready), "not ready: {seen:?}");
+
+        // Where the `moov` box is, and how long.
+        let bytes = std::fs::read(&clip).unwrap();
+        let (mut at, mut moov) = (0, None);
+        while at + 8 <= bytes.len() {
+            let mut size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            if size == 1 {
+                size = u64::from_be_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+            }
+            if &bytes[at + 4..at + 8] == b"moov" {
+                moov = Some((at, size));
+            }
+            at += size;
+        }
+        let (at, size) = moov.unwrap();
+        println!(
+            "{} bytes, of which {size} say where its frames are",
+            bytes.len()
+        );
+        let written = std::fs::File::options().write(true).open(&clip).unwrap();
+        let mut wiped = 8;
+        while wiped < size {
+            let part = (size - wiped).min(1 << 20);
+            wiped += written
+                .seek_write(&vec![0; part], (at + wiped) as u64)
+                .unwrap();
+        }
+        drop(written);
+
+        let mut to = |video: &Video, seconds: f64| {
+            video.seek(seconds);
+            let seen = reported(
+                &mut happened,
+                Some(Happened::Sought),
+                Duration::from_secs(5),
+            );
+            assert!(seen.contains(&Happened::Sought), "{seconds}: {seen:?}");
+            std::thread::sleep(Duration::from_millis(700));
+            let now = video.position();
+            println!("moved to {seconds}, {now:.2} after 0.7 s of play");
+            assert!(now > seconds + 0.2 && now < seconds + 2., "{now}");
+        };
+        video.play();
+        for seconds in [900., 60., 1100., 400.] {
+            to(&video, seconds);
+        }
+        video.play_sound_track(1);
+        to(&video, 700.);
+        video.play_sound_track(0);
+
+        // Kept, it can be neither deleted nor replaced; let go of, it is replaced.
+        assert!(std::fs::remove_file(&clip).is_err());
+        let other = folder.join("other.mp4");
+        std::fs::write(&other, b"not a clip").unwrap();
+        assert!(std::fs::rename(&other, &clip).is_err());
+        drop(kept);
+        std::fs::rename(&other, &clip).unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), b"not a clip");
+        for seconds in [200., 1000., 10.] {
+            to(&video, seconds);
+        }
+        // ⚠️ With more than one sound track the engine, however it is given the clip, runs
+        // on past the end and says nothing of it. The player stops it there itself.
+        video.seek(1198.);
+        let seen = reported(&mut happened, None, Duration::from_secs(3));
+        assert!(!seen.contains(&Happened::Failed));
+        assert!(video.position() > 1199.9, "{}", video.position());
+        video.close();
+        // Nothing holds it once the clip is closed.
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -10,28 +10,33 @@
 //! again here. A player that lets its user pick the sound track can still play it.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use echo_core::mp4::{self, Streams};
+use echo_core::mp4::{self, Muted, Streams};
 use echo_core::tracks::{self, Lead};
 
 use crate::compress::{self, Stop};
+use crate::sharing::{self, SHARING_VIOLATION};
 use crate::trim::Problem;
 
 /// Room left on the drive after a clip is written again: the recorder may be writing too.
 const ROOM_LEFT: u64 = 2 * 1024 * 1024 * 1024;
-/// The largest clip written again as the window closes, which waits for it. A larger one
-/// is left for the next time the viewer opens.
-const CLOSING_LIMIT: u64 = 1024 * 1024 * 1024;
+/// The largest clip written again as the window closes, which waits for it, or while it
+/// plays, off the same drive. A larger one is left for once the player has let go of it,
+/// or for the next time the viewer opens.
+const PROMPT_LIMIT: u64 = 1024 * 1024 * 1024;
+/// How long after a mute a clip being played is written again for it, so that a sound
+/// muted straight after another is written with it.
+const SETTLES: Duration = Duration::from_millis(400);
 /// How many times a file just written is tried while something has it open, and how far
 /// apart.
 const TRIES: u32 = 10;
 const WAIT: Duration = Duration::from_millis(50);
-/// Windows' error for a file something else holds open.
-const SHARING_VIOLATION: i32 = 32;
 
 /// What came of it, when nothing went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +48,87 @@ pub enum Settled {
     Held,
     /// It cannot be: the clip does not say what its sound tracks hold.
     Never,
+    /// Not while it plays: it is for once the player has let go of it.
+    Later,
+}
+
+/// A clip open in the player, kept from being deleted, moved or replaced by anything but
+/// a mute of its own. Let go of when dropped, and by [`Kept::let_go`].
+#[derive(Clone)]
+pub struct Kept(Arc<Mutex<Option<File>>>);
+
+impl Kept {
+    pub fn new(clip: &Path) -> io::Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(Some(sharing::keep(clip)?)))))
+    }
+
+    /// Lets go of the file, once a change being made to it at this moment is.
+    pub fn let_go(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Leave to write what is muted into a clip while it plays, until it is taken back:
+/// something else is to read or write the clip, or another sound was muted.
+#[derive(Clone)]
+pub struct Leave {
+    kept: Kept,
+    stop: Stop,
+}
+
+impl Leave {
+    pub fn new(kept: &Kept) -> Self {
+        Self {
+            kept: kept.clone(),
+            stop: Stop::default(),
+        }
+    }
+
+    /// Nothing is changed in the clip under this from here on. Waits out a change being
+    /// made at this moment, which is a few milliseconds' work.
+    pub fn take_back(&self) {
+        self.stop.stop();
+        drop(self.kept.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn taken_back(&self) -> bool {
+        self.stop.asked()
+    }
+
+    /// Makes one change to the clip, or none if leave was taken back.
+    fn change<T>(&self, change: impl FnOnce(&mut Option<File>) -> T) -> Option<T> {
+        let mut kept = self.kept.0.lock().unwrap_or_else(|e| e.into_inner());
+        (!self.taken_back() && kept.is_some()).then(|| change(&mut kept))
+    }
+}
+
+/// Writes into a clip being played which of its sounds are muted, and has other players
+/// play it without them, as [`settle`] does. The player goes on playing it as it opened
+/// it, whatever its tracks' places in the file are from here on. Off the window's thread.
+pub fn settle_played(clip: &Path, muted: Muted, leave: &Leave) -> Result<Settled, Problem> {
+    let led = leave.change(|_| {
+        mp4::mark_muted(clip, muted)?;
+        tracks::lead_while_played(clip)
+    });
+    let sounds = match led {
+        None => return Ok(Settled::Later),
+        Some(Ok(Lead::First)) => return Ok(Settled::Done),
+        Some(Ok(Lead::Unknown)) => return Ok(Settled::Never),
+        Some(Ok(Lead::Missing(sounds))) => sounds,
+        Some(Err(e)) if e.raw_os_error() == Some(SHARING_VIOLATION) => return Ok(Settled::Held),
+        Some(Err(e)) => return Err(e.into()),
+    };
+    if fs::metadata(clip)?.len() > PROMPT_LIMIT {
+        return Ok(Settled::Later);
+    }
+    std::thread::sleep(SETTLES);
+    if leave.taken_back() {
+        return Ok(Settled::Later);
+    }
+    match add_first(clip, &sounds, Some(leave)) {
+        Err(_) if leave.taken_back() => Ok(Settled::Later),
+        added => added,
+    }
 }
 
 /// Has the first sound track of `clip` hold what is heard of it with its mutes. Off the
@@ -54,7 +140,7 @@ pub fn settle(clip: &Path) -> Result<Settled, Problem> {
     match tracks::lead(clip) {
         Ok(Lead::First) => Ok(Settled::Done),
         Ok(Lead::Unknown) => Ok(Settled::Never),
-        Ok(Lead::Missing(sounds)) => add_first(clip, &sounds),
+        Ok(Lead::Missing(sounds)) => add_first(clip, &sounds, None),
         Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => Ok(Settled::Held),
         Err(e) => Err(e.into()),
     }
@@ -83,7 +169,7 @@ pub fn settle_made(made: &Path) {
 /// As [`settle_made`], of a clip let go of as the window closes, unless it is so large
 /// that the window's going would wait on it.
 pub fn settle_on_closing(clip: &Path) {
-    if fs::metadata(clip).is_ok_and(|file| file.len() <= CLOSING_LIMIT) {
+    if fs::metadata(clip).is_ok_and(|file| file.len() <= PROMPT_LIMIT) {
         settle_made(clip);
     }
 }
@@ -99,16 +185,19 @@ fn held_open(file: &Path) -> bool {
         .is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
-/// What of a clip must be as it was for what was made of it to take its place.
-fn state(clip: &Path) -> Option<(u64, std::time::SystemTime, u8, Option<Vec<u8>>)> {
+/// What of a clip must be as it was for what was made of it to take its place: its
+/// length, its date, what is muted in it and what its tracks hold.
+type State = (u64, std::time::SystemTime, u8, Option<Vec<u8>>);
+
+fn state(clip: &Path) -> Option<State> {
     let file = fs::metadata(clip).ok()?;
     let muted = mp4::about(clip).muted.byte();
     Some((file.len(), file.modified().ok()?, muted, mp4::sounds(clip)))
 }
 
 /// Writes `clip` again with one more sound track before its others: `sounds` of them
-/// together, or silence for none.
-fn add_first(clip: &Path, sounds: &[usize]) -> Result<Settled, Problem> {
+/// together, or silence for none. `played` is the leave to, of a clip the player has open.
+fn add_first(clip: &Path, sounds: &[usize], played: Option<&Leave>) -> Result<Settled, Problem> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let program = compress::program().ok_or("ffmpeg, which mixes the sounds, was not found")?;
     let before = state(clip).ok_or("the clip could not be read")?;
@@ -128,12 +217,15 @@ fn add_first(clip: &Path, sounds: &[usize]) -> Result<Settled, Problem> {
         &program,
         &arguments(clip, &partial, &holds, sounds, length),
         length,
-        &Stop::default(),
+        &played.map_or_else(Stop::default, |leave| leave.stop.clone()),
         &mut |_| {},
     )
     .map_err(|e| e.to_string().into())
     .and_then(|()| finish(clip, &partial, holds, &held, sounds, length))
     .and_then(|()| {
+        if let Some(leave) = played {
+            return swap_played(clip, &partial, &before, leave);
+        }
         // Opened, muted otherwise or written over while this was made: it is not of the
         // clip as it now is.
         if held_open(clip) || state(clip).as_ref() != Some(&before) {
@@ -154,6 +246,36 @@ fn add_first(clip: &Path, sounds: &[usize]) -> Result<Settled, Problem> {
         let _ = fs::remove_file(&partial);
     }
     made
+}
+
+/// Puts what was written in the place of a clip being played, which the player goes on
+/// reading as it was, and keeps the new file as it kept the old. Not if the clip is no
+/// longer as it was `before`, or something else has it open in a way that does not allow
+/// it: that is then for once the player has let go.
+fn swap_played(
+    clip: &Path,
+    made: &Path,
+    before: &State,
+    leave: &Leave,
+) -> Result<Settled, Problem> {
+    File::options()
+        .write(true)
+        .open(made)?
+        .set_modified(before.1)?;
+    let swapped = leave.change(|kept| {
+        if state(clip).as_ref() != Some(before) {
+            return false;
+        }
+        *kept = None;
+        let swapped = fs::rename(made, clip).is_ok();
+        *kept = sharing::keep(clip).ok();
+        swapped
+    });
+    Ok(if swapped == Some(true) {
+        Settled::Done
+    } else {
+        Settled::Later
+    })
 }
 
 /// Checks what was written is the clip with one more sound track, and gives it what the
@@ -477,6 +599,128 @@ mod tests {
             began.elapsed()
         );
         assert!(!mp4::about(&clip).out_of_place);
+    }
+
+    /// A clip playing in Windows' engine, with the pictures along its bar being made, is
+    /// written each mute as it is made, and plays on. Nothing shows and nothing is heard:
+    /// `cargo test -p echo-viewer written_as_it_plays -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn a_mute_is_written_as_it_plays() {
+        use std::time::Instant;
+
+        use futures::channel::mpsc;
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+        use crate::video::{Happened, Video};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let folder = std::env::temp_dir().join("echo-mutes-played");
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("clip.mp4");
+        let h264 = ["-c:v", "libx264", "-preset", "ultrafast"];
+        pattern(&clip, &tracks::layout(PC | MIC | DISCORD), &h264);
+        let date = fs::metadata(&clip).unwrap().modified().unwrap();
+
+        let kept = Kept::new(&clip).unwrap();
+        let (events, mut happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 0., events).unwrap();
+        let since = Instant::now();
+        loop {
+            match happened.try_recv() {
+                Ok(Happened::Ready) => break,
+                Ok(Happened::Failed) => panic!("the engine cannot play it"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(since.elapsed() < Duration::from_secs(10), "never ready");
+        }
+        let stills = crate::thumbnails::Stills::open(&clip, (192, 108)).unwrap();
+        video.play();
+
+        let mut last = 0.;
+        for muted in [
+            MIC | DISCORD,
+            MIC,
+            0,
+            DISCORD,
+            PC | MIC | DISCORD,
+            MIC,
+            PC,
+            0,
+        ] {
+            let began = Instant::now();
+            let settled = settle_played(&clip, Muted::from_byte(muted), &Leave::new(&kept));
+            let took = began.elapsed();
+            assert_eq!(settled.unwrap(), Settled::Done, "{muted:03b}");
+            let left = tones(&clip, "0:a:0");
+            println!("muted {muted:03b} in {took:?}: others play {left:03b}");
+            assert_eq!(left, (PC | MIC | DISCORD) & !muted);
+            let about = mp4::about(&clip);
+            assert_eq!(about.muted.byte(), muted);
+            assert!(!about.out_of_place);
+            assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), date);
+            // Still kept, and still playing as it was opened.
+            assert!(fs::remove_file(&clip).is_err());
+            if video.position() > 2.5 {
+                video.seek(0.);
+                std::thread::sleep(Duration::from_millis(300));
+                last = 0.;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            let now = video.position();
+            assert!(now > last, "stuck at {now}");
+            last = now;
+            assert_eq!(video.tracks().len(), 5);
+            stills.at(Duration::from_secs(2)).unwrap();
+        }
+
+        // One taken back changes nothing more, though it was under way.
+        let fresh = folder.join("fresh.mp4");
+        pattern(&fresh, &tracks::layout(PC | MIC | DISCORD), &h264);
+        let kept_fresh = Kept::new(&fresh).unwrap();
+        let leave = Leave::new(&kept_fresh);
+        let (path, given) = (fresh.clone(), leave.clone());
+        let under_way = std::thread::spawn(move || {
+            settle_played(&path, Muted::from_byte(MIC), &given).map_err(|e| e.to_string())
+        });
+        std::thread::sleep(SETTLES + Duration::from_millis(40));
+        leave.take_back();
+        let then = fs::read(&fresh).unwrap();
+        assert_eq!(under_way.join().unwrap(), Ok(Settled::Later));
+        assert_eq!(fs::read(&fresh).unwrap(), then);
+        assert_eq!(
+            settle_played(&fresh, Muted::from_byte(0), &leave).unwrap(),
+            Settled::Later
+        );
+        assert_eq!(fs::read(&fresh).unwrap(), then);
+
+        // Read by a program that shuts writers out, it waits.
+        use std::os::windows::fs::OpenOptionsExt;
+        let reading = File::options().read(true).share_mode(1).open(&fresh);
+        let again = Leave::new(&kept_fresh);
+        assert_eq!(
+            settle_played(&fresh, Muted::from_byte(0), &again).unwrap(),
+            Settled::Held
+        );
+        assert_eq!(fs::read(&fresh).unwrap(), then);
+        drop(reading);
+        kept_fresh.let_go();
+
+        // Let go of, nothing has either open.
+        drop(stills);
+        video.close();
+        kept.let_go();
+        assert!(!held_open(&clip) && !held_open(&fresh));
+        let left: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|file| file.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     /// A clip held open to play is left as it was, and done once it is let go of.
