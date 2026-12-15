@@ -157,7 +157,7 @@ const WRITE_WAIT: Duration = Duration::from_millis(50);
 const FREE_TRIES: u32 = 10;
 const FREE_WAIT: Duration = Duration::from_millis(100);
 /// How long after the engine says a clip is ready its picture is shown, should the
-/// engine never say its first picture is: that came 25 to 30 ms after on a 1440p clip.
+/// engine never say its first picture is: that came 25 to 41 ms after on a 1440p clip.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
 /// How long the card's picture stays drawn under the engine's once that is on the window.
 const POSTER_STAYS: Duration = Duration::from_millis(100);
@@ -522,15 +522,29 @@ impl Player {
                 }
             }),
         };
-        player.open(window, cx);
-        // After the clip is opened, which lets go of any picture of the file before.
-        player.poster = poster;
+        player.open_on(poster, window, cx);
         window.focus(&player.keys, cx);
         player
     }
 
     /// Opens the clip's file afresh, paused at its start with the handles at its ends.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A clip opened again is another file, or this one changed: the card's picture
+        // is of the file as it was.
+        self.open_on(None, window, cx);
+    }
+
+    /// Opens the clip's file as `open` does. With `poster`, the clip's picture as its
+    /// card showed it, that is drawn where the clip will show until the engine has the
+    /// clip's first picture, and the engine's window is kept off this one until then.
+    /// With none there is nothing to show meanwhile, and the window is on this one from
+    /// the start.
+    fn open_on(
+        &mut self,
+        poster: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.release_file();
         self.mapped = false;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
@@ -549,9 +563,8 @@ impl Player {
         self.crop = None;
         // A new engine shows the whole picture.
         (self.zoom, self.pan_hold, self.panned) = (Zoom::default(), None, false);
-        // Its window shows once it has the clip's first picture. The card's picture is
-        // of the file as it was, and a clip opened again has none in its place.
-        (self.first_frame, self.poster) = (false, None);
+        // Over the card's picture, the engine's window waits for the clip's first one.
+        (self.first_frame, self.poster) = (poster.is_none(), poster);
         (self._first_frame, self._poster) = (Task::ready(()), Task::ready(()));
         self.picture_size = echo_core::mp4::streams(&self.clip.path).and_then(|holds| holds.size);
         // Read each time: the file may be another, compressed since or a cut of this one.
@@ -604,10 +617,10 @@ impl Player {
         match opened {
             Ok((kept, video)) => {
                 self.kept = Some(kept);
-                if self.covered {
-                    video.show(false);
-                }
                 self.video = Some(Rc::new(video));
+                // Made hidden: on this window now, unless it waits for its first picture
+                // or something of the window's own shows where it is.
+                self.show_picture();
             }
             Err(e) => {
                 self.problem
