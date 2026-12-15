@@ -479,7 +479,8 @@ mod tests {
 
     #[test]
     fn a_recorder_on_its_way_out_is_waited_for_only_so_long() {
-        let name = format!("Local\\Echo.Test.Stopping.{}", std::process::id());
+        // A name of this test's own: tests run side by side.
+        let name = format!("Local\\Echo.Test.Patience.{}", std::process::id());
         // None on its way out: no wait at all.
         let asked = Instant::now();
         assert!(!named(&name));
