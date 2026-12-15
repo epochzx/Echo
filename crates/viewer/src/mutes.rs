@@ -723,6 +723,62 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// Has the clip named by `ECHO_TEST_CLIP`, a copy of one the recorder wrote, play in
+    /// Windows' engine and be muted each way there is meanwhile, with no window and no
+    /// sound: `cargo test -p echo-viewer real_clip_is_muted_as -- --ignored --nocapture`.
+    /// Prints only times and what the file says of itself. ⚠️ It writes into the clip.
+    #[test]
+    #[ignore = "writes into the clip named by ECHO_TEST_CLIP"]
+    fn a_real_clip_is_muted_as_it_plays() {
+        use futures::channel::mpsc;
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+        use crate::video::{Happened, Video};
+
+        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("ECHO_TEST_CLIP"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let count = mp4::streams(&clip).unwrap().sounds;
+        let all = tracks::sounds(&tracks::held(count, mp4::sounds(&clip)).unwrap());
+        let kept = Kept::new(&clip).unwrap();
+        let (events, mut happened) = mpsc::unbounded();
+        let video = Video::open(HWND_MESSAGE, &clip, true, 0., events).unwrap();
+        let since = std::time::Instant::now();
+        while !matches!(happened.try_recv(), Ok(Happened::Ready)) {
+            assert!(since.elapsed() < Duration::from_secs(10), "never ready");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("ready after {:?}, {:?}", since.elapsed(), video.length());
+        let opened = video.tracks();
+        for muted in [0, PC, MIC, DISCORD, MIC | DISCORD, PC | MIC | DISCORD, 0] {
+            if muted & !all != 0 {
+                continue;
+            }
+            video.seek(1.);
+            video.play();
+            let began = std::time::Instant::now();
+            let settled = settle_played(&clip, Muted::from_byte(muted), &Leave::new(&kept));
+            let took = began.elapsed();
+            assert_eq!(settled.unwrap(), Settled::Done);
+            let count = mp4::streams(&clip).unwrap().sounds;
+            let first = tracks::held(count, mp4::sounds(&clip)).unwrap()[0];
+            println!("muted {muted:03b} in {took:?}: the first track holds {first:04b}");
+            assert_eq!(first, tracks::wanted(all, muted));
+            std::thread::sleep(Duration::from_millis(500));
+            let at = video.position();
+            assert!(at > 1.2, "stuck at {at}");
+            assert_eq!(video.tracks().len(), opened.len());
+        }
+        while let Ok(said) = happened.try_recv() {
+            assert_ne!(said, Happened::Failed);
+        }
+        video.close();
+        kept.let_go();
+        assert!(!held_open(&clip));
+    }
+
     /// A clip held open to play is left as it was, and done once it is let go of.
     #[test]
     #[ignore = "needs ffmpeg"]
