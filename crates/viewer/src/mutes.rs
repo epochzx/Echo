@@ -26,6 +26,10 @@ const ROOM_LEFT: u64 = 2 * 1024 * 1024 * 1024;
 /// The largest clip written again as the window closes, which waits for it. A larger one
 /// is left for the next time the viewer opens.
 const CLOSING_LIMIT: u64 = 1024 * 1024 * 1024;
+/// How many times a file just written is tried while something has it open, and how far
+/// apart.
+const TRIES: u32 = 10;
+const WAIT: Duration = Duration::from_millis(50);
 /// Windows' error for a file something else holds open.
 const SHARING_VIOLATION: i32 = 32;
 
@@ -62,9 +66,18 @@ pub fn settle_made(made: &Path) {
     if !mp4::about(made).out_of_place {
         return;
     }
-    if let Err(e) = settle(made) {
-        eprintln!("other players play what is muted in the clip: {e}");
+    // A virus scanner, say, may have a file just written open for a moment.
+    for _ in 0..TRIES {
+        match settle(made) {
+            Ok(Settled::Held) => std::thread::sleep(WAIT),
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("other players play what is muted in the clip: {e}");
+                return;
+            }
+        }
     }
+    eprintln!("other players play what is muted in the clip: something has it open");
 }
 
 /// As [`settle_made`], of a clip let go of as the window closes, unless it is so large

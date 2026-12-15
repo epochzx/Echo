@@ -90,7 +90,7 @@ pub struct Gallery {
     /// The clips this was tried on, by what was muted in them then: not tried again until
     /// that changes.
     tried: HashMap<PathBuf, u8>,
-    /// Those that were open when it was, tried again once the folders are next read.
+    /// Those that were open when it was, tried again at the window's next look.
     open: HashSet<PathBuf>,
     /// Each game's logo, keyed by its clip folder name; `None` once looked for and not found.
     logos: HashMap<String, Option<Arc<RenderImage>>>,
@@ -398,6 +398,9 @@ impl Gallery {
         if in_place && self.watch.as_ref().is_some_and(folders::Watch::hearing) {
             if format::day_of(SystemTime::now()) != self.today {
                 self.refresh(cx);
+            } else if !self.open.is_empty() {
+                self.open.clear();
+                self.settle_sounds(cx);
             }
             return;
         }

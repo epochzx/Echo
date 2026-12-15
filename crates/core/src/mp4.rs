@@ -341,7 +341,7 @@ fn original_in(file: &mut (impl Read + Seek), length: u64) -> Option<Original> {
     original
 }
 
-fn sounds_mark_in(
+pub(crate) fn sounds_mark_in(
     file: &mut (impl Read + Write + Seek),
     length: u64,
     held: &[u8],
@@ -364,7 +364,7 @@ fn sounds_mark_in(
     }
 }
 
-fn sounds_in(file: &mut (impl Read + Seek), length: u64) -> Option<Vec<u8>> {
+pub(crate) fn sounds_in(file: &mut (impl Read + Seek), length: u64) -> Option<Vec<u8>> {
     let mut held = None;
     let _ = each_box(file, length, |kind, contents, file| {
         if contents <= SOUNDS_LIMIT && our_box(kind, contents, file)? == Some(SOUNDS) {
@@ -433,7 +433,7 @@ fn mark_in(file: &mut (impl Read + Write + Seek), length: u64, name: &[u8; 16]) 
     add_box(file, length, whole, name, &[])
 }
 
-fn streams_in(file: &mut (impl Read + Seek), length: u64) -> Option<Streams> {
+pub(crate) fn streams_in(file: &mut (impl Read + Seek), length: u64) -> Option<Streams> {
     let mut streams = None;
     let _ = each_box(file, length, |kind, contents, file| {
         if kind == b"moov" && contents <= MOOV_LIMIT {
@@ -587,7 +587,7 @@ fn add_box(
 
 /// The one named `moov` describes the clip, and of that only its movie header is read: the
 /// tables beside it and the frames themselves, nearly all of the file, are stepped over.
-fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
+pub(crate) fn about_in(file: &mut (impl Read + Seek), length: u64) -> About {
     let mut about = About::default();
     let mut held: Option<Vec<u8>> = None;
     // A file that stops making sense part of the way through keeps what it said until then.

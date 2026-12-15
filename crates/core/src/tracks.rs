@@ -21,6 +21,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::mp4;
@@ -140,16 +141,27 @@ pub enum Lead {
 /// Makes the sound track that holds what is heard of the clip at `path`, with the sounds
 /// its file says are muted left out, the first, which is the one other players play. No
 /// frame moves: the tracks' descriptions change places, and the file keeps its length
-/// (but for a box saying what each track holds, where it had none) and its date. Nothing
-/// must hold the clip open.
+/// (but for a box saying what each track holds, where it had none) and its date.
+///
+/// ⚠️ The file is held alone from the first look to the last byte: a clip something has
+/// open is a sharing violation and left as it was, and nothing can open one whose tracks
+/// have moved and which does not say so yet.
 pub fn lead(path: &Path) -> io::Result<Lead> {
-    let count = mp4::streams(path).map_or(0, |streams| streams.sounds);
-    let marked = mp4::sounds(path);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)?;
+    let details = file.metadata()?;
+    let length = details.len();
+    let count = mp4::streams_in(&mut file, length).map_or(0, |streams| streams.sounds);
+    let marked = mp4::sounds_in(&mut file, length);
     let said = marked.as_ref().is_some_and(|marked| marked.len() == count);
     let Some(mut held) = held(count, marked) else {
         return Ok(Lead::Unknown);
     };
-    let wanted = wanted(sounds(&held), mp4::about(path).muted.byte());
+    let muted = mp4::about_in(&mut file, length).muted;
+    let wanted = wanted(sounds(&held), muted.byte());
     let Some(at) = held.iter().position(|held| *held == wanted) else {
         return Ok(match tracks_for(&held, wanted) {
             Some(tracks) => Lead::Missing(tracks),
@@ -160,13 +172,11 @@ pub fn lead(path: &Path) -> io::Result<Lead> {
     if at == 0 {
         return Ok(Lead::First);
     }
-    let saved = path.metadata()?.modified()?;
     // Said before anything moves: what the tracks hold is guessed by their usual order
     // in a file that does not say.
     if !said {
-        mp4::mark_sounds(path, &held)?;
+        mp4::sounds_mark_in(&mut file, length, &held)?;
     }
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
     edit_moov(&mut file, length, |moov| {
         bring_first(moov, at)?;
@@ -174,13 +184,9 @@ pub fn lead(path: &Path) -> io::Result<Lead> {
         turn_off_extra_sound_tracks(moov);
         Ok(())
     })?;
-    drop(file);
     held[..=at].rotate_right(1);
-    mp4::mark_sounds(path, &held)?;
-    OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_modified(saved)?;
+    mp4::sounds_mark_in(&mut file, length, &held)?;
+    file.set_modified(details.modified()?)?;
     Ok(Lead::First)
 }
 
@@ -988,6 +994,21 @@ mod tests {
             assert_eq!(says(&path).0[0], 192_000);
             std::fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn a_clip_something_has_open_is_not_touched() {
+        let path = four("open", false);
+        mp4::mark_muted(&path, mp4::Muted::from_byte(MIC | DISCORD)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let open = File::open(&path).unwrap();
+        // Windows' error for a file something else holds open.
+        assert_eq!(lead(&path).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(open);
+        assert_eq!(lead(&path).unwrap(), Lead::First);
+        assert_eq!(mp4::sounds(&path).unwrap()[0], PC);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
