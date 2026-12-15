@@ -179,15 +179,19 @@ configure=(
 )
 
 cd "$work/ffmpeg"
-# Everything linked in: no DLL of the compiler's goes beside it. No time of linking
-# written in: without it two builds of these sources are the same file, byte for byte.
+# Everything linked in: no DLL of the compiler's goes beside it.
+# ⚠️ No time of building written in, so two builds of these sources are the same file,
+# byte for byte: the linker is told to leave it out and to drop the symbols itself, and
+# `ffmpeg_g.exe` is what it wrote. `ffmpeg.exe` is that put through `strip`, which writes
+# the time of day into it again.
+export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 ./configure --prefix="$prefix" "${configure[@]}" \
     --extra-cflags="-I$prefix/include" \
-    --extra-ldflags="-L$prefix/lib -static -Wl,--no-insert-timestamp" ||
+    --extra-ldflags="-L$prefix/lib -static -Wl,--no-insert-timestamp -Wl,-s" ||
     { tail -n 60 ffbuild/config.log >&2; exit 1; }
-make -j"$jobs"
+make -j"$jobs" ffmpeg_g.exe
 
-cp ffmpeg.exe "$out/ffmpeg.exe"
+cp ffmpeg_g.exe "$out/ffmpeg.exe"
 cp COPYING.GPLv2 "$out/ffmpeg-LICENSE.txt"
 
 # --- What it leans on ------------------------------------------------------------------
