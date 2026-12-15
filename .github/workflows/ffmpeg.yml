@@ -1,0 +1,103 @@
+# Builds the ffmpeg.exe Echo carries for Compress, crop, muting and Save audio: FFmpeg with
+# only the parts the viewer uses, from pinned sources (.github/ffmpeg/build.sh), then run
+# through every call the viewer makes on Windows (.github/ffmpeg/check.ps1). It publishes
+# nothing: the result is the `ffmpeg` artifact of the run.
+#
+# It holds no secret and uses no action outside GitHub's own.
+
+name: ffmpeg
+
+on:
+  push:
+    paths:
+      - .github/ffmpeg/**
+      - .github/workflows/ffmpeg.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # One release of Ubuntu, for one compiler: mingw-w64's gcc 13.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # What an unchanged build script built before is used again: the same file, at once.
+      - uses: actions/cache@v4
+        id: built
+        with:
+          path: out
+          key: ffmpeg-${{ hashFiles('.github/ffmpeg/build.sh') }}
+
+      # The posix-threads compilers alone, so the plain names are theirs too. Ubuntu's own
+      # cmake (3.28) goes to /usr/bin, beside the runner's newer one.
+      - name: Install the compilers
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+            nasm cmake make pkg-config zip
+
+      - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
+        run: bash .github/ffmpeg/build.sh "$RUNNER_TEMP/ffmpeg" "$GITHUB_WORKSPACE/out"
+
+      - name: Say its size
+        run: |
+          {
+            echo '### ffmpeg.exe'
+            echo '```'
+            cat out/ffmpeg-size.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  # On Windows Server 2022, which is Windows 10 underneath, and 2025, which is Windows 11.
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg
+          path: out
+
+      # The test patterns are made, and the results read, by a full build: the one Echo
+      # shipped before this, pinned to the same file.
+      - name: Fetch a full ffmpeg
+        shell: pwsh
+        env:
+          FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.7z
+          FFMPEG_SHA256: a0c715acca3839bfd203e600a7775b83cfe3ff928a4eceb9ca54f2982365901c
+        run: |
+          Invoke-WebRequest $env:FFMPEG_URL -OutFile full.7z
+          $hash = (Get-FileHash full.7z -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) { throw "full.7z is not the pinned file: $hash" }
+          7z x full.7z -ofull | Out-Null
+          $bin = Join-Path (Get-ChildItem full -Directory | Select-Object -First 1).FullName bin
+          "FULL=$bin" >> $env:GITHUB_ENV
+
+      - name: Check
+        shell: pwsh
+        run: .github/ffmpeg/check.ps1 -Slim out\ffmpeg.exe -Full $env:FULL
