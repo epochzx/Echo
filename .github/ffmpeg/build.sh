@@ -154,8 +154,9 @@ cp -r "$(dirname "$(dirname "$version")")" "$prefix/include/AMF"
 # mutes.rs, trim.rs): a clip read and written as MP4, its picture decoded and encoded
 # again by the Processor or a graphics card, cropped or its sample seconds joined; its
 # sound copied, or mixed and encoded as AAC, into the clip or an .m4a.
-# ⚠️ The Direct3D parts stay: Intel's encoder opens its session through Direct3D 11, and
-# AMD's is handed a device by them.
+# ⚠️ Direct3D 11 and 9 stay: Intel's encoder opens its session through Direct3D 11.
+# Direct3D 12 is left out: Ubuntu's mingw-w64 headers lack what ffmpeg wants of it, and
+# no encoder here is given a picture that way.
 configure=(
     --enable-cross-compile --arch=x86_64 --target-os=mingw32
     --cross-prefix=$host- --cc=$cc --cxx=$cxx
@@ -166,7 +167,7 @@ configure=(
     --enable-gpl
     --enable-libx264 --enable-libx265
     --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl
-    --enable-d3d11va --enable-dxva2 --enable-d3d12va
+    --enable-d3d11va --enable-dxva2
     --enable-protocol=file,pipe
     --enable-demuxer=mov
     --enable-muxer=mp4,ipod
