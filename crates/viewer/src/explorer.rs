@@ -1,6 +1,6 @@
 //! Explorer's tabs. Asked to show a file whose folder is open in a tab behind another,
 //! Windows selects the file there and leaves the tab where it is, so nothing is seen to
-//! happen. This brings such a tab to the front first.
+//! happen. This brings such a tab to the front and selects the file in it itself.
 //!
 //! Explorer has no call that switches tabs. The tab is picked the way a screen reader
 //! picks it, through UI Automation, and only ever inside Explorer's own window.
@@ -19,8 +19,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IFolderView, ILClone, ILFree, ILIsEqual, ILRemoveLastID, IPersistFolder2, IShellBrowser,
-    IShellWindows, SID_STopLevelBrowser, ShellWindows,
+    IFolderView, ILClone, ILFindLastID, ILFree, ILIsEqual, ILRemoveLastID, IPersistFolder2,
+    IShellBrowser, IShellView, IShellWindows, SID_STopLevelBrowser, SVSI_DESELECTOTHERS,
+    SVSI_ENSUREVISIBLE, SVSI_FOCUSED, SVSI_SELECT, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GetAncestor, GetWindowTextW, IsIconic, SW_RESTORE, SetForegroundWindow,
@@ -30,6 +31,10 @@ use windows::core::{Interface, PCWSTR, Result, w};
 
 /// How long a tab is given to come to the front once it has been picked.
 const SWITCH: Duration = Duration::from_millis(500);
+
+/// How the file is selected: alone, scrolled into sight, and the one the keys start from.
+const SELECT: u32 =
+    (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
 
 /// A tab of an Explorer window that has the folder open.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,18 +47,22 @@ struct Tab {
     shown: bool,
 }
 
-/// Brings to the front the tab the file's folder is open in, where every tab it is open
-/// in sits behind another. Where the folder is not open, or is on show already, this
-/// does nothing: Windows deals with those itself. Whatever fails here leaves Explorer as
-/// it was. To be called with COM set up on this thread.
+/// Shows the file in the tab its folder is open in, where every tab it is open in sits
+/// behind another: the tab comes to the front, the file is selected in it and its window
+/// comes forward. Says whether it did. Where the folder is not open, or is on show
+/// already, it does nothing and says so: Windows deals with those itself, as it does
+/// with whatever fails here. To be called with COM set up on this thread.
+///
+/// The file is selected here and not left to Windows, which does not find every tab that
+/// is open (one Explorer was started on by its path) and opens a second window on those.
 ///
 /// # Safety
 /// `file` is a whole item list, as `ILCreateFromPathW` gives one.
-pub unsafe fn bring_forward(file: *const ITEMIDLIST) {
+pub unsafe fn show_behind(file: *const ITEMIDLIST) -> bool {
     unsafe {
         let folder = ILClone(file);
         if folder.is_null() {
-            return;
+            return false;
         }
         let tabs = if ILRemoveLastID(Some(folder)).as_bool() {
             open_on(folder)
@@ -61,30 +70,35 @@ pub unsafe fn bring_forward(file: *const ITEMIDLIST) {
             Vec::new()
         };
         ILFree(Some(folder));
-        let Some(tab) = behind(&tabs) else {
-            return;
+        let all: Vec<Tab> = tabs.iter().map(|(tab, _)| *tab).collect();
+        let Some((tab, view)) = behind(&all).map(|index| &tabs[index]) else {
+            return false;
         };
-        if show(tab).unwrap_or(false) {
-            if IsIconic(tab.window).as_bool() {
-                let _ = ShowWindow(tab.window, SW_RESTORE);
-            }
-            // Allowed: the click that asked for this was in our window.
-            let _ = SetForegroundWindow(tab.window);
+        if !show(*tab).unwrap_or(false) {
+            return false;
         }
+        // The file as its folder knows it: the last part of its list.
+        let selected = view.SelectItem(ILFindLastID(file), SELECT).is_ok();
+        if IsIconic(tab.window).as_bool() {
+            let _ = ShowWindow(tab.window, SW_RESTORE);
+        }
+        // Allowed: the click that asked for this was in our window.
+        let _ = SetForegroundWindow(tab.window);
+        selected
     }
 }
 
-/// The tab to bring to the front: the first with the folder open, unless one of them is
-/// on show already.
-fn behind(tabs: &[Tab]) -> Option<Tab> {
-    if tabs.iter().any(|tab| tab.shown) {
+/// The tab to bring to the front, by its place among those with the folder open: the
+/// first, unless one of them is on show already.
+fn behind(tabs: &[Tab]) -> Option<usize> {
+    if tabs.is_empty() || tabs.iter().any(|tab| tab.shown) {
         return None;
     }
-    tabs.first().copied()
+    Some(0)
 }
 
-/// Every open Explorer tab that has the folder open.
-unsafe fn open_on(folder: *const ITEMIDLIST) -> Vec<Tab> {
+/// Every open Explorer tab that has the folder open, with its view of the folder.
+unsafe fn open_on(folder: *const ITEMIDLIST) -> Vec<(Tab, IShellView)> {
     unsafe {
         let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
         else {
@@ -103,14 +117,17 @@ unsafe fn tab_at(
     windows: &IShellWindows,
     index: i32,
     folder: *const ITEMIDLIST,
-) -> Result<Option<Tab>> {
+) -> Result<Option<(Tab, IShellView)>> {
     unsafe {
         let browser: IShellBrowser = windows
             .Item(&VARIANT::from(index))?
             .cast::<IServiceProvider>()?
             .QueryService(&SID_STopLevelBrowser)?;
-        let view: IFolderView = browser.QueryActiveShellView()?.cast()?;
-        let at = view.GetFolder::<IPersistFolder2>()?.GetCurFolder()?;
+        let view = browser.QueryActiveShellView()?;
+        let at = view
+            .cast::<IFolderView>()?
+            .GetFolder::<IPersistFolder2>()?
+            .GetCurFolder()?;
         let same = ILIsEqual(at, folder).as_bool();
         ILFree(Some(at));
         if !same {
@@ -118,12 +135,13 @@ unsafe fn tab_at(
         }
         let tab = browser.GetWindow()?;
         let window = GetAncestor(tab, GA_ROOT);
-        Ok(Some(Tab {
+        let tab = Tab {
             window,
             tab,
             // An Explorer without tabs has the one browser, which is on show.
             shown: tab == window || shown(window) == Some(tab),
-        }))
+        };
+        Ok(Some((tab, view)))
     }
 }
 
@@ -231,7 +249,7 @@ mod tests {
     #[test]
     fn a_folder_open_only_behind_other_tabs_has_its_first_brought_forward() {
         let tabs = [tab(1, 10, false), tab(2, 20, false)];
-        assert_eq!(behind(&tabs), Some(tabs[0]));
+        assert_eq!(behind(&tabs), Some(0));
     }
 
     #[test]
@@ -259,10 +277,13 @@ mod tests {
             assert!(!item.is_null());
             let tabs = open_on(item);
             ILFree(Some(item));
+            let inside = tabs.iter().all(|(tab, _)| !tab.window.is_invalid());
+            // The views are Explorer's: let go before COM is.
+            drop(tabs);
             if ours {
                 CoUninitialize();
             }
-            assert!(tabs.iter().all(|tab| !tab.window.is_invalid()));
+            assert!(inside);
         }
     }
 }
