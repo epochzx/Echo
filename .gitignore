@@ -1,5 +1,8 @@
 target/
 
+# Benchmarks: kept on this PC. Only the chart the README shows stays tracked.
+bench/
+
 # Instructions and notes for AI coding agents: kept on this PC, never in the repository.
 docs/
 AGENTS.md
