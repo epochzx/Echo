@@ -26,7 +26,7 @@ use crate::capture::{Capture, Source};
 use crate::clip::{Frames, Stream, write_mp4};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
-use crate::convert::{Converter, CursorOverlay};
+use crate::convert::{Converter, CursorOverlay, Turn};
 use crate::duplication::DuplicationTarget;
 use crate::encoder::{Encoder, EncoderSettings};
 use crate::gpu::Gpu;
@@ -145,10 +145,12 @@ enum CapturePlan {
 }
 
 impl CapturePlan {
-    fn size(&self) -> (u32, u32) {
+    /// The size of the picture as capture hands it over, and how far it is turned to
+    /// stand upright: only a display turned on its side, under Desktop Duplication, is.
+    fn held(&self) -> ((u32, u32), Turn) {
         match self {
-            Self::Wgc(source) => (source.width, source.height),
-            Self::Duplication(target) => (target.width, target.height),
+            Self::Wgc(source) => ((source.width, source.height), Turn::None),
+            Self::Duplication(target) => (target.held.size, target.held.turn),
         }
     }
 }
@@ -188,9 +190,15 @@ impl Recorder {
             encoder: None,
         };
         let (gpu, plan) = if uses_desktop_duplication() {
-            let target = DuplicationTarget::monitor(chosen_monitor(only, capture.monitor))?;
+            let mut target = DuplicationTarget::monitor(chosen_monitor(only, capture.monitor))?;
             let adapter = target.adapter()?;
             let gpu = Gpu::on_adapter(Some(&adapter))?;
+            if target.held.turn != Turn::None && !Converter::can_turn(&gpu, target.held.size) {
+                eprintln!(
+                    "this graphics card turns no picture: the display is recorded on its side"
+                );
+                target.held.turn = Turn::None;
+            }
             (gpu, CapturePlan::Duplication(target))
         } else {
             let gpu = Gpu::new()?;
@@ -201,7 +209,8 @@ impl Recorder {
             };
             (gpu, CapturePlan::Wgc(source))
         };
-        let (source_width, source_height) = plan.size();
+        let (held, turn) = plan.held();
+        let (source_width, source_height) = turn.stood(held);
         // The display is captured whole and scaled, if at all, on its way to the encoder.
         let (width, height) = capture.picture_size(source_width, source_height);
         let settings = EncoderSettings {
@@ -237,14 +246,12 @@ impl Recorder {
             ..settings
         };
 
+        let mut converter =
+            Converter::new(&gpu, held, (settings.width, settings.height), settings.fps)?;
+        converter.turn(turn);
         let feed = Arc::new(Mutex::new(Agile(Feed {
             encoder: Arc::clone(&encoder),
-            converter: Converter::new(
-                &gpu,
-                (source_width, source_height),
-                (settings.width, settings.height),
-                settings.fps,
-            )?,
+            converter,
             interval,
             next: 0,
             origin,
@@ -304,8 +311,9 @@ impl Recorder {
     /// recording runs on.
     pub fn stalled(&mut self) -> bool {
         let frames = self.stats.encoded.load(Ordering::Relaxed);
-        let ended = self.encoder.ended() || self.capture.as_ref().is_some_and(Capture::ended);
-        self.heartbeat.stopped(frames, ended)
+        // Capture that has ended hands over nothing more, whether or not it ever did.
+        let ended = self.capture.as_ref().is_some_and(Capture::ended);
+        self.heartbeat.stopped(frames, self.encoder.ended()) || ended
     }
 
     pub fn describe(&self) -> String {

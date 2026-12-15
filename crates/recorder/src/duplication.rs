@@ -13,24 +13,28 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
+    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 };
-use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::core::{Error, Interface, Result};
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR,
+};
+use windows::core::{Error, Interface, PCWSTR, Result};
 
 use crate::clock;
 use crate::com::{Agile, enter_apartment};
-use crate::convert::CursorOverlay;
+use crate::convert::{CursorOverlay, Turn, cursor_texture};
 use crate::gpu::Gpu;
 
 /// How long `AcquireNextFrame` waits before checking whether capture is stopping.
@@ -41,12 +45,70 @@ const ACQUIRE_WAIT_MS: u32 = 50;
 const RECOVER_PATIENCE: Duration = Duration::from_secs(5);
 const RECOVER_STEP: Duration = Duration::from_millis(100);
 
+/// A display's picture as Desktop Duplication hands it over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    /// Its size, in the display's own pixels and as the display's panel holds it: a
+    /// display turned to portrait hands its picture over on its side.
+    pub size: (u32, u32),
+    /// How far it is turned, clockwise, to stand as the desktop does.
+    pub turn: Turn,
+}
+
+impl Held {
+    /// What `output` hands over now.
+    ///
+    /// ⚠️ Never sized from the output's `DesktopCoordinates`: those are in the recorder's
+    /// own units, which are not pixels on a display Windows scales (only the tray's thread
+    /// is DPI aware), and frames of another size than the one asked for are all refused.
+    /// The display's mode is in pixels whatever the process has told Windows about scaling.
+    fn of(desc: &DXGI_OUTPUT_DESC) -> Self {
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let read = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(desc.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+        };
+        let desktop = if read.as_bool() && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0 {
+            (mode.dmPelsWidth, mode.dmPelsHeight)
+        } else {
+            let rect = desc.DesktopCoordinates;
+            (
+                (rect.right - rect.left).max(1) as u32,
+                (rect.bottom - rect.top).max(1) as u32,
+            )
+        };
+        Self::turned(desktop, desc.Rotation)
+    }
+
+    /// What a display whose desktop is `desktop` pixels, turned by `rotation`, hands over.
+    /// ⚠️ Which way a quarter turn goes is read off Microsoft's Desktop Duplication sample
+    /// and has been seen on no display turned to portrait.
+    fn turned(desktop: (u32, u32), rotation: DXGI_MODE_ROTATION) -> Self {
+        let turn = match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => Turn::Quarter,
+            DXGI_MODE_ROTATION_ROTATE180 => Turn::Half,
+            DXGI_MODE_ROTATION_ROTATE270 => Turn::ThreeQuarters,
+            _ => Turn::None,
+        };
+        Self {
+            // The desktop's sides are the picture's, swapped by a quarter turn either way.
+            size: turn.stood(desktop),
+            turn,
+        }
+    }
+}
+
 /// A display found on its graphics adapter, before Desktop Duplication starts.
 pub struct DuplicationTarget {
     adapter: IDXGIAdapter1,
     output: IDXGIOutput1,
-    pub width: u32,
-    pub height: u32,
+    pub held: Held,
 }
 
 impl DuplicationTarget {
@@ -78,14 +140,10 @@ impl DuplicationTarget {
                     let desc = output.GetDesc()?;
                     if desc.Monitor == monitor {
                         let output: IDXGIOutput1 = output.cast()?;
-                        let rect = desc.DesktopCoordinates;
-                        let width = (rect.right - rect.left).max(1) as u32;
-                        let height = (rect.bottom - rect.top).max(1) as u32;
                         return Ok(Self {
                             adapter,
                             output,
-                            width,
-                            height,
+                            held: Held::of(&desc),
                         });
                     }
                 }
@@ -114,9 +172,10 @@ impl Duplication {
         on_frame: impl FnMut(&ID3D11Texture2D, Option<CursorOverlay>, i64) + Send + 'static,
     ) -> Result<Self> {
         let dupl = unsafe { target.output.DuplicateOutput(&gpu.device)? };
+        let (width, height) = target.held.size;
         let copies = [
-            frame_texture(&gpu.device, target.width, target.height)?,
-            frame_texture(&gpu.device, target.width, target.height)?,
+            frame_texture(&gpu.device, width, height)?,
+            frame_texture(&gpu.device, width, height)?,
         ];
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
@@ -128,8 +187,7 @@ impl Duplication {
             device: gpu.device.clone(),
             context: gpu.context.clone(),
             copies,
-            width: target.width,
-            height: target.height,
+            held: target.held,
         });
         let thread = std::thread::Builder::new()
             .name("desktop duplication".into())
@@ -174,8 +232,8 @@ struct Worker {
     /// Two textures flipped between frames so the newest frame stays intact for the frame
     /// pacer while the next desktop image copies into the other slot.
     copies: [ID3D11Texture2D; 2],
-    width: u32,
-    height: u32,
+    /// What the display handed over when the recording began, which the ring is sized for.
+    held: Held,
 }
 
 /// Releases DXGI's acquired desktop frame on drop, even on early return.
@@ -251,7 +309,11 @@ impl Worker {
             {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { desktop.GetDesc(&mut desc) };
-                if desc.Width != self.width || desc.Height != self.height {
+                if (desc.Width, desc.Height) != self.held.size {
+                    eprintln!(
+                        "desktop duplication stopped: the display hands over {}x{} where {}x{} was expected",
+                        desc.Width, desc.Height, self.held.size.0, self.held.size.1
+                    );
                     drop(guard);
                     return;
                 }
@@ -292,13 +354,10 @@ impl Worker {
         let deadline = Instant::now() + RECOVER_PATIENCE;
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(RECOVER_STEP);
-            if let Ok(desc) = unsafe { self.output.GetDesc() } {
-                let rect = desc.DesktopCoordinates;
-                let width = (rect.right - rect.left).max(1) as u32;
-                let height = (rect.bottom - rect.top).max(1) as u32;
-                if width != self.width || height != self.height {
-                    return false;
-                }
+            if let Ok(desc) = unsafe { self.output.GetDesc() }
+                && Held::of(&desc) != self.held
+            {
+                return false;
             }
             if let Ok(dupl) = unsafe { self.output.DuplicateOutput(&self.device) } {
                 self.dupl = Some(dupl);
@@ -331,8 +390,8 @@ fn frame_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D1
     Ok(texture.expect("CreateTexture2D succeeded without a texture"))
 }
 
-/// Reads the current hardware cursor shape from DXGI and uploads it as a tiny immutable
-/// BGRA texture for the video processor.
+/// Reads the current hardware cursor shape from DXGI and uploads it as a tiny BGRA texture
+/// for the video processor.
 fn read_pointer_shape(
     dupl: &IDXGIOutputDuplication,
     device: &ID3D11Device,
@@ -360,33 +419,8 @@ fn read_pointer_shape(
         shape_info.Height,
         shape_info.Pitch,
     )?;
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_IMMUTABLE,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let init = D3D11_SUBRESOURCE_DATA {
-        pSysMem: pixels.as_ptr().cast(),
-        SysMemPitch: width * 4,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    unsafe {
-        device
-            .CreateTexture2D(&desc, Some(&init), Some(&mut texture))
-            .ok()?
-    };
-    Some((texture?, width, height))
+    let texture = cursor_texture(device, width, height, &pixels).ok()?;
+    Some((texture, width, height))
 }
 
 /// Turns DXGI's hardware cursor shape bytes into packed 32-bit BGRA pixels with alpha.
@@ -463,7 +497,78 @@ fn cursor_bgra(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+
     use super::*;
+
+    #[test]
+    fn a_display_on_its_side_hands_its_picture_over_unturned() {
+        // Landscape: the desktop's own size.
+        assert_eq!(
+            Held::turned((2560, 1440), DXGI_MODE_ROTATION_IDENTITY),
+            Held {
+                size: (2560, 1440),
+                turn: Turn::None
+            }
+        );
+        // Portrait: the desktop is 1080 wide, and the panel still holds 1920 across.
+        assert_eq!(
+            Held::turned((1080, 1920), DXGI_MODE_ROTATION_ROTATE90),
+            Held {
+                size: (1920, 1080),
+                turn: Turn::Quarter
+            }
+        );
+        assert_eq!(
+            Held::turned((1080, 1920), DXGI_MODE_ROTATION_ROTATE270),
+            Held {
+                size: (1920, 1080),
+                turn: Turn::ThreeQuarters
+            }
+        );
+        // Upside down keeps its sides.
+        assert_eq!(
+            Held::turned((1920, 1080), DXGI_MODE_ROTATION_ROTATE180),
+            Held {
+                size: (1920, 1080),
+                turn: Turn::Half
+            }
+        );
+        // What stands upright is the desktop again.
+        let held = Held::turned((1080, 1920), DXGI_MODE_ROTATION_ROTATE90);
+        assert_eq!(held.turn.stood(held.size), (1080, 1920));
+    }
+
+    /// The primary display hands over frames of the size it was found to have: a frame of
+    /// another size ends the capture, which is what a wrongly sized display did.
+    #[test]
+    #[ignore = "duplicates the primary display for a moment, on the graphics card alone"]
+    fn a_display_hands_over_frames_of_the_size_found() {
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let target = DuplicationTarget::monitor(monitor).unwrap();
+        let held = target.held;
+        println!("held {held:?}");
+        let gpu = Gpu::on_adapter(Some(&target.adapter().unwrap())).unwrap();
+        let frames = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&frames);
+        let duplication = Duplication::start(&gpu, target, move |texture, _, _| {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            assert_eq!((desc.Width, desc.Height), held.size);
+            seen.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while frames.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!duplication.ended(), "the display's frames were refused");
+        assert!(frames.load(Ordering::Relaxed) > 0, "no frame in 3 s");
+    }
 
     #[test]
     fn color_cursor_copies_packed_rows() {
