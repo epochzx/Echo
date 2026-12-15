@@ -38,9 +38,16 @@ use crate::{link, system};
 const RELEASES: &str = "https://github.com/epochzx/Echo";
 const RELEASES_API: &str = "https://api.github.com/repos/epochzx/Echo/releases?per_page=10&page=1";
 
-/// Per-request HTTP timeouts for GitHub release metadata and update packages.
+/// How long a request for the releases' list or a release's feed may take. Short: both
+/// are small.
 const FEED_TIMEOUT_MS: u64 = 10_000;
-const DOWNLOAD_TIMEOUT_MS: u64 = 60_000;
+
+/// How long a package may take to download. Velopack holds the whole request to it, from
+/// its start to its last byte, so it is sized for the whole app, about 50 MB, on a slow
+/// connection. ⚠️ Never 0, which is no limit: [`fetch`] and [`check`] join the thread that
+/// downloads, and the viewer started at sign-in stays alive until it ends, so a stalled
+/// connection has to end too.
+const DOWNLOAD_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
 /// Added to what the updater starts the new viewer with: a viewer started by it applies
 /// no update. Should the swap fail and the updater start the same version again, with the
@@ -610,6 +617,18 @@ mod tests {
     fn the_new_viewer_is_told_it_was_updated() {
         assert_eq!(started_with(&[]), [UPDATED]);
         assert_eq!(started_with(&["settings"]), ["settings", UPDATED]);
+    }
+
+    /// A package's limit covers its whole transfer, so it leaves the whole app room on a
+    /// slow connection, and is far longer than a feed's.
+    #[test]
+    fn a_package_has_time_to_download_on_a_slow_connection() {
+        let package = Duration::from_millis(DOWNLOAD_TIMEOUT_MS);
+        let feed = Duration::from_millis(FEED_TIMEOUT_MS);
+        // The whole app, about 50 MB, at 1 Mbps: 400 megabits, a second each.
+        let needed = Duration::from_secs(50 * 8);
+        assert!(package >= 2 * needed);
+        assert!(package >= 60 * feed);
     }
 
     const LONG: Duration = Duration::from_secs(60);
