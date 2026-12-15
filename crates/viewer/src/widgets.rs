@@ -30,6 +30,34 @@ pub fn tip_box(words: impl Into<SharedString>) -> Div {
         .child(words.into())
 }
 
+/// The air between a box's edge and what is in it.
+const BOX_AIR: f32 = 20.;
+/// The air over a box's title. ⚠️ Less than at the sides: a line of words has air of its
+/// own over its capitals (9 px in the title's), which nothing at the sides has, so the
+/// same padding all round leaves the words further from the top than from the left.
+const BOX_AIR_OVER: f32 = 11.;
+/// How much smaller the air over a box's title is than the air at its sides, for what sits
+/// in the title's line and fills it, to be moved out towards the edge by.
+pub const BOX_AIR_LESS: f32 = BOX_AIR - BOX_AIR_OVER;
+
+/// A box over the window, `width` wide: its edge, its colour and the air round what is in
+/// it, which goes one under another, the title (`box_title`) first.
+pub fn box_frame(width: f32) -> Div {
+    div()
+        .w(px(width))
+        .px(px(BOX_AIR))
+        .pb(px(BOX_AIR))
+        .pt(px(BOX_AIR_OVER))
+        .flex()
+        .flex_col()
+        .gap_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::panel())
+        .shadow_lg()
+}
+
 /// The title of a box over the window, the same in every box: larger than its lines.
 pub fn box_title(words: impl Into<SharedString>) -> Div {
     div()

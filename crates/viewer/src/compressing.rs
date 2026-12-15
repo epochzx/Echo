@@ -16,7 +16,7 @@ use gpui::{
 
 use crate::compress::{self, Asked, Done, Failed, Progress, QUALITIES, Quality, Stop};
 use crate::player::{self, Player};
-use crate::widgets::{box_title, button, choice};
+use crate::widgets::{box_frame, box_title, button, choice};
 use crate::{format, theme};
 
 /// How wide the box is: the three qualities side by side.
@@ -689,18 +689,8 @@ impl Render for Compressing {
                 ..theme::background()
             })
             .child(
-                div()
+                box_frame(WIDTH)
                     .relative()
-                    .w(px(WIDTH))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::panel())
-                    .shadow_lg()
                     // A press anywhere else in the window closes the box, and work under
                     // way goes on without it.
                     .on_mouse_down_out(

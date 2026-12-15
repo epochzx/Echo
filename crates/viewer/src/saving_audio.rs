@@ -16,7 +16,7 @@ use gpui::{
 };
 
 use crate::player::{self, MICROPHONE, Player, SPEAKER, controller_icon, discord_logo};
-use crate::widgets::{box_title, button, button_off, checkbox, icon_by_words};
+use crate::widgets::{box_frame, box_title, button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
 /// How wide the box is.
@@ -494,18 +494,8 @@ impl Render for SavingAudio {
                 ..theme::background()
             })
             .child(
-                div()
+                box_frame(WIDTH)
                     .relative()
-                    .w(px(WIDTH))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::panel())
-                    .shadow_lg()
                     // A press anywhere else in the window closes the box.
                     .on_mouse_down_out(
                         cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)),
