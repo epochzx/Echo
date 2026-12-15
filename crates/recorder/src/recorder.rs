@@ -336,6 +336,14 @@ impl Recorder {
         )
     }
 
+    /// The game whose sound is on a track of its own has closed, and the recording runs
+    /// on: that track is silence from here.
+    pub fn game_closed(&self) {
+        if let Some(audio) = &self.audio {
+            audio.game_closed();
+        }
+    }
+
     /// What sound is recorded.
     pub fn sound(&self) -> &str {
         self.audio.as_ref().map_or("none", Audio::describe)

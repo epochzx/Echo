@@ -99,6 +99,8 @@ const STRETCH: usize = 469;
 
 pub struct Audio {
     tracks: Arc<Tracks>,
+    /// Set for the engine to find: the game with a track of its own has closed.
+    game_closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     summary: String,
@@ -321,12 +323,14 @@ impl Audio {
             folder,
         )?);
         let stop = Arc::new(AtomicBool::new(false));
+        let game_closed = Arc::new(AtomicBool::new(false));
         let engine = Agile(Engine {
             origin,
             blocks: vec![[0; BLOCK]; sources.len()],
             sources,
             position: 0,
             tracks: Arc::clone(&tracks),
+            game_closed: Arc::clone(&game_closed),
             apart,
             discord: None,
             look_for_discord: Instant::now(),
@@ -343,10 +347,17 @@ impl Audio {
 
         Ok(Some(Self {
             tracks,
+            game_closed,
             stop,
             thread: Some(thread),
             summary,
         }))
+    }
+
+    /// The game whose sound is on a track of its own has closed, and the recording runs
+    /// on (`Source::game_closed`).
+    pub fn game_closed(&self) {
+        self.game_closed.store(true, Ordering::Release);
     }
 
     pub fn describe(&self) -> &str {
@@ -771,6 +782,8 @@ struct Engine {
     /// source's timeline has been taken up to here.
     position: i64,
     tracks: Arc<Tracks>,
+    /// Set by the recorder when the game with a track of its own has closed.
+    game_closed: Arc<AtomicBool>,
     /// Discord is kept apart, and looked for.
     apart: bool,
     /// Discord's first process, while it runs.
@@ -817,6 +830,11 @@ impl Engine {
                 for source in &mut self.sources {
                     source.recheck = Instant::now();
                 }
+            }
+        }
+        if self.game_closed.swap(false, Ordering::AcqRel) {
+            for source in &mut self.sources {
+                source.game_closed();
             }
         }
         for source in &mut self.sources {
@@ -916,6 +934,8 @@ enum Tap {
     Pc,
     /// What Discord plays, and silence while it is not running.
     Discord,
+    /// Nothing: the game whose sound alone this was has closed.
+    Gone,
 }
 
 /// One device being recorded, or waiting to be.
@@ -973,6 +993,17 @@ impl Source {
             open: None,
             recheck: Instant::now(),
             said: String::new(),
+        }
+    }
+
+    /// The game has closed and the recording runs on. A track of the game's sound alone
+    /// (All) is silence from here, its stream let go: ⚠️ a process that has ended is not
+    /// asked for again, since Windows can take seconds to answer for one, on the thread
+    /// every sound is read by. Any other source is as it was.
+    fn game_closed(&mut self) {
+        if matches!(self.from, Tap::Process(_)) && self.instead.is_none() {
+            self.from = Tap::Gone;
+            self.recheck = Instant::now();
         }
     }
 
@@ -1043,6 +1074,11 @@ impl Source {
                         self.say("not running, recording silence".to_owned());
                     }
                 }
+                return;
+            }
+            Tap::Gone => {
+                self.open = None;
+                self.say("the game closed, recording silence".to_owned());
                 return;
             }
         };
@@ -2127,6 +2163,33 @@ mod tests {
             assert!(frames > 0, "nothing was playing, so nothing was read");
             assert_eq!(skips, 0, "sound was lost");
         }
+    }
+
+    #[test]
+    fn a_game_that_closed_leaves_only_its_own_track_silent() {
+        let mut settings = config::Audio::default();
+        let (mut sources, _, _) = sources_for(&settings, Some(42), true);
+        let before: Vec<Tap> = sources.iter().map(|source| source.from).collect();
+        for source in &mut sources {
+            source.game_closed();
+        }
+        for (source, was) in sources.iter().zip(&before) {
+            if source.sound == GAME {
+                assert!(source.from == Tap::Gone);
+            } else {
+                assert!(source.from == *was, "{} moved", source.label);
+            }
+        }
+        assert!(sources.iter().any(|source| source.sound == GAME));
+
+        // The game's sound alone in place of the PC's is not a track beside it: that
+        // recording starts over for the PC's sound, and nothing is let go here.
+        settings.pc = PcAudio::Game;
+        let (mut sources, _, _) = sources_for(&settings, Some(42), true);
+        for source in &mut sources {
+            source.game_closed();
+        }
+        assert!(sources[0].from == Tap::Process(42));
     }
 
     #[test]

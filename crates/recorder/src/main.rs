@@ -537,8 +537,15 @@ impl Target {
             || self.size != other.size
             || self.monitor != other.monitor
             || (process_loopback
-                && config.audio.pc != PcAudio::Off
-                && self.process != other.process)
+                && match config.audio.pc {
+                    PcAudio::Off => false,
+                    // A game's own track is a recording's from its start, so a game that
+                    // opens has it start over. One whose game has gone runs on, that track
+                    // silent from there: the buffer holds the game's last moments.
+                    PcAudio::All => other.process.is_some() && self.process != other.process,
+                    // With or without a game is another sound altogether.
+                    PcAudio::Game => self.process != other.process,
+                })
     }
 }
 
@@ -800,10 +807,13 @@ impl Session {
         let Some(wanted) = Target::wanted(watch.game(), target) else {
             return Ok(self.stop());
         };
-        if let Some((_, now)) = &mut self.running
+        if let Some((recorder, now)) = &mut self.running
             && !anew
             && !now.differs_in_kind(&wanted, config)
         {
+            if now.process.is_some() && wanted.process.is_none() {
+                recorder.game_closed();
+            }
             let renamed = now.title != wanted.title;
             *now = wanted;
             return Ok(renamed);
@@ -1418,6 +1428,17 @@ mod tests {
         assert!(!alone.differs_in_kind_for(&with_game, &no_pc_sound, true));
         assert!(!alone.differs_in_kind_for(&with_game, &config, false));
         assert!(!alone.differs_in_kind_for(&with_game, &game_sound, false));
+        // The game closing leaves a recording of everything running, and what it has
+        // kept: only the game's sound alone has to start over, for the PC's.
+        assert!(!with_game.differs_in_kind_for(&alone, &config, true));
+        assert!(with_game.differs_in_kind_for(&alone, &game_sound, true));
+        assert!(!with_game.differs_in_kind_for(&alone, &no_pc_sound, true));
+        assert!(!with_game.differs_in_kind_for(&alone, &config, false));
+        // Another game taking over has a track of its own to be given.
+        let other = Game::for_test(8, "Another", Some(98));
+        let with_other = Target::wanted(Some(&other), ClipTarget::Desktop).unwrap();
+        assert!(with_game.differs_in_kind_for(&with_other, &config, true));
+        assert!(!with_game.differs_in_kind_for(&with_other, &config, false));
         // From the whole display to one window is a different picture.
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind_for(&window, &config, true));
