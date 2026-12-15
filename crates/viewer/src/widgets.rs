@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClickEvent, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, canvas, deferred, div,
-    prelude::*, px, relative,
+    MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, SharedString, Stateful, Window, canvas,
+    deferred, div, prelude::*, px, relative,
 };
 
 use crate::cursor::{self, Heading};
@@ -613,6 +613,33 @@ impl Scrollbar {
                     .on_mouse_down(MouseButton::Left, grab),
             )
     }
+}
+
+/// How tall a scrolling page is, how far down and how far it can go, as last laid out.
+fn page_place(scroll: &ScrollHandle) -> (Pixels, Pixels, Pixels) {
+    (
+        scroll.bounds().size.height,
+        scroll.offset().y,
+        scroll.max_offset().y,
+    )
+}
+
+/// Has a page drawn again when laying it out moved it from where its bar was worked out
+/// from, as the first frame does. Put after the scrolling box, so it is laid out by the
+/// time this looks. Draws nothing.
+pub fn redrawn_when_moved(scroll: &ScrollHandle) -> impl IntoElement {
+    let drawn = page_place(scroll);
+    let scroll = scroll.clone();
+    canvas(
+        move |_, window, _| {
+            if page_place(&scroll) != drawn {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_0()
 }
 
 /// The middle button held over a page, as a browser has it: the page moves toward the

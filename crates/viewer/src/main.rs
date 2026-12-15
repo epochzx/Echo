@@ -21,6 +21,7 @@ mod logo;
 mod original;
 mod place;
 mod player;
+mod release_notes;
 mod saving_audio;
 mod settings;
 mod system;
@@ -33,6 +34,7 @@ mod video;
 mod viewer;
 mod volume;
 mod web;
+mod whats_new;
 mod widgets;
 mod zoom;
 
@@ -85,6 +87,10 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    // Before the window, which may not open until long after an update applied at sign-in.
+    if updated {
+        whats_new::updated();
     }
     let settings = Config::load(&Config::path());
     // With Automatic Updates off, nothing below looks for an update or applies one.

@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::widgets::{
     Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, button, button_off, choice, choice_off,
-    icon, key_cap, list_box, list_line, toggle,
+    icon, key_cap, list_box, list_line, redrawn_when_moved, toggle,
 };
 use crate::{format, link, system, theme};
 
@@ -317,6 +317,11 @@ impl Updates {
         }
     }
 }
+
+/// Release notes pressed, at the page's foot: the viewer shows them in the page's place.
+pub struct ReadNotes;
+
+impl EventEmitter<ReadNotes> for Settings {}
 
 /// A press on Check for Updates, for the viewer, which looks and applies.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1639,18 +1644,7 @@ impl Render for Settings {
             }))
         });
         let bar = self.scrollbar();
-        let drawn = page_place(&self.scroll);
-        let handle = self.scroll.clone();
-        let moved = canvas(
-            move |_, window, _| {
-                if page_place(&handle) != drawn {
-                    window.request_animation_frame();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_0();
+        let moved = redrawn_when_moved(&self.scroll);
         div()
             .relative()
             .size_full()
@@ -1890,26 +1884,10 @@ impl Render for Settings {
                             .child(
                                 div()
                                     .id("release-notes")
-                                    .group("release-notes")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(theme::text()))
-                                    .on_click(|_, _, cx| cx.open_url(RELEASE_NOTES))
-                                    .child("Release notes")
-                                    // A drawing takes no colour from what it is in, so it
-                                    // brightens with the words by the group's hover.
-                                    .child(
-                                        gpui::svg()
-                                            .data(ARROW)
-                                            .size(px(10.))
-                                            .flex_none()
-                                            .text_color(theme::faint())
-                                            .group_hover("release-notes", |style| {
-                                                style.text_color(theme::text())
-                                            }),
-                                    ),
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ReadNotes)))
+                                    .child("Release notes"),
                             ),
                     ),
             )
@@ -2203,15 +2181,6 @@ fn warning(what: impl Into<SharedString>) -> gpui::Div {
     )
 }
 
-/// How tall the scrolling page is, how far down and how far it can go, as last laid out.
-fn page_place(scroll: &ScrollHandle) -> (Pixels, Pixels, Pixels) {
-    (
-        scroll.bounds().size.height,
-        scroll.offset().y,
-        scroll.max_offset().y,
-    )
-}
-
 /// A section in its place down the page: in the middle, no wider than the page, with the
 /// air over it inside its own box, so that brought to the window's top it keeps that air.
 fn placed(section: gpui::Div) -> gpui::Div {
@@ -2231,11 +2200,6 @@ const UPDATES_OFF: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " until you choose to update"
 );
-
-/// Where the page's foot sends the browser for every version's notes.
-const RELEASE_NOTES: &str = "https://github.com/epochzx/Echo/releases";
-/// The short, thick arrow after its words: the text font's own `↗` is thin and small.
-const ARROW: &[u8] = include_bytes!("../assets/arrow.svg");
 
 /// Which version of Echo this is, as the page's foot says it.
 fn version() -> String {

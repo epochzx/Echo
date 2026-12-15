@@ -305,6 +305,12 @@ pub fn day(day: Date, today: Date) -> String {
     }
 }
 
+/// The day a release was published, from GitHub's time for it: `December 14, 2026`.
+pub fn published(when: &str) -> Option<String> {
+    let day = day_of(when.parse::<jiff::Timestamp>().ok()?.into());
+    Some(day.strftime("%B %-d, %Y").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;

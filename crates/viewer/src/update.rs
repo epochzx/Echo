@@ -69,7 +69,12 @@ fn manager() -> Option<UpdateManager> {
     UpdateManager::new(GithubReleases::new(), None, None).ok()
 }
 
-/// Our own GitHub releases source for Velopack. Velopack's built-in `GithubSource`
+/// Whether this copy was put in place by its installer.
+pub fn installed() -> bool {
+    manager().is_some()
+}
+
+/// Our own GitHub releases source for Velopack.Velopack's built-in `GithubSource`
 /// downloads `releases.<channel>.json` from all 10 latest releases sequentially with no
 /// connection pooling or timeouts, which takes ~8 s once a repository has 10 releases and
 /// outlasts [`ANSWER_PATIENCE`].
@@ -94,9 +99,9 @@ impl GithubReleases {
 
 /// Parsed semver key for comparing release tags and feed versions without an extra crate:
 /// `(major, minor, patch, stable)` where `stable` is true when there is no `-prerelease`.
-type VersionKey = (u64, u64, u64, bool);
+pub type VersionKey = (u64, u64, u64, bool);
 
-fn parse_version(text: &str) -> Option<VersionKey> {
+pub fn parse_version(text: &str) -> Option<VersionKey> {
     let text = text.trim();
     let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
     let (core, _) = text.split_once('+').unwrap_or((text, ""));

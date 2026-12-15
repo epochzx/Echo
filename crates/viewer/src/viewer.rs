@@ -22,8 +22,10 @@ use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Gallery, Open, Recording, SaveAudio, SavingClip};
 use crate::player::Player;
+use crate::release_notes::{self, NotesPage, Release};
 use crate::saving_audio::{self, SavingAudio};
-use crate::settings::{Saved, Settings, UpdateAsked, Updates, hotkey_cap};
+use crate::settings::{ReadNotes, Saved, Settings, UpdateAsked, Updates, hotkey_cap};
+use crate::whats_new::{self, WhatsNew};
 use crate::widgets::{icon, icon_by_words, list_box, list_line, tip_box, toast};
 use crate::{art, compress, crop, format, link, logo, player, theme, update};
 
@@ -44,6 +46,8 @@ const UP_TO_DATE_FOR: Duration = Duration::from_secs(3);
 pub enum Page {
     Clips,
     Settings,
+    /// Every release's notes, opened from the settings and left back to them.
+    ReleaseNotes,
 }
 
 pub struct Viewer {
@@ -118,6 +122,16 @@ pub struct Viewer {
     /// Check for Updates found nothing newer.
     up_to_date: bool,
     _fetching: Task<()>,
+    /// Every release's notes.
+    notes: Entity<NotesPage>,
+    _read_notes: Subscription,
+    _notes_back: Subscription,
+    /// The notes of the release Echo was updated to, waiting to be shown: they come a
+    /// moment after the window opens, and not over a clip or another box.
+    news: Option<Release>,
+    whats_new: Option<Entity<WhatsNew>>,
+    _whats_new: Option<Subscription>,
+    _news: Task<()>,
 }
 
 impl Viewer {
@@ -164,6 +178,20 @@ impl Viewer {
                 UpdateAsked::Apply => this.apply_update(cx),
             },
         );
+        let notes = cx.new(NotesPage::new);
+        let read_notes = cx.subscribe_in(
+            &settings,
+            window,
+            |this: &mut Self, _, _: &ReadNotes, window, cx| {
+                this.show(Page::ReleaseNotes, window, cx);
+            },
+        );
+        let notes_back = cx.subscribe(&notes, |this: &mut Self, _, _: &release_notes::Back, cx| {
+            // Not `show`, which opens the settings at their top: they are left where
+            // the notes were opened from.
+            this.page = Page::Settings;
+            cx.notify();
+        });
         let automatic = settings.read(cx).saved().system.auto_update;
         let looked_at = std::env::var_os("ECHO_SHOW").is_some();
         let looking = cx.spawn(async move |this, cx| {
@@ -253,7 +281,31 @@ impl Viewer {
                 })
             },
             _update_asked: update_asked,
+            notes,
+            _read_notes: read_notes,
+            _notes_back: notes_back,
+            // `ECHO_SHOW=whatsnew`: made-up notes in the box, for a look.
+            news: crate::shown("whatsnew")
+                .then(release_notes::made_up)
+                .and_then(|releases| releases.into_iter().next()),
+            whats_new: None,
+            _whats_new: None,
+            _news: if looked_at {
+                Task::ready(())
+            } else {
+                cx.spawn(async move |this, cx| {
+                    let news = cx.background_spawn(async { whats_new::fetch_due() }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.news = news;
+                        cx.notify();
+                    });
+                })
+            },
         };
+        // `ECHO_SHOW=notes`: the page of release notes, with made-up ones.
+        if crate::shown("notes") {
+            viewer.show(Page::ReleaseNotes, window, cx);
+        }
         viewer.tell_updates(cx);
         viewer.find_logo(cx);
         viewer.find_art(cx);
@@ -885,6 +937,46 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Whether What's new can come up now: there are notes to show, and no clip being
+    /// played or box open for it to come up over.
+    fn news_can_show(&self) -> bool {
+        self.news.is_some()
+            && self.whats_new.is_none()
+            && self.player.is_none()
+            && self.compressing.is_none()
+            && self.saving_audio.is_none()
+    }
+
+    /// Opens What's new over whatever is showing, for the one time it does.
+    fn show_whats_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.news_can_show() {
+            return;
+        }
+        let Some(release) = self.news.take() else {
+            return;
+        };
+        let whats_new = cx.new(|cx| WhatsNew::new(release, window, cx));
+        self._whats_new = Some(cx.subscribe_in(
+            &whats_new,
+            window,
+            |this: &mut Self, _, _: &whats_new::Closed, window, cx| {
+                this.whats_new = None;
+                this._whats_new = None;
+                // The keys are the page's again: the box had them.
+                if this.page == Page::ReleaseNotes {
+                    this.notes
+                        .update(cx, |notes, cx| notes.take_keys(window, cx));
+                }
+                cx.notify();
+            },
+        ));
+        self.whats_new = Some(whats_new);
+        if std::env::var_os("ECHO_SHOW").is_none() {
+            whats_new::mark_seen();
+        }
+        cx.notify();
+    }
+
     /// Crops `clip` as its player asked (`player::Event::Crop`), here so that it goes on
     /// with the player left. While that player is showing it hears how far along the
     /// crop is and plays what was written; with it gone, the gallery forgets what it
@@ -1048,6 +1140,7 @@ impl Viewer {
                 Page::Settings => self
                     .settings
                     .update(cx, |settings, cx| settings.look_again(cx)),
+                Page::ReleaseNotes => self.notes.update(cx, |notes, cx| notes.open(window, cx)),
             }
             cx.notify();
         }
@@ -1290,7 +1383,11 @@ impl Viewer {
         page: Page,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let shown = self.page == page;
+        // The release notes are the settings' own.
+        let shown = match self.page {
+            Page::ReleaseNotes => page == Page::Settings,
+            showing => page == showing,
+        };
         div()
             .id(name)
             .occlude()
@@ -1383,6 +1480,10 @@ fn caption_button(
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Here, as whatever was in its way going has the window drawn again.
+        if self.news_can_show() {
+            cx.defer_in(window, Self::show_whats_new);
+        }
         div()
             .relative()
             .size_full()
@@ -1412,6 +1513,7 @@ impl Render for Viewer {
                         (Page::Clips, Some(player)) => player.clone().into_any_element(),
                         (Page::Clips, None) => self.gallery.clone().into_any_element(),
                         (Page::Settings, _) => self.settings.clone().into_any_element(),
+                        (Page::ReleaseNotes, _) => self.notes.clone().into_any_element(),
                     })
                     // Over whichever of them shows, and not over the top bar: the window
                     // can still be moved and closed.
@@ -1430,6 +1532,16 @@ impl Render for Viewer {
                     )
                     .when_some(self.saving_audio.clone(), |under, saving| {
                         under.child(div().absolute().top_0().left_0().size_full().child(saving))
+                    })
+                    .when_some(self.whats_new.clone(), |under, whats_new| {
+                        under.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .child(whats_new),
+                        )
                     }),
             )
     }

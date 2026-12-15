@@ -1,7 +1,8 @@
 //! Fetching a file over the internet, with Windows' own HTTP: one request, its answer whole.
 //!
-//! ⚠️ The only thing in this app that goes online, and only the viewer has it. It is used
-//! for art of a game and nothing else: see `art.rs`.
+//! ⚠️ Only the viewer goes online, with this and with Velopack (`update.rs`). This is used
+//! for art of a game (`art.rs`) and the notes of Echo's releases (`release_notes.rs`), and
+//! nothing else.
 
 use std::ffi::c_void;
 
