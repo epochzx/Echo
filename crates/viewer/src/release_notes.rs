@@ -464,7 +464,7 @@ impl Render for NotesBox {
         };
         // Under one release's notes, a link that turns the box into every release's.
         let foot = matches!(self.holds, Holds::One(_)).then(|| {
-            div().flex().justify_end().child(
+            div().flex().child(
                 div()
                     .id("notes-every")
                     .text_xs()
