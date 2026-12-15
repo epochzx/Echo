@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use echo_core::config::{Capture, ClipTarget, Hotkeys, PcAudio};
+use echo_core::config::{Buffer, Capture, ClipTarget, Hotkeys, PcAudio};
 use echo_core::control::{OpenGame, Saving, Status};
 use echo_core::hotkey::Hotkey;
 use jiff::civil::Date;
@@ -127,6 +127,14 @@ pub fn clip_length(seconds: u32) -> String {
 /// The picture settings as the top bar says them: `1440p 60 fps`, `Source 60 fps`.
 pub fn video(capture: &Capture) -> String {
     format!("{} {} fps", capture.height, capture.fps)
+}
+
+/// Where the replay buffer is kept, as the settings name the choice.
+pub fn buffer(buffer: Buffer) -> &'static str {
+    match buffer {
+        Buffer::Memory => "Memory",
+        Buffer::Disk => "Disk",
+    }
 }
 
 /// What is recorded, as the settings name the choice.

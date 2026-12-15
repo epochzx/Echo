@@ -1,6 +1,6 @@
-//! The older part of a long replay buffer, kept on the drive of the capture folder: what
-//! has aged out of memory is written to files there as it goes, and read back when a clip
-//! wants it. A buffer of 30 s or less never comes here.
+//! The part of a replay buffer kept on the drive of the capture folder: what has aged out
+//! of memory is written to files there as it goes, and read back when a clip wants it. A
+//! buffer of 30 s or less comes here only when it is set to be kept on the drive.
 //!
 //! Each file is opened to be deleted when it is closed, so nothing outlives the recorder,
 //! not even one that is killed: the files hold the user's screen and microphone.
@@ -199,6 +199,12 @@ impl Spill {
         }
         state.trim(cutoff);
         self.shared.wake.notify_one();
+    }
+
+    /// Whether the drive could not be written. Nothing is kept here from then on, so
+    /// memory has to hold what it can.
+    pub fn gave_out(&self) -> bool {
+        self.shared.state.lock().unwrap().gave_out
     }
 
     /// Lets go of everything kept: what memory holds reaches back far enough.

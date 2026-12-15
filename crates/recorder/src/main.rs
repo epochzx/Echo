@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use echo_core::config::{ClipTarget, Config, Hotkeys, MEMORY_SECONDS, PcAudio};
+use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library, claim, free_name};
@@ -142,7 +142,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     let mut library = Library::new(&config.library_dir);
     make_folders(&library);
     room::keep(&library, &config.storage);
-    // What a recorder that was killed may have left of a long buffer.
+    // What a recorder that was killed may have left of a buffer on the drive.
     spill::sweep(&config.library_dir);
     let [clip_key, record_key] = hotkeys(&config);
     keys::listen(&[(clip_key, control.clip), (record_key, control.record)])?;
@@ -254,9 +254,10 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                 };
-                // A buffer kept partly on the drive moves to the new capture folder's.
-                let moved = changed.library_dir != config.library_dir
-                    && changed.capture.clip_seconds > MEMORY_SECONDS;
+                // A buffer kept on the drive, in part or whole, moves to the new capture
+                // folder's.
+                let moved =
+                    changed.library_dir != config.library_dir && changed.capture.buffers_on_drive();
                 let anew =
                     changed.capture != config.capture || changed.audio != config.audio || moved;
                 let old = std::mem::replace(&mut config, changed);

@@ -120,7 +120,13 @@ pub struct Tracks {
     /// in sample frames everything kept reaches.
     older: Option<Spill>,
     reach: i64,
+    /// The blocks memory holds once the drive can no longer be written.
+    alone: usize,
 }
+
+/// Where sound goes that memory does not hold: the folder on the drive, and how much of
+/// the picture memory holds.
+type Drive<'a> = (&'a Arc<Folder>, i64);
 
 struct Track {
     stream: Agile<IMFMediaType>,
@@ -181,6 +187,25 @@ impl History {
             sound[at..at + BLOCK].copy_from_slice(block);
         }
         self.positions.push_back(position);
+    }
+
+    /// Makes room for `most` blocks, with those kept as they were. It is never made less.
+    fn grow(&mut self, most: usize) {
+        if most <= self.most {
+            return;
+        }
+        let kept = self.positions.len();
+        self.sound = (0..self.sound.len())
+            .map(|source| {
+                let mut sound = vec![0; most * BLOCK];
+                for index in 0..kept {
+                    let at = index * BLOCK;
+                    sound[at..at + BLOCK].copy_from_slice(self.block(source, index));
+                }
+                sound
+            })
+            .collect();
+        (self.first, self.most) = (0, most);
     }
 
     /// The block of `source` that is `index` blocks after the oldest kept.
@@ -291,13 +316,13 @@ impl Audio {
     /// in the settings: Windows' stream of everything but one program holds what every
     /// device plays.
     ///
-    /// Sound older than the picture's memory holds is kept in `folder`, on the drive.
+    /// Sound older than the picture's memory holds is kept in `drive`'s folder.
     pub fn start(
         settings: &config::Audio,
         game: Option<u32>,
         origin: i64,
         window: i64,
-        folder: Option<&Arc<Folder>>,
+        drive: Option<Drive>,
     ) -> Result<Option<Self>> {
         let (sources, said, apart) =
             sources_for(settings, game, platform::supports_process_loopback());
@@ -320,7 +345,7 @@ impl Audio {
             sources.iter().map(|source| source.sound).collect(),
             settings.mic_volume as f32 / 100.0,
             window + SLACK,
-            folder,
+            drive,
         )?);
         let stop = Arc::new(AtomicBool::new(false));
         let game_closed = Arc::new(AtomicBool::new(false));
@@ -379,14 +404,9 @@ impl Audio {
 impl Tracks {
     /// Keeps the sound of `sources`, each named by its sound's bit, for `window` back, and
     /// makes files their tracks (`echo_core::tracks::layout`), the microphone at
-    /// `mic_gain` in each that holds it. Memory holds as much as the picture's memory and a little
-    /// more; past that, the rest is kept in `folder`, or not at all with none.
-    fn new(
-        sources: Vec<u8>,
-        mic_gain: f32,
-        window: i64,
-        folder: Option<&Arc<Folder>>,
-    ) -> Result<Self> {
+    /// `mic_gain` in each that holds it. Memory holds as much as the picture's memory and
+    /// a little more, and `drive` the rest; with no drive, memory holds it all.
+    fn new(sources: Vec<u8>, mic_gain: f32, window: i64, drive: Option<Drive>) -> Result<Self> {
         let sounds = sources.iter().fold(0, |all, sound| all | sound);
         let mut tracks = Vec::new();
         for holds in tracks::layout(sounds) {
@@ -403,16 +423,16 @@ impl Tracks {
                 bitrate,
             });
         }
-        let memory = MEMORY + SLACK;
-        let older = folder
-            .filter(|_| window > memory)
-            .map(|folder| Spill::start(folder, "sound"));
-        let held = if older.is_some() { memory } else { window };
-        let most = (held / FRAME_TIME) as usize + 1;
+        let blocks = |time: i64| (time / FRAME_TIME) as usize + 1;
+        let drive = drive
+            .map(|(folder, memory)| (folder, memory + SLACK))
+            .filter(|(_, memory)| window > *memory);
+        let held = drive.map_or(window, |(_, memory)| memory);
+        let older = drive.map(|(folder, _)| Spill::start(folder, "sound"));
         Ok(Self {
             tracks,
             kept: Mutex::new(Kept {
-                history: History::new(sources.len(), most),
+                history: History::new(sources.len(), blocks(held)),
                 wanted: None,
                 live: None,
                 failures: 0,
@@ -421,6 +441,7 @@ impl Tracks {
             mic_gain,
             older,
             reach: frame_at(window),
+            alone: blocks(window.min(MEMORY + SLACK)),
         })
     }
 
@@ -461,8 +482,12 @@ impl Tracks {
         if let Some(older) = &self.older
             && history.full()
         {
-            // The oldest in memory goes to the drive before its place is taken.
-            older.push(history.bytes(0), position - self.reach);
+            if older.gave_out() {
+                history.grow(self.alone);
+            } else {
+                // The oldest in memory goes to the drive before its place is taken.
+                older.push(history.bytes(0), position - self.reach);
+            }
         }
         history.push(blocks, position);
         let newest = history.positions.len() - 1;
@@ -1625,7 +1650,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&library);
         let folder = Folder::make(&library).unwrap();
         // 50 s, of which memory holds 33.
-        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 50 * SECOND, Some(&folder)).unwrap();
+        let drive = Some((&folder, MEMORY));
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 50 * SECOND, drive).unwrap();
         drop(folder);
         // Every sample says which block and which source it is of.
         let said = |block: i64, source: usize| block as i16 + 5000 * source as i16;
@@ -1731,6 +1757,88 @@ mod tests {
             !library.join(crate::spill::FOLDER).exists(),
             "nothing is left on the drive"
         );
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    /// The sample frames of the blocks a clip of everything kept would be made of.
+    fn kept(tracks: &Tracks) -> Vec<i64> {
+        let sources = tracks.sources.len();
+        let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
+        let read = Stretch::read(&held, sources).unwrap();
+        std::iter::once(read)
+            .chain(copied)
+            .flat_map(|stretch| stretch.positions)
+            .collect()
+    }
+
+    #[test]
+    fn sound_kept_on_the_drive_is_whole_and_a_session_still_gets_its_last_moments() {
+        crate::com::start_media_foundation();
+        let library = std::env::temp_dir().join(format!("echo-disk-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&library);
+        let folder = Folder::make(&library).unwrap();
+        // 13 s, of which memory holds the 3 that sound reaches further back than pictures.
+        let drive = Some((&folder, 0));
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND + SLACK, drive).unwrap();
+        drop(folder);
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, 1000);
+        assert_eq!(tracks.kept.lock().unwrap().history.positions.len(), 141);
+        // From the newest block a full 13 s (609.375 blocks) back, to the last.
+        let wanted: Vec<i64> = (1000 - 611..1000)
+            .map(|block| block * FRAME as i64)
+            .collect();
+        assert_eq!(kept(&tracks), wanted);
+
+        // As with sound in memory: from 2 s before, 93.75 blocks, but for the last two.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let open = Arc::new(AtomicBool::new(true));
+        tracks.tap(noting(&seen, &open));
+        feed(&tracks, &mut noise, &mut position, 100);
+        for track in seen.lock().unwrap().iter() {
+            assert_eq!(*track, times(907..1098));
+        }
+        drop(tracks);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn memory_holds_the_sound_once_the_drive_has_given_out() {
+        crate::com::start_media_foundation();
+        let library = std::env::temp_dir().join(format!("echo-gone-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&library);
+        let folder = Folder::make(&library).unwrap();
+        // The folder taken away under it: no file can be made.
+        std::fs::remove_dir_all(library.join(crate::spill::FOLDER)).unwrap();
+        let drive = Some((&folder, 0));
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND + SLACK, drive).unwrap();
+        drop(folder);
+        // Every sample says which block it is of.
+        let feed_on = |blocks: std::ops::Range<i64>| {
+            for block in blocks {
+                tracks.keep(&[[block as i16; BLOCK]; 2], block * FRAME as i64);
+            }
+        };
+        feed_on(0..200);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tracks.older.as_ref().unwrap().gave_out() {
+            assert!(Instant::now() < deadline, "the drive never gave out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // What memory held, 141 blocks, is the oldest there is, and nothing since is lost.
+        let positions =
+            |blocks: std::ops::Range<i64>| blocks.map(|at| at * FRAME as i64).collect::<Vec<_>>();
+        feed_on(200..400);
+        assert_eq!(kept(&tracks), positions(59..400));
+        {
+            let kept = tracks.kept.lock().unwrap();
+            for index in 0..341 {
+                assert_eq!(kept.history.block(1, index)[0], 59 + index as i16);
+            }
+        }
+        feed_on(400..2000);
+        assert_eq!(kept(&tracks), positions(2000 - 610..2000));
+        drop(tracks);
         let _ = std::fs::remove_dir_all(&library);
     }
 
@@ -1851,7 +1959,8 @@ mod tests {
         let start = crate::memory::private();
         let folder = Folder::make(&library).unwrap();
         let window = minutes * 60 * SECOND + SLACK;
-        let tracks = Tracks::new(vec![PC, GAME, MIC, DISCORD], 0.5, window, Some(&folder)).unwrap();
+        let drive = Some((&folder, MEMORY));
+        let tracks = Tracks::new(vec![PC, GAME, MIC, DISCORD], 0.5, window, drive).unwrap();
         drop(folder);
         let blocks = (window / FRAME_TIME) as usize + 1;
         let (mut noise, mut position) = (Noise(7), 0);

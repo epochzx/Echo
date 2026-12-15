@@ -1,14 +1,16 @@
 //! The replay buffer: the most recent stretch of compressed frames, so a clip of what just
-//! happened can be written at any moment. The newest [`MEMORY`] of it is held in memory;
-//! a longer buffer keeps the rest on the drive (`spill`).
+//! happened can be written at any moment. The newest [`MEMORY`] of it is held in memory, and
+//! a longer buffer keeps the rest on the drive (`spill`); one set to be kept on the drive
+//! has only the newest keyframe interval in memory.
 
 use std::collections::VecDeque;
 
 use crate::clock::SECOND;
 use crate::spill::{Held, Spill};
 
-/// How much of a buffer is held in memory. A clip of no more than this is written from
-/// memory alone, and nothing of it ever goes to the drive.
+/// The most of a buffer held in memory. Unless the buffer is set to be kept on the drive,
+/// a clip of no more than this is written from memory alone, and nothing of it ever goes
+/// to the drive.
 pub const MEMORY: i64 = echo_core::config::MEMORY_SECONDS as i64 * SECOND;
 
 pub use crate::bytes::Bytes;
@@ -51,6 +53,8 @@ impl ReplayBuffer {
     }
 
     /// A buffer that holds `memory` of its `window` in memory and gives `older` the rest.
+    /// With a `memory` of 0 that is the newest keyframe and what follows it. Should the
+    /// drive give out, memory holds up to [`MEMORY`] from then on.
     pub fn spilling(window: i64, memory: i64, older: Spill) -> Self {
         Self {
             memory: memory.min(window),
@@ -89,6 +93,10 @@ impl ReplayBuffer {
             self.tap = None;
         }
         self.frames.push_back(frame);
+        if self.older.as_ref().is_some_and(Spill::gave_out) {
+            self.older = None;
+            self.memory = MEMORY.min(self.window);
+        }
         // The newest keyframe that is a full `memory` old starts what memory holds;
         // everything before it goes to the drive, or, held in memory whole, can no
         // longer be part of a clip.
@@ -303,6 +311,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&library);
     }
 
+    #[test]
+    fn a_buffer_on_the_drive_has_only_the_newest_keyframe_interval_in_memory() {
+        let (mut buffer, library) = spilling("disk", 30, 0);
+        for time in 0..=200 {
+            buffer.push(time, time % 10 == 0, bytes(time));
+            assert_eq!(buffer.frames.front().unwrap().time, time / 10 * 10);
+            // A session's file can start on it all the same.
+            assert_eq!(buffer.since_keyframe().len() as i64, time % 10 + 1);
+            let held = times(&buffer);
+            assert_eq!(held, (held[0]..=time).collect::<Vec<_>>(), "at {time}");
+            if time >= 30 {
+                assert!(time - held[0] >= 30 && time - held[0] < 40, "at {time}");
+            }
+        }
+        for frame in buffer.snapshot() {
+            assert_eq!(*frame.payload.bytes().unwrap(), *bytes(frame.time));
+        }
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn memory_holds_the_buffer_once_the_drive_has_given_out() {
+        use std::time::{Duration, Instant};
+
+        let (mut buffer, library) = spilling("gave-out", 30, 0);
+        // The folder taken away under it: no file can be made.
+        std::fs::remove_dir_all(library.join(crate::spill::FOLDER)).unwrap();
+        fill(&mut buffer, 0, 20, 10);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !buffer.older.as_ref().unwrap().gave_out() {
+            assert!(Instant::now() < deadline, "the drive never gave out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fill(&mut buffer, 21, 45, 10);
+        // What was on its way to the drive is gone, and everything since is held.
+        assert_eq!(times(&buffer), (20..=45).collect::<Vec<_>>());
+        fill(&mut buffer, 46, 200, 10);
+        assert_eq!(times(&buffer), (170..=200).collect::<Vec<_>>());
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&library);
+    }
+
     /// A 30 s buffer in memory, given frames of the sizes a game's are: a keyframe each
     /// second five times the rest, the rest between a third and three times their mean, and
     /// scenes that swing from calm to busy and back every 20 s, at 50 Mbps on the whole.
@@ -390,6 +441,8 @@ mod tests {
     /// pace, then saved as a clip: what the process holds while it is full and while the
     /// clip is written from the drive, and that the clip is whole. `ECHO_TEST_FOLDER`
     /// says which drive (the temporary folder's otherwise); everything is deleted.
+    /// `ECHO_TEST_MEMORY=0` keeps all but the newest second on the drive, as the settings'
+    /// Disk does.
     #[test]
     #[ignore = "writes 2 GB to ECHO_TEST_FOLDER's drive, and a 2 GB clip, for a minute"]
     fn a_long_buffer_holds_its_memory_alone_and_saves_whole() {
@@ -401,12 +454,16 @@ mod tests {
 
         const FPS: i64 = 60;
         const SIZE: usize = 50_000_000 / 8 / FPS as usize;
-        // `ECHO_TEST_MINUTES` for another length: 13 is a clip past 4 GB.
-        let minutes: i64 = std::env::var("ECHO_TEST_MINUTES")
+        // `ECHO_TEST_MINUTES` for another length: 13 is a clip past 4 GB, 0.5 is 30 s.
+        let minutes: f64 = std::env::var("ECHO_TEST_MINUTES")
             .ok()
             .and_then(|minutes| minutes.parse().ok())
-            .unwrap_or(5);
-        let window = minutes * 60 * SECOND;
+            .unwrap_or(5.0);
+        let window = (minutes * 60.0) as i64 * SECOND;
+        let memory = std::env::var("ECHO_TEST_MEMORY")
+            .ok()
+            .and_then(|seconds| seconds.parse::<i64>().ok())
+            .map_or(MEMORY, |seconds| seconds * SECOND);
         crate::com::start_media_foundation();
         let library = std::env::var_os("ECHO_TEST_FOLDER")
             .map_or_else(std::env::temp_dir, std::path::PathBuf::from)
@@ -414,7 +471,7 @@ mod tests {
         let start = crate::memory::private();
 
         let folder = Folder::make(&library).unwrap();
-        let mut buffer = ReplayBuffer::spilling(window, MEMORY, Spill::start(&folder, "video"));
+        let mut buffer = ReplayBuffer::spilling(window, memory, Spill::start(&folder, "video"));
         drop(folder);
         let frames = (window + 60 * SECOND) * FPS / SECOND;
         let began = Instant::now();
@@ -481,7 +538,7 @@ mod tests {
             clip.len(),
             about.duration
         );
-        let seconds = about.duration.unwrap().as_secs_f64() - (minutes * 60) as f64;
+        let seconds = about.duration.unwrap().as_secs_f64() - minutes * 60.0;
         assert!((0.0..1.5).contains(&seconds), "{seconds} s over");
         assert!(size >= (clip.len() * SIZE) as u64);
         drop((clip, buffer));

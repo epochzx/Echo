@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::displays;
 use crate::hotkey::Hotkey;
 
-/// Seconds of the replay buffer held in memory. A clip length past it keeps the older
-/// part on the drive of the capture folder.
+/// The most seconds of the replay buffer held in memory. A clip length past it keeps the
+/// older part on the drive of the capture folder.
 pub const MEMORY_SECONDS: u32 = 30;
 
 /// The layout of the settings file this build writes: 1, and one more for each step in
@@ -197,14 +197,34 @@ pub struct Capture {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: Codec,
-    /// Seconds of gameplay the clip hotkey saves. Past [`MEMORY_SECONDS`], the rest is
-    /// kept on the drive of the capture folder.
+    /// Seconds of gameplay the clip hotkey saves.
     pub clip_seconds: u32,
+    /// Where those seconds are kept until they are saved: `"memory"` or `"disk"`. Left out
+    /// of the file at memory, so that an Echo from before the key still reads it.
+    #[serde(skip_serializing_if = "Buffer::is_memory")]
+    pub buffer: Buffer,
     /// What is recorded: `"game"`, `"hybrid"` or `"desktop"`.
     pub target: ClipTarget,
     /// Which display is recorded when it is a display and not a game's window: Windows'
     /// number for it, or 0 for the primary one, whichever that is.
     pub monitor: u32,
+}
+
+/// Where the replay buffer is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Buffer {
+    /// The newest [`MEMORY_SECONDS`] in memory, and the rest of a longer clip length on
+    /// the drive of the capture folder.
+    Memory,
+    /// All of it on the drive of the capture folder, but for the moment being recorded.
+    Disk,
+}
+
+impl Buffer {
+    fn is_memory(&self) -> bool {
+        *self == Self::Memory
+    }
 }
 
 /// What the recorder records, and so what a clip shows.
@@ -356,6 +376,7 @@ impl Capture {
             bitrate_mbps: Self::source_bitrate(lines),
             codec: Codec::H265,
             clip_seconds: 30,
+            buffer: Buffer::Memory,
             target: ClipTarget::Game,
             monitor: 0,
         }
@@ -528,10 +549,25 @@ impl Config {
 }
 
 impl Capture {
-    /// Memory the replay buffer needs for the picture at these settings, in megabytes: no
-    /// more than [`MEMORY_SECONDS`] of it, whatever the clip length.
+    /// Seconds of the replay buffer held in memory, beyond the moment being recorded: no
+    /// more than [`MEMORY_SECONDS`], whatever the clip length, and none with the buffer
+    /// on the drive.
+    pub fn memory_seconds(&self) -> u32 {
+        match self.buffer {
+            Buffer::Memory => self.clip_seconds.min(MEMORY_SECONDS),
+            Buffer::Disk => 0,
+        }
+    }
+
+    /// Whether any of the replay buffer is kept on the drive of the capture folder.
+    pub fn buffers_on_drive(&self) -> bool {
+        self.memory_seconds() < self.clip_seconds
+    }
+
+    /// Memory the replay buffer needs for the picture at these settings, in megabytes,
+    /// beyond the moment being recorded.
     pub fn buffer_megabytes(&self) -> u32 {
-        self.bitrate_mbps * self.clip_seconds.min(MEMORY_SECONDS) / 8
+        self.bitrate_mbps * self.memory_seconds() / 8
     }
 
     /// The size of the recorded picture for a window or display of this size: scaled down
@@ -959,6 +995,38 @@ mod tests {
             ..Capture::for_display(1440)
         };
         assert_eq!(long.buffer_megabytes(), 187);
+        let on_disk = Capture {
+            buffer: Buffer::Disk,
+            ..long
+        };
+        assert_eq!(on_disk.buffer_megabytes(), 0);
+    }
+
+    #[test]
+    fn the_buffer_is_in_memory_until_disk_is_chosen() {
+        let capture = |written: &str| {
+            Config::parse(&format!("[capture]\n{written}\n")).map(|config| config.capture)
+        };
+        // A file written before there was such a setting still reads.
+        let old = capture("clip_seconds = 30").unwrap();
+        assert_eq!(old.buffer, Buffer::Memory);
+        assert!(!old.buffers_on_drive());
+        assert!(capture("clip_seconds = 31").unwrap().buffers_on_drive());
+        for seconds in [15, 30, 60] {
+            let disk = capture(&format!("buffer = \"disk\"\nclip_seconds = {seconds}")).unwrap();
+            assert!(disk.buffers_on_drive());
+            assert_eq!(disk.memory_seconds(), 0);
+        }
+        assert!(capture("buffer = \"drive\"").is_err());
+
+        // An Echo from before the setting reads the file until disk is chosen.
+        let mut config = Config::default();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("buffer"), "{text}");
+        config.capture.buffer = Buffer::Disk;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("buffer = \"disk\""), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), config);
     }
 
     #[test]

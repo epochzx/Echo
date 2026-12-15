@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
-use echo_core::config::{ClipTarget, Codec, Config, Height, Hotkeys, PcAudio};
+use echo_core::config::{Buffer, ClipTarget, Codec, Config, Height, Hotkeys, PcAudio};
 use echo_core::displays::{self, Display};
 use echo_core::hotkey::{self, Hotkey};
 use echo_core::library::{self, Drive, Library};
@@ -26,6 +26,7 @@ use crate::{format, link, system, theme};
 
 /// Seconds. Over 30 s, the older part of the buffer is kept on the capture folder's drive.
 const CLIP_LENGTHS: [u32; 9] = [15, 30, 60, 120, 300, 600, 900, 1200, 1800];
+const BUFFERS: [Buffer; 2] = [Buffer::Memory, Buffer::Disk];
 /// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
 /// with it (`Capture::set_quality`).
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
@@ -1026,6 +1027,25 @@ impl Settings {
         )
     }
 
+    fn buffer_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.draft.capture.buffer;
+        row(
+            "Buffer",
+            "Memory is the fastest. Disk will substantially reduce memory usage, but writes \
+             to your drive constantly and clips will save slower",
+            div()
+                .flex()
+                .gap_2()
+                .children(BUFFERS.into_iter().enumerate().map(|(index, buffer)| {
+                    choice(("buffer", index), format::buffer(buffer), buffer == current).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.change(cx, |draft| draft.capture.buffer = buffer);
+                        }),
+                    )
+                })),
+        )
+    }
+
     fn target_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.draft.capture.target;
         let about = about_target(self.borderless_capture);
@@ -1747,7 +1767,8 @@ impl Render for Settings {
                     .child(placed(
                         section(Section::Clips)
                             .child(self.hotkey_row(Key::Clip, cx))
-                            .child(self.length_row(cx)),
+                            .child(self.length_row(cx))
+                            .child(self.buffer_row(cx)),
                     ))
                     .child(placed(
                         section(Section::Recording)

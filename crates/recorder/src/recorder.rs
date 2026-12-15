@@ -159,7 +159,7 @@ impl Recorder {
     /// Starts recording picture and sound into the replay buffers. The picture is `only`,
     /// one window alone (or its monitor on Windows 10 via Desktop Duplication), or the whole
     /// chosen monitor when there is none. `game` is the process whose sound is wanted when
-    /// the settings ask for the game's sound alone. What a buffer longer than memory holds
+    /// the settings ask for the game's sound alone. What of the buffer is not held in memory
     /// is kept on the drive of the capture folder `library`.
     pub fn start(
         capture: &config::Capture,
@@ -171,22 +171,25 @@ impl Recorder {
         // Zero for every timestamp, picture and sound alike.
         let origin = clock::now();
         let mut window = i64::from(capture.clip_seconds) * SECOND;
-        let folder = if window > MEMORY {
+        let memory = i64::from(capture.memory_seconds()) * SECOND;
+        let folder = if capture.buffers_on_drive() {
             Folder::make(library)
                 .inspect_err(|e| {
+                    window = window.min(MEMORY);
                     eprintln!(
-                        "buffer: nothing can be kept in {} ({e}), so clips are {} s long",
+                        "buffer: nothing can be kept in {} ({e}), so clips are {} s long, \
+                         from memory",
                         library.display(),
-                        MEMORY / SECOND
+                        window / SECOND
                     );
-                    window = MEMORY;
                 })
                 .ok()
         } else {
             None
         };
+        let drive = folder.as_ref().map(|folder| (folder, memory));
         let mut starting = Starting {
-            audio: Audio::start(audio, game, origin, window, folder.as_ref())?,
+            audio: Audio::start(audio, game, origin, window, drive)?,
             encoder: None,
         };
         let (gpu, plan) = if uses_desktop_duplication() {
@@ -224,7 +227,7 @@ impl Recorder {
 
         let stats = Arc::new(Stats::default());
         let buffer = Arc::new(Mutex::new(match &folder {
-            Some(folder) => ReplayBuffer::spilling(window, MEMORY, Spill::start(folder, "video")),
+            Some(folder) => ReplayBuffer::spilling(window, memory, Spill::start(folder, "video")),
             None => ReplayBuffer::new(window),
         }));
 
@@ -679,7 +682,7 @@ impl Feed {
 
 #[cfg(test)]
 mod tests {
-    use echo_core::config::{Audio, Capture, ClipTarget, Codec, PcAudio};
+    use echo_core::config::{Audio, Buffer, Capture, ClipTarget, Codec, PcAudio};
     use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
@@ -821,15 +824,22 @@ mod tests {
     /// Records for 45 s with a clip length of a minute, so the oldest 15 s of what is held
     /// are on the drive, and saves a clip of it all. The clip is deleted unless
     /// `ECHO_TEST_KEEP` is set, for `ffprobe` and `ffmpeg` to measure it; it shows the
-    /// screen, so it is never looked at.
+    /// screen, so it is never looked at. With `ECHO_TEST_BUFFER` set to `disk` or `memory`
+    /// the clip length is 30 s and the buffer is kept there.
     #[test]
     #[ignore = "records the main display and the PC's sound, not the microphone, for 45 s, \
                 to ECHO_TEST_FOLDER's drive, or the temporary folder's"]
     fn a_clip_longer_than_memory_is_read_back_from_the_drive() {
         start_media_foundation();
+        let (clip_seconds, buffer) = match std::env::var("ECHO_TEST_BUFFER").as_deref() {
+            Ok("disk") => (30, Buffer::Disk),
+            Ok("memory") => (30, Buffer::Memory),
+            _ => (60, Buffer::Memory),
+        };
         let capture = Capture {
             target: ClipTarget::Desktop,
-            clip_seconds: 60,
+            clip_seconds,
+            buffer,
             ..Capture::default()
         };
         let audio = Audio {
@@ -844,13 +854,16 @@ mod tests {
 
         let recorder = Recorder::start(&capture, &audio, None, None, &library).unwrap();
         std::thread::sleep(Duration::from_secs(45));
+        let private = crate::memory::private();
         let clip = recorder.clip().unwrap();
         let on_drive = clip
             .frames
             .iter()
             .filter(|frame| matches!(frame.payload, Held::Disk(_)))
             .count();
+        let writing = std::time::Instant::now();
         let written = clip.write(&path).unwrap();
+        let took = writing.elapsed();
         recorder.stop();
         drop(clip);
         let left = library.join(crate::spill::FOLDER).exists();
@@ -859,11 +872,13 @@ mod tests {
         let about = echo_core::mp4::about(path);
         println!(
             "{}: {} sound tracks, runs {:?} ({:.2} s by its frames), {on_drive} frames read \
-             from the drive",
+             from the drive, {} bytes written in {took:?}; {private:.1} MB of private bytes \
+             before it was saved",
             path.display(),
             written.sound_tracks,
             about.duration,
-            written.duration as f64 / SECOND as f64
+            written.duration as f64 / SECOND as f64,
+            std::fs::metadata(path).map_or(0, |file| file.len())
         );
         if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             let _ = std::fs::remove_dir_all(&library);
@@ -872,12 +887,14 @@ mod tests {
             !left,
             "nothing is left on the drive once the recording has stopped"
         );
-        assert!(on_drive > 0);
+        assert_eq!(on_drive > 0, capture.buffers_on_drive());
         let length = about.duration.expect("a file that says how long it runs");
-        assert!(
-            (43.0..46.0).contains(&length.as_secs_f64()),
-            "it runs {length:?}"
-        );
+        let wanted = if clip_seconds == 30 {
+            29.9..31.6
+        } else {
+            43.0..46.0
+        };
+        assert!(wanted.contains(&length.as_secs_f64()), "it runs {length:?}");
         assert_eq!(written.sound_tracks, 3);
     }
 
