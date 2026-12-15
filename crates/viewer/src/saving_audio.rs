@@ -11,12 +11,12 @@ use echo_core::library::ClipFile;
 use echo_core::mp4::{self, Muted};
 use echo_core::tracks::{self, DISCORD, GAME, MIC, PC};
 use gpui::{
-    Context, EventEmitter, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Rgba,
-    SharedString, Task, WeakEntity, Window, div, prelude::*, px,
+    Context, EventEmitter, FocusHandle, KeyDownEvent, MouseDownEvent, Rgba, SharedString, Task,
+    WeakEntity, Window, div, prelude::*, px,
 };
 
 use crate::player::{self, MICROPHONE, Player, SPEAKER, controller_icon, discord_logo};
-use crate::widgets::{button, button_off, checkbox, icon_by_words};
+use crate::widgets::{box_title, button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
 /// How wide the box is.
@@ -515,12 +515,7 @@ impl Render for SavingAudio {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Save audio"),
-                            )
+                            .child(box_title("Save audio"))
                             .child(
                                 div()
                                     .text_xs()

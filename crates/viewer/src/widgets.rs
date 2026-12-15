@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, DispatchPhase, Div, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, SharedString, Stateful, Window, canvas,
-    deferred, div, prelude::*, px, relative,
+    App, ClickEvent, DispatchPhase, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ScrollHandle, SharedString, Stateful,
+    Window, canvas, deferred, div, prelude::*, px, relative,
 };
 
 use crate::cursor::{self, Heading};
@@ -27,6 +27,14 @@ pub fn tip_box(words: impl Into<SharedString>) -> Div {
         .text_xs()
         .text_color(theme::text())
         .whitespace_nowrap()
+        .child(words.into())
+}
+
+/// The title of a box over the window, the same in every box: larger than its lines.
+pub fn box_title(words: impl Into<SharedString>) -> Div {
+    div()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
         .child(words.into())
 }
 

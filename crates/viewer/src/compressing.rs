@@ -16,7 +16,7 @@ use gpui::{
 
 use crate::compress::{self, Asked, Done, Failed, Progress, QUALITIES, Quality, Stop};
 use crate::player::{self, Player};
-use crate::widgets::{button, choice};
+use crate::widgets::{box_title, button, choice};
 use crate::{format, theme};
 
 /// How wide the box is: the three qualities side by side.
@@ -711,12 +711,7 @@ impl Render for Compressing {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Compress clip"),
-                            )
+                            .child(box_title("Compress clip"))
                             .child(
                                 div()
                                     .text_xs()
