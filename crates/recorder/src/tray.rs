@@ -358,8 +358,7 @@ fn exit() {
 }
 
 /// The viewer to open from the recorder at `recorder`: the one beside it, or the one in
-/// the `debug` folder next to the recorder's own, whichever was built last. The recorder
-/// is at its best in the release build and the viewer runs from the ordinary one.
+/// the `debug` folder next to the recorder's own, whichever was built last.
 fn viewer_program(recorder: &Path) -> PathBuf {
     newer_build(recorder, VIEWER_EXE, "debug")
 }

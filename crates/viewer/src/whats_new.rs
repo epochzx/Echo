@@ -1,6 +1,6 @@
 //! When What's new is due: the notes of the release Echo was just updated to, shown the
-//! first time the window opens after the update, and once only (`release_notes.rs` has the
-//! box). Which version's notes were last seen is kept in a file of the viewer's own.
+//! first time the window opens after the update, and once only. Which version's notes were
+//! last seen is kept in a file of the viewer's own.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};

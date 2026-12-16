@@ -176,7 +176,7 @@ impl Stills {
             // Lets the reader turn the decoder's output into plain pixels, and scale it.
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             // ⚠️ Has the decoder hand each picture over as soon as it has it. Without
-            // this the first picture after a seek took about a second to come.
+            // this the first picture after a seek is slow to come.
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
             // Not by its path, which would shut a mute out of the clip until the last
             // picture along the player's bar was made.
@@ -373,7 +373,6 @@ mod tests {
 
     /// Makes the picture for a real clip with no window open, for checking by numbers:
     /// `ECHO_TEST_CLIP` names the clip and `ECHO_TEST_PICTURE` where the JPEG goes.
-    /// The picture shows what the clip shows, so it is measured, not looked at.
     #[test]
     #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_gives_a_picture() {

@@ -526,7 +526,7 @@ mod tests {
     const CLEAR: [u8; 4] = [0; 4];
 
     /// A cursor is in the converted picture where it is, its clear part letting the
-    /// picture through: the only check of the cursor's blend, which Windows 11 never uses.
+    /// picture through.
     #[test]
     #[ignore = "converts a made-up picture on the graphics card"]
     fn a_cursor_is_blended_over_the_picture() {

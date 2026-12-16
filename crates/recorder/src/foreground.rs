@@ -427,7 +427,7 @@ mod tests {
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let notepad = system.join(r"System32\notepad.exe");
         let details = version_details(&notepad).expect("notepad's version details");
-        // The list's length is in bytes, four to a language: read as letters it was two.
+        // The list's length is in bytes, four to a language, not in letters.
         assert_eq!(languages_in(&details), [(0x0409, 1200)]);
         let (product, described) = names_in(&notepad);
         assert!(product.is_some_and(|product| product.contains("Windows")));

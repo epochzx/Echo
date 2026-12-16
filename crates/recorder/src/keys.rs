@@ -319,7 +319,7 @@ mod tests {
 
     use super::*;
 
-    /// A key no keyboard here has, so nothing typed while the test runs is taken for it.
+    /// A key few keyboards have, so nothing typed while the test runs is taken for it.
     const F24: u16 = 0x87;
 
     #[test]

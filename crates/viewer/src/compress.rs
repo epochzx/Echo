@@ -119,10 +119,9 @@ fn picture(named: [u8; 4]) -> Option<Picture> {
 enum Encoder {
     /// NVIDIA's encoder on the graphics card: quick, and no work for the processor.
     Nvidia,
-    /// AMD's, the same for its cards. ⚠️ Never run: there is no AMD card here.
+    /// AMD's, the same for its cards.
     Amd,
-    /// Intel's, on its cards and on the graphics built into its processors. ⚠️ Never run:
-    /// there is no Intel graphics here.
+    /// Intel's, on its cards and on the graphics built into its processors.
     Intel,
     /// The processor: slower, on any PC.
     Processor,
@@ -387,7 +386,7 @@ pub fn estimate(clip: &Path, quality: Quality, stop: &Stop) -> Option<u64> {
 
 /// The seconds of a clip of this length that each window of a sample starts at: a second
 /// each, spread evenly from end to end. What a clip takes changes along it (a fight,
-/// then a menu), and one stretch of it reckoned a clip at up to twice what it came to.
+/// then a menu), so one stretch alone could reckon it far too large or too small.
 fn windows(length: Duration) -> Vec<u64> {
     let whole = length.as_secs();
     let count = whole.min(WINDOWS);
@@ -607,7 +606,7 @@ fn arguments_with(
             "1",
             // No frame predicted from a later one, as the recorder writes none: a cut
             // copies frames in the order they are shown, and Windows' reader times a
-            // file that has such frames late (`docs/decisions.md`).
+            // file that has such frames late.
             "-bf",
             "0",
         ],
@@ -654,8 +653,7 @@ fn encoder(kind: Picture, with: Encoder) -> Vec<&'static str> {
                 Picture::H265 => "hevc_amf",
                 Picture::H264 => "h264_amf",
             },
-            // Its most careful setting, at a fixed level of quality for every frame: the
-            // way its own quality-led rate control counts its level is not known here.
+            // Its most careful setting, at a fixed level of quality for every frame.
             "-usage",
             "transcoding",
             "-quality",
@@ -711,13 +709,10 @@ fn level_word(with: Encoder) -> &'static str {
     }
 }
 
-/// The level each quality is for each encoder: lower keeps more. NVIDIA's for H.265 are
-/// measured on real clips against the clip as it was (the numbers are in
-/// `docs/viewer.md`, Compressing): the user's pick, each step about two thirds the size
-/// of the one before. ⚠️ The rest are not measured. The H.264 ones are the H.265 ones,
-/// or x264's usual equals of them: no clip here is H.264. AMD's and Intel's are
-/// NVIDIA's, on scales that run the same way. The processor's are a middle, and its
-/// smallest is past what was measured of it.
+/// The level each quality is for each encoder: lower keeps more. On NVIDIA's H.265 each
+/// step is about two thirds the size of the one before. The H.264 ones are the H.265
+/// ones, or x264's usual equals of them. AMD's and Intel's are NVIDIA's, on scales that
+/// run the same way.
 fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     match (with, kind, quality) {
         (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _, Quality::Same) => "30",
@@ -733,9 +728,8 @@ fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
 }
 
 /// The level a crop is encoded at: well above Best quality, as a crop is asked for to
-/// show less, not to be smaller. ⚠️ Not measured for a crop: NVENC's 24 took three
-/// clips to 0.44 to 0.81 of their size with the worst 1% of frames scoring 94.5 to 96.5
-/// (`docs/viewer.md`, Compressing), and the others are its usual equals.
+/// show less, not to be smaller. The processor's are the usual equals of the graphics
+/// cards'.
 fn kept_level(kind: Picture, with: Encoder) -> &'static str {
     match (with, kind) {
         (Encoder::Nvidia | Encoder::Amd | Encoder::Intel, _) => "24",

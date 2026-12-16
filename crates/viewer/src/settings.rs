@@ -30,7 +30,7 @@ const BUFFERS: [Buffer; 2] = [Buffer::Memory, Buffer::Disk];
 /// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
 /// with it (`Capture::set_quality`).
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
-/// Frame rates offered; only 30 and 60 have been run on the recorder.
+/// Frame rates offered.
 const FRAME_RATES: [u32; 5] = [24, 30, 60, 120, 144];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
 const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
@@ -498,7 +498,7 @@ impl Settings {
     /// default sound device may be another by now, and starting with Windows may have
     /// been switched off in Windows' own settings.
     pub fn look_again(&mut self, cx: &mut Context<Self>) {
-        // The page opens at its top, as it did before it kept its own place.
+        // The page opens at its top.
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.picked = None;
         self.startup = system::starts_with_windows();

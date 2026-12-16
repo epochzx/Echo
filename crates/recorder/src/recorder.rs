@@ -50,10 +50,10 @@ const STILL_SLOTS: i64 = 4;
 const LATE_SLOTS: i64 = 2;
 
 /// The slots one repeat of a still screen stands for: 20 repeats a second at 60 fps. A
-/// repeat costs the encoder as much as a new picture (`docs/benchmarks.md`). The most
-/// that keeps the first repeat as late, and the newest frame no older, than one repeat for
-/// each slot did. Only where the encoder makes the keyframes asked for: one that counts
-/// frames to its next keyframe gets a repeat for every slot.
+/// repeat costs the encoder as much as a new picture, so this is the most that leaves the
+/// first repeat no later, and the newest frame no older, than a repeat for every slot
+/// would. Only where the encoder makes the keyframes asked for: one that counts frames to
+/// its next keyframe gets a repeat for every slot.
 const STILL_STRIDE: i64 = STILL_SLOTS + 1 - LATE_SLOTS;
 
 /// Looks in a row (one a second) with no new frame after which a recording that has made
@@ -577,7 +577,7 @@ impl Feed {
         // Only once the screen has really stood still: a repeat's first slot is
         // `STILL_SLOTS` old. Stepping in sooner competes with capture for the encoder: a
         // repeat takes the opening a new picture was about to use, and the new picture is
-        // lost. Measured in a game: 9 pictures in 12 s.
+        // lost.
         let stride = self.stride();
         let behind = (STILL_SLOTS + 1 - stride).max(LATE_SLOTS);
         self.repeat(current - behind, 0);
@@ -650,7 +650,7 @@ impl Feed {
         } else {
             self.next
         };
-        // Stamping the slot, not the arrival, gives evenly spaced frames like Medal's.
+        // Stamping the slot, not the arrival, gives evenly spaced frames.
         match self.encode(texture, cursor.as_ref(), slot * self.interval) {
             Ok(true) => self.next = slot + 1,
             Ok(false) => {
@@ -704,7 +704,7 @@ mod tests {
     ///
     /// The GPU memory is Direct3D's own count. The `GPU Process Memory` counter is no use
     /// here: it goes up by a picture each time capture starts and stays up, with nothing
-    /// held (`docs/benchmarks.md`).
+    /// held.
     fn held(adapter: &IDXGIAdapter3) -> (f64, f64, u32) {
         const MB: f64 = 1024.0 * 1024.0;
         unsafe {
@@ -822,10 +822,10 @@ mod tests {
     }
 
     /// Records for 45 s with a clip length of a minute, so the oldest 15 s of what is held
-    /// are on the drive, and saves a clip of it all. The clip is deleted unless
-    /// `ECHO_TEST_KEEP` is set, for `ffprobe` and `ffmpeg` to measure it; it shows the
-    /// screen, so it is never looked at. With `ECHO_TEST_BUFFER` set to `disk` or `memory`
-    /// the clip length is 30 s and the buffer is kept there.
+    /// are on the drive, and saves a clip of it all. The clip, which shows the screen, is
+    /// deleted unless `ECHO_TEST_KEEP` is set, for `ffprobe` and `ffmpeg` to measure it.
+    /// With `ECHO_TEST_BUFFER` set to `disk` or `memory` the clip length is 30 s and the
+    /// buffer is kept there.
     #[test]
     #[ignore = "records the main display and the PC's sound, not the microphone, for 45 s, \
                 to ECHO_TEST_FOLDER's drive, or the temporary folder's"]
@@ -899,9 +899,8 @@ mod tests {
     }
 
     /// Records for a quarter of a minute, the session to a file for the last ten seconds
-    /// of it, and reads back what the file says. The file is deleted unless
-    /// `ECHO_TEST_KEEP` is set, for `ffprobe` to measure it; it shows the screen, so it
-    /// is never looked at.
+    /// of it, and reads back what the file says. The file, which shows the screen, is
+    /// deleted unless `ECHO_TEST_KEEP` is set, for `ffprobe` to measure it.
     #[test]
     #[ignore = "records the main display and the PC's sound, and the microphone only with \
                 ECHO_TEST_MIC, to a file in ECHO_TEST_FOLDER, or the temporary folder, for a \
@@ -1009,8 +1008,7 @@ mod tests {
     /// A session's file held off for 0.7 s, then recorded until 3 s after it was asked
     /// for: prints how long the file runs, which says how soon after its time was up it
     /// started. That is at once where the encoder gives a keyframe when asked, and up
-    /// to a second later where it does not. The file shows the screen, is never looked
-    /// at, and is deleted.
+    /// to a second later where it does not. The file shows the screen, and is deleted.
     #[test]
     #[ignore = "records the main display, without sound, to a file in ECHO_TEST_FOLDER, \
                 or the temporary folder, for three seconds"]
@@ -1200,8 +1198,9 @@ mod tests {
     /// What a recording costs the GPU, over `ECHO_TEST_SECONDS` (30 otherwise): of the main
     /// display without sound, or, with `ECHO_TEST_PICTURE` set to `moving`, `still` or a
     /// frame rate, of made-up 1440p pictures given to the frame feed as capture gives
-    /// them, a new one every slot, one alone, or that many a second. The GPU time is Windows' to tell, read from outside
-    /// (`docs/benchmarks.md`), so the process id is printed first and nothing starts for 5 s.
+    /// them, a new one every slot, one alone, or that many a second. The GPU time is read
+    /// from Windows' counters by another program, so the process id is printed first and
+    /// nothing starts for 5 s.
     #[test]
     #[ignore = "records the main display, without sound, into memory, unless ECHO_TEST_PICTURE \
                 names made-up pictures"]

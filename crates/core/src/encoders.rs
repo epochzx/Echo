@@ -173,8 +173,8 @@ mod tests {
         }
     }
 
-    /// This PC's card makes both, and a card that is not there is refused, not given
-    /// this one's.
+    /// A card that encodes both codecs is found to, and a card that is not there is
+    /// refused, not given the default one's encoders.
     #[test]
     #[ignore = "asks the graphics card's driver for its encoders"]
     fn the_card_here_makes_both_codecs() {
@@ -190,7 +190,8 @@ mod tests {
         assert!(hardware(Codec::H264, none).is_err());
     }
 
-    /// Windows here decodes H.264 and H.265, and reports no decoder for an unknown format.
+    /// Windows with both decoders installed decodes H.264 and H.265, and reports no decoder
+    /// for an unknown format.
     #[test]
     #[ignore = "asks Windows for its installed video decoders"]
     fn windows_here_decodes_both_codecs() {

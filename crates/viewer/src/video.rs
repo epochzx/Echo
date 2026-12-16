@@ -360,7 +360,7 @@ impl Video {
     /// Switches on these sound tracks together and no other, counted among the sound
     /// tracks from 0, once the clip is loaded. The engine plays them mixed, each as loud
     /// as it is alone. ⚠️ Left to itself the engine does not go by which track the file
-    /// marks to play: of three alike it took the last, which in a clip of ours is the
+    /// marks to play: of three alike it takes the last, which in a clip of ours is the
     /// microphone by itself.
     pub fn play_sound_tracks(&self, wanted: &[usize]) {
         let Ok(engine) = self.engine.cast::<IMFMediaEngineEx>() else {
@@ -1158,8 +1158,8 @@ mod tests {
     /// the engine is muted throughout, and what is recorded is this test's own sound.
     /// Muted, the engine's sound session is active and the recording runs its full length,
     /// every sample of it nothing: Windows records the sound after the mute.
-    /// ⚠️ `ECHO_TEST_NOT_MUTED` plays the tones on the speakers, at `ECHO_TEST_VOLUME`
-    /// (from 0 to 1, 1 otherwise): only ever with the user's say.
+    /// ⚠️ `ECHO_TEST_NOT_MUTED` plays the tones on the speakers instead, at
+    /// `ECHO_TEST_VOLUME` (from 0 to 1, 1 otherwise).
     #[test]
     #[ignore = "needs a clip of one tone a sound track named by ECHO_TEST_CLIP"]
     fn sound_tracks_play_together() {
@@ -1488,7 +1488,7 @@ mod tests {
     }
 
     /// Whether the engine takes a part of the frame to show, as a zoom asks, standing still
-    /// and playing. What it then paints is the user's eye: `ECHO_TEST_CLIP=<silent clip>
+    /// and playing. What it then paints is not checked: `ECHO_TEST_CLIP=<silent clip>
     /// cargo test -p echo-viewer takes_a_part -- --ignored --nocapture`. Nothing shows and
     /// nothing is heard.
     #[test]

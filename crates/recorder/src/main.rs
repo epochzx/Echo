@@ -69,7 +69,7 @@ const USAGE: &str = "usage: echo-recorder          watch for games and record un
        echo-recorder stop     stop the running recorder
        echo-recorder replace  stop the running recorder and take its place as it goes";
 
-/// Triggers closer together than this make one clip, as in Medal.
+/// Triggers closer together than this make one clip.
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// How often the recorder looks at which app is in front.
@@ -1030,7 +1030,6 @@ unsafe extern "system" fn on_console_signal(kind: u32) -> BOOL {
     true.into()
 }
 
-/// Writing a clip takes a moment, so it happens off the thread that hears the hotkey.
 /// Starts recording `target` as the settings say.
 fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
     Recorder::start(
@@ -1043,7 +1042,8 @@ fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
 }
 
 /// Saves each clip sent, one after another, with the number `saved` lists it by, and
-/// takes it off that list once its save has ended, however it ended.
+/// takes it off that list once its save has ended, however it ended. Writing a clip takes
+/// a moment, so it happens off the thread that hears the hotkey.
 fn start_saver(saved: Arc<Saved>) -> (Sender<(PathBuf, Clip, u64)>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel::<(PathBuf, Clip, u64)>();
     let thread = std::thread::Builder::new()

@@ -2,9 +2,8 @@
 //! this PC, or, for a game Steam has none of, a picture looked up on SteamGridDB and kept
 //! on disk from then on.
 //!
-//! ⚠️ The lookup is the one thing in this app that goes online. It happens only with a
-//! key the user has put in a file, once for each game, and sends SteamGridDB the game's
-//! title.
+//! ⚠️ The lookup goes online. It happens only with a key, the user's own or the one built
+//! in, once for each game, and sends SteamGridDB the game's title.
 
 use std::fs;
 use std::io::{self, Cursor};
@@ -48,9 +47,9 @@ fn key_file() -> PathBuf {
     Config::folder().join("steamgriddb.key")
 }
 
-/// The key file of whoever built this program, as it was when it was built
-/// (`build.rs`), and empty if they had none. It is what the program uses on a PC with no
-/// key file of its own. ⚠️ Anyone holding the program can read the key out of it.
+/// The key file of whoever built this program, as it was when it was built, and empty if
+/// they had none. It is what the program uses on a PC with no key file of its own. ⚠️
+/// Anyone holding the program can read the key out of it.
 const BAKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/steamgriddb.key"));
 
 /// The key to ask SteamGridDB with, if there is one: the key file's on this PC, or else
@@ -399,8 +398,7 @@ mod tests {
             key_from(Some(own.as_bytes()), baked.as_bytes()),
             Some(own.to_owned())
         );
-        // No key file, as on the PC of someone the program was given to, and one that
-        // holds no key: the baked one.
+        // No key file, and one that holds no key: the baked one.
         assert_eq!(key_from(None, baked.as_bytes()), Some(KEY.to_owned()));
         assert_eq!(
             key_from(Some(b"not a key"), baked.as_bytes()),

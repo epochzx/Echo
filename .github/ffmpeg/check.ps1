@@ -1,8 +1,7 @@
 # Puts the ffmpeg.exe built here through everything Echo's viewer asks of one, with the
-# words the viewer says (crates/viewer/src/compress.rs, mutes.rs, trim.rs): a clip
-# compressed, cropped and sampled for its estimate, its sound mixed into it and saved
-# apart, as H.264 and as H.265. The clips are test patterns, made and read back by a full
-# ffmpeg, which the slim one cannot do for itself.
+# words the viewer says: a clip compressed, cropped and sampled for its estimate, its
+# sound mixed into it and saved apart, as H.264 and as H.265. The clips are test patterns,
+# made and read back by a full ffmpeg, which the slim one cannot do for itself.
 #
 # ⚠️ A runner has no graphics card. For the card makers' encoders this only checks that
 # each is there and takes the viewer's words: it must fail for want of the card, never

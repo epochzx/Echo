@@ -5,7 +5,7 @@
 //! it (`compress::crop`), so it is cropped in every program the clip is played or shared
 //! in. H.265 and H.264 can say in the stream itself to show only part of the picture,
 //! with nothing encoded again, but every program the clip reaches would have to honour
-//! that, and the part cut away would stay in the file (`docs/decisions.md`).
+//! that, and the part cut away would stay in the file.
 
 use std::fs;
 use std::path::{Path, PathBuf};

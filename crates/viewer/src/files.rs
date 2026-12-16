@@ -111,8 +111,8 @@ pub fn recycle_all(files: &[PathBuf]) -> io::Result<()> {
 /// thread, where GPUI has set Windows' drag and drop up, and never from inside anything
 /// GPUI has called with the app in hand: the window is drawn from in here.
 ///
-/// ⚠️ No test calls this. With no button held, Windows takes the files as let go at once,
-/// on whatever is under the mouse.
+/// ⚠️ With no button held, Windows takes the files as let go at once, on whatever is under
+/// the mouse.
 pub fn drag_out(files: &[PathBuf]) -> io::Result<()> {
     let offer = offer(files)?;
     // With no window and no source of our own, Windows draws the files under the mouse

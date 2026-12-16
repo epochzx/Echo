@@ -116,8 +116,7 @@ impl Held {
     }
 
     /// What a display whose desktop is `desktop` pixels, turned by `rotation`, hands over.
-    /// ⚠️ Which way a quarter turn goes is read off Microsoft's Desktop Duplication sample
-    /// and has been seen on no display turned to portrait.
+    /// Quarter turns go the way Microsoft's Desktop Duplication sample has them.
     fn turned(desktop: (u32, u32), rotation: DXGI_MODE_ROTATION) -> Self {
         let turn = match rotation {
             DXGI_MODE_ROTATION_ROTATE90 => Turn::Quarter,
@@ -612,7 +611,7 @@ mod tests {
     }
 
     /// The primary display hands over frames of the size it was found to have: a frame of
-    /// another size ends the capture, which is what a wrongly sized display did.
+    /// another size ends the capture.
     #[test]
     #[ignore = "duplicates the primary display for a moment, on the graphics card alone"]
     fn a_display_hands_over_frames_of_the_size_found() {

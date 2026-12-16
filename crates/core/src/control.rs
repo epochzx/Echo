@@ -74,8 +74,8 @@ pub fn is_ours(app: &str) -> bool {
 
 /// The build of `program`, one of the two named above, to start from the program at
 /// `from`: the one beside it, or the one in the `profile` folder (`debug`, `release`)
-/// next to its own, whichever was built last. The recorder is at its best in the release
-/// build and the viewer runs from the ordinary one, so each looks for the other there.
+/// next to its own, whichever was built last. The viewer looks for a `release` recorder,
+/// and the recorder for a `debug` viewer.
 pub fn newer_build(from: &Path, program: &str, profile: &str) -> PathBuf {
     let file = format!("{program}.exe");
     let beside = from.with_file_name(&file);

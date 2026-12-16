@@ -52,7 +52,7 @@ pub struct SavingAudio {
     /// What each holds, for a clip that holds its sounds apart. `None` for a clip of one
     /// track, which is saved as it is.
     held: Option<Vec<u8>>,
-    /// The sounds ticked, as `echo_core::tracks` writes them.
+    /// The sounds ticked, one bit each.
     ticked: u8,
     /// The part of the clip to save, as kept between the player's handles; the whole clip
     /// if `None`.
@@ -174,7 +174,7 @@ impl SavingAudio {
             let saved = cx
                 .background_spawn(async move {
                     // Read again: the clip's tracks may have changed places, or it been
-                    // given one more, since the box came up (`mutes`).
+                    // given one more, since the box came up.
                     let sounds = saved_tracks(tracks_of(&clip).1.as_deref(), count, ticked)
                         .ok_or("the clip no longer says what its sound tracks hold")?;
                     trim::save_sounds(&clip, &written, &sounds, start, end)

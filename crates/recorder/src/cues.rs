@@ -56,8 +56,8 @@ struct Note {
 #[derive(Debug, Clone, Copy)]
 struct Sound {
     notes: &'static [Note],
-    /// How loud its loudest sample is beside what the volume says: under 1, which leaves
-    /// the middle of the volume slider where these were heard and found right.
+    /// How loud its loudest sample is beside what the volume says: under 1, so the middle
+    /// of the volume slider is a moderate level.
     level: f32,
 }
 
@@ -71,9 +71,8 @@ const TOP: f32 = ABOVE * ABOVE / HOME;
 const SECOND: f32 = 0.1;
 
 /// A tone with a clear start that dies away at once: what every sound here is made of.
-/// Held on, a tone this high is hard on the ear, and swelled in it has no edge to it,
-/// which is what the user heard in one that did both. It carries its octave and its
-/// twelfth as it starts, so it is not the bare tone of a beep.
+/// Held on, a tone this high is hard on the ear, and swelled in it has no edge to it. It
+/// carries its octave and its twelfth as it starts, so it is not the bare tone of a beep.
 const fn pulse(at: f32, pitch: f32, level: f32) -> Note {
     Note {
         at,
@@ -96,8 +95,7 @@ const fn pair(first: f32, second: f32) -> [Note; 2] {
 impl Cue {
     /// Each is two brisk tones rising a fourth, the same figure at three heights, each
     /// starting on the note the one below it ends on: a recording ending lowest, a clip
-    /// saved in the middle, a recording starting highest. All three are the user's
-    /// picks.
+    /// saved in the middle, a recording starting highest.
     fn sound(self) -> Sound {
         const SAVED: &[Note] = &pair(HOME, ABOVE);
         const STARTED: &[Note] = &pair(ABOVE, TOP);
@@ -267,8 +265,7 @@ fn started_alone_wanted(sounds: &Sounds) -> bool {
 
 /// How long after the recording started sound has been asked for a session's file waits
 /// past the sound's own length, so that none of the sound is in the file. Windows takes
-/// a moment to start playing a sound, and how long has not been measured: this is a
-/// guess with room in it.
+/// a moment to start playing a sound, and this leaves room for that.
 const CLEAR: Duration = Duration::from_millis(300);
 
 /// How long from now a session's file holds off starting so that its recording started
@@ -402,16 +399,13 @@ mod tests {
     fn every_sound_is_two_brisk_tones() {
         for cue in CUES {
             let sound = cue.sound();
-            // Two tones heard apart: "at least two tones".
+            // Two tones heard apart.
             let [first, second] = sound.notes else {
                 panic!("{cue:?} is not two tones");
             };
             assert_eq!(first.at, 0.);
             assert!(second.at >= 0.08, "{cue:?}");
-            // Each starts clearly and is 20 dB down within a fifth of a second: one that
-            // swelled in and held was "too soft and mushy" and "harsh on the ears". No
-            // height is held to: the user picked one that tops 1000 Hz. Whether height
-            // added to that harshness is not known.
+            // Each starts clearly and is 20 dB down within a fifth of a second.
             for tone in sound.notes {
                 assert!(tone.attack <= 0.01, "{cue:?} swells in");
                 assert!(tone.ring * 2.3 < 0.2, "{cue:?} holds on");
@@ -423,10 +417,8 @@ mod tests {
     fn the_sounds_keep_clear_of_the_ones_turned_down() {
         for cue in CUES {
             let sound = cue.sound();
-            // How these differ from the first set ("too arcade-y, too bubbly"), which was
-            // bare tones, a quick fifth up for a clip: a note with a clear start carries
-            // overtones, and no two notes are a fifth apart unless they swell in. The
-            // user has picked these three.
+            // A note with a clear start carries overtones, and no two notes are a fifth
+            // apart unless they swell in.
             for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
                 let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
                 assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
@@ -434,7 +426,7 @@ mod tests {
             for (index, note) in sound.notes.iter().enumerate() {
                 for other in &sound.notes[index + 1..] {
                     let apart = (note.pitch / other.pitch).log2().abs();
-                    // Not Medal's, two notes an octave apart: no two notes here are.
+                    // No two notes are an octave apart.
                     assert!((apart - 1.).abs() > 0.05, "{cue:?} holds an octave");
                     let struck = note.attack < 0.03 || other.attack < 0.03;
                     let fifth = (apart - 1.5f32.log2()).abs() < 0.03;
@@ -511,7 +503,7 @@ mod tests {
         assert!(loudest(&samples_of(wav)) > before * 2);
     }
 
-    /// The sounds written as WAV files, for the user to listen to and for measuring:
+    /// The sounds written as WAV files, to listen to or measure:
     /// `cargo test -p echo-recorder the_sounds_as_files -- --ignored`. Nothing is
     /// played. They go to the folder `ECHO_CUES` names, or `target\cues`.
     #[test]

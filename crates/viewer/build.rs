@@ -1,9 +1,9 @@
 //! Puts the app's icon and its name ("Echo", what Task Manager shows) into the viewer's
 //! program file, where Windows and the window both look for them. Both are compiled
-//! already (`assets/icon.res`, see `docs/viewer.md`), so nothing but the linker runs.
+//! already, so nothing but the linker runs.
 //!
-//! Also bakes the SteamGridDB key of whoever builds the viewer into it, so that the
-//! program works for someone it is given to who has no key of their own.
+//! Also bakes the SteamGridDB key of whoever builds the viewer into it, for a PC with no
+//! key file of its own.
 
 use std::path::PathBuf;
 
@@ -17,8 +17,8 @@ fn main() {
     bake_key();
 }
 
-/// Copies the builder's key file (`%APPDATA%\Echo\steamgriddb.key`, where `art.rs` looks
-/// for one when the program runs) into the build's own folder, where `art.rs` takes it in
+/// Copies the builder's key file (`%APPDATA%\Echo\steamgriddb.key`, where the program also
+/// looks for one when it runs) into the build's own folder, where the program takes it in
 /// with `include_bytes!`. No key file bakes in nothing, and the build still passes.
 ///
 /// ⚠️ The key goes from file to file. It is never printed: what a build step prints is

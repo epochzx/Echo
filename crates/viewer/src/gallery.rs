@@ -793,8 +793,8 @@ impl Gallery {
     }
 
     /// Has the next clip that other players play with sounds muted here play without them
-    /// there too (`mutes`), off the window's thread and one at a time: one just muted, or
-    /// muted before Echo did this.
+    /// there too, off the window's thread and one at a time: one just muted, or one muted
+    /// by a version that did not do this.
     fn settle_sounds(&mut self, cx: &mut Context<Self>) {
         if self.settling {
             return;

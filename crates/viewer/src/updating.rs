@@ -1,4 +1,4 @@
-//! A cold start's update, shown in the middle of the window (`main.rs`). A cold start looks
+//! A cold start's update, shown in the middle of the window. A cold start looks
 //! for an update before GPUI starts its message loop (`update::ColdStart::look`); only when
 //! the releases name a newer version, or one downloaded before is waiting, does the window
 //! open showing the download and then the hand-over to the updater, where it was last closed

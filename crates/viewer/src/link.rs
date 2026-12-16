@@ -1,6 +1,5 @@
 //! The viewer's side of talking to the recorder: is one running, what does it say about
-//! itself, asking it for things, and hearing what its tray icon asks of the viewer. The
-//! names are in `echo_core::control`.
+//! itself, asking it for things, and hearing what its tray icon asks of the viewer.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -234,8 +233,7 @@ fn signal(event: &str) -> bool {
 }
 
 /// The recorder to start for the viewer at `viewer`: the one beside it, or the one in the
-/// `release` folder next to the viewer's own, whichever was built last. The viewer runs
-/// from the ordinary build and the recorder is at its best in the release build.
+/// `release` folder next to the viewer's own, whichever was built last.
 fn recorder_program(viewer: &Path) -> PathBuf {
     newer_build(viewer, RECORDER_EXE, "release")
 }
@@ -270,8 +268,8 @@ pub fn why_not_started(log: &str) -> Option<String> {
 }
 
 /// Begins the log a recorder about to start writes to, keeping the last one's beside it
-/// (`recorder.previous.log`): a friend's recording that failed is often only reported
-/// after the recorder was started again.
+/// (`recorder.previous.log`), so why a recording failed can still be read after the
+/// recorder is started again.
 fn begin_log(log: &Path) -> io::Result<File> {
     if let Some(folder) = log.parent() {
         fs::create_dir_all(folder)?;

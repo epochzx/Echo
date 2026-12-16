@@ -1,8 +1,8 @@
 //! Sound: what the PC plays, what the microphone hears and, apart, what Discord plays,
 //! kept beside the video for the length of a clip.
 //!
-//! One thread lays every source on a gapless timeline (see `timeline`), from what a
-//! thread that does nothing else has read of it (see `listen`).
+//! One thread lays every source on a gapless timeline, from what a thread that does
+//! nothing else has read of it.
 //! Whenever every timeline has a block ready, each source's block is kept as it is, not
 //! compressed. A file's tracks are made of those blocks when the file is
 //! (`echo_core::tracks::layout`): all of them mixed first, because most players only play
@@ -15,7 +15,7 @@
 //! lives only while a file is being made with it.
 //!
 //! Memory keeps as much sound as the picture's memory does, and a little more; a longer
-//! buffer keeps the older sound on the drive (`spill`). A clip's tracks are made of it a
+//! buffer keeps the older sound on the drive. A clip's tracks are made of it a
 //! stretch at a time, so the sound read for them is no more for a long clip than a short
 //! one; their compressed frames are held until the file is written, and grow with it.
 //!
@@ -73,8 +73,8 @@ const FULL_BITRATE: u32 = 192_000;
 /// needs far less.
 const VOICE_BITRATE: u32 = 96_000;
 
-/// How often what has been read of the devices is laid down. The reading is `listen`'s,
-/// so this has room to be late.
+/// How often what has been read of the devices is laid down. The reading is another
+/// thread's, so this has room to be late.
 const POLL: Duration = Duration::from_millis(20);
 /// How much sound a device is asked to hold between reads, in 100 ns units. A program's
 /// sound is held for 30 ms whatever is asked.
@@ -110,8 +110,8 @@ pub struct Audio {
 pub struct Tracks {
     /// The tracks, in the order they go in a file.
     tracks: Vec<Track>,
-    /// Which sound each source is, as `echo_core::tracks` names them, in the order their
-    /// blocks are kept in.
+    /// Which sound each source is, as that sound's bit, in the order their blocks are
+    /// kept in.
     sources: Vec<u8>,
     /// The microphone's level in every track that holds it, its own too.
     mic_gain: f32,
@@ -130,7 +130,7 @@ type Drive<'a> = (&'a Arc<Folder>, i64);
 
 struct Track {
     stream: Agile<IMFMediaType>,
-    /// The sounds the track holds, as `echo_core::tracks` writes them.
+    /// The sounds the track holds, one bit each.
     holds: u8,
     bitrate: u32,
 }
@@ -971,7 +971,7 @@ struct Source {
     /// when all PC audio is already recorded beside it, so a failure records silence
     /// rather than duplicating the PC stream.
     instead: Option<Tap>,
-    /// Which sound this is, as `echo_core::tracks` names them.
+    /// Which sound this is, as its bit.
     sound: u8,
     /// The device the settings name, by Windows' id for it. Empty for Windows' default.
     chosen: String,

@@ -75,7 +75,7 @@ impl Aac {
     ///
     /// A frame is stamped with the time of the block it was made from. The encoder gives
     /// frames back two blocks late, but a decoder then plays each sample exactly where its
-    /// stamp says: the ignored test below measures it, and the offset is zero.
+    /// stamp says, so the stamp needs no offset.
     pub fn encode(
         &mut self,
         pcm: &[i16],

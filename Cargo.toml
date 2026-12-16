@@ -7,8 +7,6 @@ version = "0.11.0"
 edition = "2024"
 publish = false
 
-# The ordinary build is optimised because it is the one the viewer runs from: Smart App
-# Control blocks its release build on this machine. See docs/decisions.md.
 [profile.dev]
 opt-level = 3
 

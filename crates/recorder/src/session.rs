@@ -77,7 +77,7 @@ impl SessionFile {
     ///
     /// `picture` gives the picture's stream type, asked for when that first frame is here:
     /// an encoder only knows its headers once it has made a frame. `sound` is each sound
-    /// track's type, `held` what each holds (`echo_core::tracks`), written into the file
+    /// track's type, `held` what each holds, a bit for each sound, written into the file
     /// when it ends, and `frame_time` how long one picture lasts.
     ///
     /// With `from`, a time on the recorder's clock, the file starts on the first keyframe

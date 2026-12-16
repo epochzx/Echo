@@ -1,8 +1,8 @@
 //! Opens a clip for Windows' media library without shutting others out of its file. Given a
 //! path, Windows lets nobody write the file while it is open; read through a stream of
 //! ours it can be written, and even replaced, while it plays, which is how a mute is
-//! written as it is made (`mutes`). ⚠️ A file replaced goes on being read as it was by
-//! whatever had it open.
+//! written as it is made. ⚠️ A file replaced goes on being read as it was by whatever had
+//! it open.
 
 use std::fs::File;
 use std::io;

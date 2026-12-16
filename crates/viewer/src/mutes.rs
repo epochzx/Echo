@@ -581,7 +581,7 @@ mod tests {
         }
     }
 
-    /// Mutes a real clip, for its first sound track to be measured (never listened to):
+    /// Mutes a real clip, for its first sound track to be measured:
     /// `ECHO_TEST_CLIP=<a copy of a clip> ECHO_TEST_MUTED=<the bits, 6 for the microphone
     /// and Discord> cargo test -p echo-viewer mutes_a_real -- --ignored --nocapture`.
     /// ⚠️ The file is written to: give it a copy.

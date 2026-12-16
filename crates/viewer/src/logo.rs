@@ -3,7 +3,7 @@
 //! art behind the name: a wide picture of the game, dimmed for the words over it.
 //!
 //! All are read from files on disk. Nothing here goes near a running game, and nothing
-//! here is fetched from anywhere: which file holds a game's art is `art.rs`'s to say.
+//! here is fetched from anywhere: the file that holds a game's art is given.
 
 use std::ffi::c_void;
 use std::fs;

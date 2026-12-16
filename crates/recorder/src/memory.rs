@@ -35,8 +35,8 @@ fn counters() -> MemoryCounters {
     counters
 }
 
-/// This process's private bytes, in MB: the figure `bench.ps1` and Task Manager's
-/// "Commit size" give. Memory asked for counts whether or not it was ever written to.
+/// This process's private bytes, in MB: the figure Task Manager's "Commit size" gives.
+/// Memory asked for counts whether or not it was ever written to.
 pub fn private() -> f64 {
     counters().private as f64 / (1024.0 * 1024.0)
 }

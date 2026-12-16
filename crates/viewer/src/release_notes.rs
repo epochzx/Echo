@@ -1,6 +1,6 @@
 //! The notes of Echo's releases, as GitHub has them: fetching and reading them, and the box
 //! over the window that shows them. Opened from the settings it holds every release's; once
-//! after an update (`whats_new.rs`), that release's alone.
+//! after an update, that release's alone.
 
 use std::time::Instant;
 
@@ -66,7 +66,7 @@ pub fn fetch() -> Result<Vec<Release>, String> {
 }
 
 /// The releases in GitHub's list, the newest version first. One with no notes is left
-/// out: they are written by hand after it is published, and may not be there yet.
+/// out: a release can be published before its notes are there.
 fn releases(json: &str) -> Option<Vec<Release>> {
     let listed: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     let mut releases: Vec<Release> = listed

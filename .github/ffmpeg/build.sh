@@ -150,10 +150,10 @@ cp -r "$(dirname "$(dirname "$version")")" "$prefix/include/AMF"
 
 # --- ffmpeg ----------------------------------------------------------------------------
 
-# Everything off, then what the viewer's calls need (crates/viewer/src/compress.rs,
-# mutes.rs, trim.rs): a clip read and written as MP4, its picture decoded and encoded
-# again by the Processor or a graphics card, cropped or its sample seconds joined; its
-# sound copied, or mixed and encoded as AAC, into the clip or an .m4a.
+# Everything off, then what the viewer's calls need: a clip read and written as MP4, its
+# picture decoded and encoded again by the Processor or a graphics card, cropped or its
+# sample seconds joined; its sound copied, or mixed and encoded as AAC, into the clip or
+# an .m4a.
 # ⚠️ Direct3D 11 and 9 stay: Intel's encoder opens its session through Direct3D 11.
 # Direct3D 12 is left out: Ubuntu's mingw-w64 headers lack what ffmpeg wants of it, and
 # no encoder here is given a picture that way.

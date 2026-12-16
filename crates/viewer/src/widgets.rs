@@ -751,7 +751,7 @@ fn autoscroll_speed(distance: Pixels) -> f32 {
 
 /// Hears the middle button let go while the page moves, anywhere: a page's own mouse
 /// listeners hear only what is over it. `ended` is called then, with the arrow put back.
-/// Draws nothing: the mark is the cursor (`crate::cursor`).
+/// Draws nothing: the mark is the mouse's own cursor.
 pub fn autoscroll_ending(ended: impl Fn(&(), &mut Window, &mut App) + 'static) -> impl IntoElement {
     let ended = Rc::new(ended);
     canvas(

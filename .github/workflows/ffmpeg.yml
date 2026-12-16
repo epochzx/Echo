@@ -1,7 +1,7 @@
 # Builds the ffmpeg.exe Echo carries for Compress, crop, muting and Save audio: FFmpeg with
-# only the parts the viewer uses, from pinned sources (.github/ffmpeg/build.sh), then run
-# through every call the viewer makes on Windows (.github/ffmpeg/check.ps1). It publishes
-# nothing: the result is the `ffmpeg` artifact of the run.
+# only the parts the viewer uses, from pinned sources, then run through every call the
+# viewer makes on Windows. It publishes nothing: the result is the `ffmpeg` artifact of
+# the run.
 #
 # The release workflow calls it for the file it packs, without the checks: two builds of
 # these sources are the same file, which the release holds to one SHA-256, so what it
@@ -95,8 +95,8 @@ jobs:
           name: ffmpeg
           path: out
 
-      # The test patterns are made, and the results read, by a full build: the one Echo
-      # shipped before this, pinned to the same file.
+      # The test patterns are made, and the results read, by a full build, pinned to one
+      # file.
       - name: Fetch a full ffmpeg
         shell: pwsh
         env:

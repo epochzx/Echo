@@ -1,8 +1,7 @@
 //! Fetching a file over the internet, with Windows' own HTTP: one request, its answer whole.
 //!
-//! ⚠️ Only the viewer goes online, with this and with Velopack (`update.rs`). This is used
-//! for art of a game (`art.rs`) and the notes of Echo's releases (`release_notes.rs`), and
-//! nothing else.
+//! ⚠️ Only the viewer goes online, with this and with Velopack. This is used for art of a
+//! game and the notes of Echo's releases, and nothing else.
 
 use std::ffi::c_void;
 
@@ -177,7 +176,7 @@ mod tests {
     /// Fetches an address for real and prints what came back:
     /// `ECHO_TEST_ADDRESS=<https address> cargo test -p echo-viewer fetches_an_address
     /// -- --ignored --nocapture`. `ECHO_TEST_MADE_UP_KEY=<letters and digits>` sends that
-    /// as the key, for seeing how a wrong one is answered. ⚠️ Never the user's own key.
+    /// as the key, for seeing how a wrong one is answered.
     #[test]
     #[ignore = "goes online: needs ECHO_TEST_ADDRESS"]
     fn fetches_an_address() {

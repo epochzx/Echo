@@ -22,7 +22,7 @@ type Upgrade = fn(&mut toml::Table);
 
 /// The steps that bring an older settings file up to [`LAYOUT`], the first from layout 1
 /// to 2. ⚠️ A key renamed, moved or taken away needs one, with a test: the file rejects
-/// keys it does not know, so without one a friend's settings stop loading on an update.
+/// keys it does not know, so without one an older file stops loading on an update.
 const UPGRADES: &[Upgrade] = &[];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,7 +130,7 @@ pub struct Audio {
     /// Which of the PC's sound is recorded: `"all"`, `"game"` or `"off"`.
     pub pc: PcAudio,
     /// The playback device whose sound is recorded: Windows' own id for it, or nothing for
-    /// whichever is Windows' default. See [`crate::sound`].
+    /// whichever is Windows' default.
     pub output_device: String,
     /// Record the microphone.
     pub mic: bool,
@@ -353,7 +353,6 @@ impl Default for Hotkeys {
     fn default() -> Self {
         Self {
             clip: Hotkey::parse("F7").expect("F7 is a key"),
-            // The user's Medal key for the same thing.
             record: Hotkey::parse("Alt+F7").expect("Alt+F7 is a key"),
         }
     }

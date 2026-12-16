@@ -2,14 +2,14 @@
 //! `%LOCALAPPDATA%\Echo`). A copy run from where it was built never updates: Velopack
 //! finds no installation around it, and every call here comes to nothing.
 //!
-//! Only the viewer goes online for one, and only to the public repository that holds
-//! nothing but releases. An update is never applied with a session being recorded. On its
+//! Only the viewer goes online for one, and only to Echo's public repository, for its
+//! releases. An update is never applied with a session being recorded. On its
 //! own it is applied only at a cold start, with no recorder running: at sign-in and as the
 //! viewer is opened, before the recorder starts, the releases are looked at with no window
 //! open, and an update found is downloaded and applied there and then ([`fetch_cold`]),
-//! in a window that opens for it (`updating.rs`). Opened with the recorder running, the viewer only downloads one, and
-//! its top bar offers it. Asked for in the window, it goes ahead with a game open, and the
-//! replay buffer starts again empty.
+//! in a window that opens for it. Opened with the recorder running, the viewer only
+//! downloads one, and its top bar offers it. Asked for in the window, it goes ahead with a
+//! game open, and the replay buffer starts again empty.
 //!
 //! With Automatic Updates off (`System::auto_update`), none of that happens on its own:
 //! Echo looks only when Check for Updates is pressed in the settings, and applies only
@@ -66,7 +66,7 @@ pub fn take_part() {
         .on_before_uninstall_fast_callback(|_| {
             // The recorder runs from the folder about to go, and Windows would go on
             // starting a viewer that is not there. ⚠️ The recorder stopped is whichever
-            // runs: on a PC that also runs a copy built from source, it may be that one's.
+            // runs, even another copy's.
             link::stop_and_wait();
             let _ = system::forget_this_viewer();
         })
@@ -83,10 +83,9 @@ pub fn installed() -> bool {
     manager().is_some()
 }
 
-/// Our own GitHub releases source for Velopack.Velopack's built-in `GithubSource`
+/// Our own GitHub releases source for Velopack. Velopack's built-in `GithubSource`
 /// downloads `releases.<channel>.json` from all 10 latest releases sequentially with no
-/// connection pooling or timeouts, which takes ~8 s once a repository has 10 releases and
-/// outlasts [`ANSWER_PATIENCE`].
+/// connection pooling or timeouts, which can outlast [`ANSWER_PATIENCE`].
 ///
 /// This checks `/releases/latest/download/releases.<channel>.json` first (one request,
 /// outside GitHub's 60/hr API limit). If the latest release is no newer than what is
@@ -572,9 +571,9 @@ const END_PATIENCE: Duration = Duration::from_secs(2);
 
 /// Ends the viewer, for the updater that waits for it to be gone. The process is ended
 /// outright: not by quitting the window's message loop, and not by leaving as a program
-/// ordinarily does, which runs what every library has left to do as it is unloaded. A
-/// viewer that quit its loop outlived the updater's whole wait. Nothing the viewer holds
-/// needs putting away: its files are written as they change.
+/// ordinarily does, which runs what every library has left to do as it is unloaded.
+/// Either can take longer than the updater waits. Nothing the viewer holds needs putting
+/// away: its files are written as they change.
 pub fn end() {
     // The updater opens the new viewer, not the user: the right to put a window in front
     // goes with it.
@@ -687,8 +686,6 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
     const SHORT: Duration = Duration::from_millis(50);
 
-    /// A look as a cold start makes it, saying `named` after `answer` and ending after
-    /// `download` more.
     /// A look as a cold start makes it, saying `first` after `answer`, then how the
     /// download goes, and ending after `download` more.
     fn looking(first: Option<Heard>, answer: Duration, download: Duration) -> Receiver<Heard> {

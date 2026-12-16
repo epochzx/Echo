@@ -16,9 +16,9 @@ serde_json = "1.0.157"
 jiff = "0.2.46"
 # How GPUI hands over its window, for the picture to be put inside it.
 raw-window-handle = "0.6.2"
-# Installing and updating Echo (`update.rs`). Pinned exactly: the release workflow packs
-# with `vpk` of this same version. `public-utils` exposes the manifest and download helpers
-# our own GitHub source needs, with no extra crates.
+# Installing and updating Echo. Pinned exactly: the `vpk` that packs a release must be of
+# this same version. `public-utils` exposes the manifest and download helpers our own
+# GitHub source needs, with no extra crates.
 velopack = { version = "=1.3.39-g8d2844f", features = ["public-utils"] }
 # Named by the code the `implement` macro writes. The same crate `windows` is built on.
 windows-core = "0.101.0"
@@ -46,5 +46,5 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
-# For a test to record what the player plays (`video.rs`), never heard.
+# For a test to record what the player plays.
 windows = { version = "0.101.0", features = ["Win32_Media_Audio"] }

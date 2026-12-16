@@ -157,7 +157,7 @@ const WRITE_WAIT: Duration = Duration::from_millis(50);
 const FREE_TRIES: u32 = 10;
 const FREE_WAIT: Duration = Duration::from_millis(100);
 /// How long after the engine says a clip is ready its picture is shown, should the
-/// engine never say its first picture is: that came 25 to 41 ms after on a 1440p clip.
+/// engine never say its first picture is: that usually comes well within this.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
 /// How long the card's picture stays drawn under the engine's once that is on the window.
 const POSTER_STAYS: Duration = Duration::from_millis(100);
@@ -175,7 +175,7 @@ enum Source {
 }
 
 impl Source {
-    /// Its bit, as `echo_core::tracks` names the sounds.
+    /// Its bit in what a sound track holds and in what is muted.
     fn bit(self) -> u8 {
         match self {
             Source::All => tracks::PC,
@@ -226,9 +226,9 @@ enum Heard {
     Nothing,
 }
 
-/// What plays with `muted` sounds left out of a clip whose sound tracks hold these
-/// (`echo_core::tracks`): the track ready mixed of what is left, or the tracks of each
-/// sound left alone, which the engine mixes as it plays them.
+/// What plays with `muted` sounds left out of a clip whose sound tracks hold these: the
+/// track ready mixed of what is left, or the tracks of each sound left alone, which the
+/// engine mixes as it plays them.
 fn heard(held: &[u8], muted: u8) -> Heard {
     tracks::heard(held, muted).map_or(Heard::Nothing, Heard::Tracks)
 }
@@ -636,9 +636,9 @@ impl Player {
         match happened {
             Happened::Loaded => {
                 // Read now that the clip is held open, and once: its tracks change places
-                // when what is muted in it does (`mutes`), which nothing but this player
-                // can do from here on, and the engine goes on counting them as they were
-                // when it opened it.
+                // when what is muted in it does, which nothing but this player can do from
+                // here on, and the engine goes on counting them as they were when it
+                // opened it.
                 let marked = echo_core::mp4::sounds(&self.clip.path);
                 self.apart = held_apart(&video.tracks(), marked);
                 self.mapped = true;
@@ -3345,9 +3345,9 @@ fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement 
 /// font's, made big enough to match, has thicker lines than the icons round it. Two
 /// angles, each running on past the square they make, in `colour`.
 ///
-/// ⚠️ Each angle is one box with two of its borders drawn, as the corners are. Drawn as
-/// two boxes, each was put on whole pixels apart from the other, and at 1.5 px one ran a
-/// pixel past the corner they met at.
+/// ⚠️ Each angle is one box with two of its borders drawn, as the corners are. Two boxes
+/// would each be put on whole pixels apart from the other, and at 1.5 px one can run a
+/// pixel past the corner they meet at.
 fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     let (side, arm, thick) = CROP_ICON;
     crop_icon_sized(side, arm, thick, colour)

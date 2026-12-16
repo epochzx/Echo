@@ -267,9 +267,9 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
 
         let writer = mp4_writer(into)?;
         // The reader lists a file's tracks last first, and the writer lays the sound tracks
-        // down in the order they are added. Added as listed, a cut's sound came out the
-        // other way round: the microphone first, which is then the one that plays. So
-        // they are added in the file's order.
+        // down in the order they are added. Added as listed, a cut's sound would come out
+        // the other way round: the microphone first, which would then be the one that
+        // plays. So they are added in the file's order.
         let mut outputs = vec![0; tracks.len()];
         for (track, kind) in tracks.iter().enumerate().rev() {
             outputs[track] = add_copied(&writer, kind)?;
@@ -316,7 +316,7 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
                 sample.SetSampleTime(at - from)?;
                 // A frame can carry a second time, when it is to be decoded. Left counting
                 // from the old start, it has the writer put down a track longer than its
-                // frames (seen on the sound of a clip that was itself a cut).
+                // frames.
                 if let Ok(decoded) = sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) {
                     let decoded = (decoded as i64 - from).max(0);
                     sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, decoded as u64)?;
@@ -335,10 +335,10 @@ unsafe fn copy(clip: &Path, into: &Path, start: i64, end: i64) -> Result<Cut, Pr
     }
 }
 
-/// Writes sound track `sound` of `clip` (counted in the file's order, as
-/// `echo_core::tracks` counts them) alone to an audio file at `into`, from `start` to
-/// `end`, or to the clip's end. Its frames are copied as they are, so it takes a moment and
-/// loses nothing. Written under another name and renamed when whole, over any file there.
+/// Writes sound track `sound` of `clip` (counted from 0 in the file's order) alone to an
+/// audio file at `into`, from `start` to `end`, or to the clip's end. Its frames are copied
+/// as they are, so it takes a moment and loses nothing. Written under another name and
+/// renamed when whole, over any file there.
 pub fn save_sound(
     clip: &Path,
     into: &Path,
@@ -550,8 +550,8 @@ unsafe fn keyframe(sample: &IMFSample) -> Option<bool> {
 
 /// The time of the keyframe a cut from `start` begins on: the last one at or before it,
 /// read on from where a seek to `start` has just put the reader. A seek does not always
-/// land on the keyframe itself (one file gave the frame ahead of it first), so the frames
-/// up to `start` are looked through. With no keyframe that early, the first one after.
+/// land on the keyframe itself (it can land on the frame ahead of it), so the frames up
+/// to `start` are looked through. With no keyframe that early, the first one after.
 unsafe fn keyframe_before(
     reader: &IMFSourceReader,
     picture: u32,
@@ -926,7 +926,7 @@ mod tests {
         );
     }
 
-    /// Cuts a real clip so the result can be measured (never watched):
+    /// Cuts a real clip so the result can be measured:
     /// `ECHO_TEST_CLIP=<clip> ECHO_TEST_CUT=<new file> ECHO_TEST_FROM=<seconds>
     /// ECHO_TEST_TO=<seconds> cargo test -p echo-viewer cuts_a_clip -- --ignored --nocapture`.
     #[test]

@@ -2,11 +2,10 @@
 //!
 //! The picture's frames are 30 to 500 KB, sixty a second, each kept half a minute. Given to
 //! the heap one by one, they leave it holding room it does not give back, more the longer
-//! the recorder runs (`docs/benchmarks.md`, The heap under frames of every size). So the
-//! encoder copies them into blocks of address space of their own ([`Blocks`]), one for each
-//! keyframe interval, which is what the replay buffer lets go of at a time: a block is
-//! memory only as far as its frames fill it, and goes back to Windows whole with the last
-//! of them.
+//! the recorder runs. So the encoder copies them into blocks of address space of their own
+//! ([`Blocks`]), one for each keyframe interval, which is what the replay buffer lets go of
+//! at a time: a block is memory only as far as its frames fill it, and goes back to Windows
+//! whole with the last of them.
 
 use std::fmt;
 use std::ops::Deref;
@@ -24,10 +23,9 @@ const PAGE: usize = 4096;
 
 /// A compressed frame as it is kept and passed about: its bytes and nothing else, shared
 /// with any file being written from it, so cloning one copies nothing. A file is given a
-/// Media Foundation sample around them, made when it is written (`clip::stamped`); kept for
-/// as long as a frame is, one measured about 0.4 KB a frame of sound more than the bytes
-/// alone. The picture's are a stretch of a block ([`Blocks`]); everything else's are their
-/// own.
+/// Media Foundation sample around them, made when it is written (`clip::stamped`): kept for
+/// as long as a frame is, a sample would take memory beyond the bytes. The picture's are a
+/// stretch of a block ([`Blocks`]); everything else's are their own.
 #[derive(Clone)]
 pub struct Bytes(Kept);
 
@@ -117,7 +115,7 @@ impl Drop for Block {
 /// Where the encoder puts the picture's frames: each keyframe starts a block, and the
 /// frames up to the next one follow it in the same block. Held by the one thread that
 /// takes frames from the encoder. Where Windows will not give a block, or a page of one, a
-/// frame is its own, as all frames were.
+/// frame is an allocation of its own.
 #[derive(Default)]
 pub struct Blocks {
     block: Option<Arc<Block>>,

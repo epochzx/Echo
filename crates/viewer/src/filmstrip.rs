@@ -26,8 +26,7 @@ const WITHIN: (u32, u32) = (192, 108);
 const MOST_THREADS: usize = 8;
 
 /// How many threads make one clip's pictures: half of what the processor runs at once,
-/// since each picture is one thread's work and the time to fill the bar fell with every
-/// thread added up to eight.
+/// since each picture is one thread's work, and [`MOST_THREADS`] at most.
 fn threads() -> usize {
     let at_once = std::thread::available_parallelism().map_or(2, |count| count.get());
     (at_once / 2).clamp(1, MOST_THREADS)

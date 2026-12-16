@@ -138,8 +138,9 @@ pub fn stamped(frame: &Frame<Bytes>, time: i64, duration: i64) -> Result<IMFSamp
 const QUEUED_MOST: u32 = 64 << 20;
 
 /// Waits while `writer` has more than [`QUEUED_MOST`] waiting to be written. It takes
-/// frames as fast as it is given them and writes them when it can, which for frames read
-/// from the drive, each of them memory of its own, held a clip of five minutes at once.
+/// frames as fast as it is given them and writes them when it can. Frames read from the
+/// drive are each memory of their own, so without this a long clip could be in memory
+/// whole.
 ///
 /// A writer that has written nothing for [`STUCK`] is waited for no more: the next sample
 /// it is given says what is wrong, or is written when it can be.
@@ -168,7 +169,7 @@ fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
 
 /// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
 /// the recorder's clock that becomes zero in the file. `held` is what each sound track
-/// holds (`echo_core::tracks`), written into the file; nothing for a file not to say it.
+/// holds, a bit for each sound, written into the file; nothing for a file not to say it.
 ///
 /// The file is written under a temporary name and renamed when complete, so a half-written
 /// clip never appears in the library, nor one without its marks. The name is never taken

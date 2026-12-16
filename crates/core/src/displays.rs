@@ -274,7 +274,7 @@ mod tests {
             order: (0, 7, output),
             name: name.to_owned(),
         };
-        // As on the machine this was written on: the primary display is the second output.
+        // The primary display is the second output.
         let mut displays = vec![unnumbered(1), unnumbered(2), unnumbered(3)];
         number_as_windows_does(
             &mut displays,

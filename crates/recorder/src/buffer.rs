@@ -1,7 +1,7 @@
 //! The replay buffer: the most recent stretch of compressed frames, so a clip of what just
 //! happened can be written at any moment. The newest [`MEMORY`] of it is held in memory, and
-//! a longer buffer keeps the rest on the drive (`spill`); one set to be kept on the drive
-//! has only the newest keyframe interval in memory.
+//! a longer buffer keeps the rest on the drive; one set to be kept on the drive has only
+//! the newest keyframe interval in memory.
 
 use std::collections::VecDeque;
 
@@ -359,7 +359,7 @@ mod tests {
     /// scenes that swing from calm to busy and back every 20 s, at 50 Mbps on the whole.
     /// What the process holds beyond the frames themselves is what keeping them loses to
     /// frames of every size coming and going. They are kept as the encoder keeps them, in
-    /// blocks, or with `ECHO_TEST_HEAP=1` each on the heap, as they were.
+    /// blocks, or with `ECHO_TEST_HEAP=1` each on the heap.
     /// `ECHO_TEST_MINUTES` of frames (10 otherwise), given as fast as they can be.
     #[test]
     #[ignore = "churns 30 s of 50 Mbps through memory for minutes of frames; prints numbers"]
