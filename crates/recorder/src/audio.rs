@@ -21,7 +21,9 @@
 //!
 //! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
 //! and Discord's own stream beside it; both change together when Discord starts, ends or
-//! starts again.
+//! starts again. With more than one Discord running (Discord, PTB, Canary) each has a
+//! stream, added together as one sound, and as Windows will leave out only one program at
+//! a time, the PC's sound is the other programs' streams added together the same way.
 //!
 //! A device that is missing, refused or unplugged never stops the recording. Its track
 //! carries silence and the device is tried again every few seconds. A device chosen in the
@@ -63,7 +65,9 @@ use crate::aac::{Aac, FRAME, FRAME_TIME};
 use crate::buffer::{Bytes, Frame, MEMORY, Tap as FileTap};
 use crate::clock::{self, SECOND};
 use crate::com::{Agile, enter_apartment};
+use crate::foreground;
 use crate::listen::Listening;
+use crate::programs::Mixer;
 use crate::spill::{Folder, Held, Spill};
 use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix, time_of};
 
@@ -81,6 +85,9 @@ const POLL: Duration = Duration::from_millis(20);
 const DEVICE_BUFFER: i64 = SECOND / 2;
 /// How often a missing device is tried again, and a working one checked against the default.
 const RECHECK: Duration = Duration::from_secs(2);
+/// How long one of several programs heard together is left alone after Windows would not
+/// give its stream, or the stream gave out. Asking can take Windows seconds.
+const REFUSED: Duration = Duration::from_secs(10);
 /// The sound kept reaches this much further back than the video's, which starts on a
 /// keyframe up to a keyframe interval before the clip length.
 const SLACK: i64 = 3 * SECOND;
@@ -357,7 +364,8 @@ impl Audio {
             tracks: Arc::clone(&tracks),
             game_closed: Arc::clone(&game_closed),
             apart,
-            discord: None,
+            programs: Programs::default(),
+            mixer: None,
             look_for_discord: Instant::now(),
         });
         let stopping = Arc::clone(&stop);
@@ -811,10 +819,34 @@ struct Engine {
     game_closed: Arc<AtomicBool>,
     /// Discord is kept apart, and looked for.
     apart: bool,
-    /// Discord's first process, while it runs.
-    discord: Option<u32>,
+    /// The programs found when Discord was last looked for.
+    programs: Programs,
+    /// Windows' volume mixer, watched while more than one Discord is running and the PC's
+    /// sound is recorded.
+    mixer: Option<Mixer>,
     /// When to next look for Discord.
     look_for_discord: Instant,
+}
+
+/// The programs whose sound is told apart, each by its first process.
+#[derive(Default, PartialEq)]
+struct Programs {
+    /// Each Discord running.
+    discords: Vec<u32>,
+    /// With more than one Discord running, the programs that play the rest of the PC's
+    /// sound. `None` when that is not asked for, or Windows will not say.
+    others: Option<Vec<u32>>,
+}
+
+/// A moment the sources are read at.
+#[derive(Clone, Copy)]
+struct Moment {
+    /// When the recording's clock began.
+    origin: i64,
+    /// The sample frame that is now, counted from there.
+    now: i64,
+    /// The sample frame every source has been taken up to.
+    position: i64,
 }
 
 impl Engine {
@@ -842,14 +874,16 @@ impl Engine {
             // for the missing stretch would be an age of silence, so skip over it.
             self.position = now - LAG;
             for source in &mut self.sources {
-                source.timeline.restart(self.position);
+                source.restart(self.position);
             }
         }
-        if self.apart && Instant::now() >= self.look_for_discord {
+        // A program that readies a sound is looked for at once, or its first would be lost.
+        let readied = self.mixer.as_ref().is_some_and(Mixer::changed);
+        if self.apart && (readied || Instant::now() >= self.look_for_discord) {
             self.look_for_discord = Instant::now() + RECHECK;
-            let discord = crate::foreground::discord();
-            if discord != self.discord {
-                self.discord = discord;
+            let programs = self.look(devices);
+            if programs != self.programs {
+                self.programs = programs;
                 // The PC's sound and Discord's change together, or Discord would be in
                 // both for a moment, or in neither.
                 for source in &mut self.sources {
@@ -862,20 +896,44 @@ impl Engine {
                 source.game_closed();
             }
         }
+        let at = Moment {
+            origin: self.origin,
+            now,
+            position: self.position,
+        };
         for source in &mut self.sources {
-            source.poll(devices, self.origin, now, self.discord);
+            source.poll(devices, at, &self.programs);
         }
         while self
             .sources
             .iter()
-            .all(|source| source.timeline.available() >= FRAME)
+            .all(|source| source.available() >= FRAME)
         {
             for (source, block) in self.sources.iter_mut().zip(&mut self.blocks) {
-                source.timeline.pop(block);
+                source.pop(block);
             }
             self.tracks.keep(&self.blocks, self.position);
             self.position += FRAME as i64;
         }
+    }
+
+    /// Looks for the Discords running and, with more than one, for the programs that play
+    /// the rest of the PC's sound, if that is recorded.
+    fn look(&mut self, devices: &IMMDeviceEnumerator) -> Programs {
+        let listed = foreground::listed();
+        let discords = foreground::discords(&listed);
+        if discords.len() < 2 || !self.sources.iter().any(|source| source.from == Tap::Pc) {
+            self.mixer = None;
+            return Programs {
+                discords,
+                others: None,
+            };
+        }
+        let others = self
+            .mixer
+            .get_or_insert_with(Mixer::new)
+            .programs(devices, &listed, &discords);
+        Programs { discords, others }
     }
 }
 
@@ -955,9 +1013,10 @@ enum Tap {
     /// What this process and the processes it started play, and nothing else.
     Process(u32),
     /// Everything the PC plays but Discord: the default playback device while Discord is
-    /// not running, and Windows' stream of everything but Discord while it is.
+    /// not running, Windows' stream of everything but Discord while one is, and every
+    /// other program's own stream while more are.
     Pc,
-    /// What Discord plays, and silence while it is not running.
+    /// What every Discord running plays, and silence while none is.
     Discord,
     /// Nothing: the game whose sound alone this was has closed.
     Gone,
@@ -977,10 +1036,54 @@ struct Source {
     chosen: String,
     timeline: Timeline,
     open: Option<Heard>,
+    /// The programs this source is the sound of when it is several programs' added
+    /// together, in place of `open`; the timeline is silent beside them.
+    parts: Vec<Part>,
     /// When to next try the device, or check it is still the one to record.
     recheck: Instant,
     /// The last thing said about this source, so it is said once.
     said: String,
+}
+
+/// One of several programs heard as one source.
+struct Part {
+    process: u32,
+    open: Option<Heard>,
+    /// Its sound, from when it joined the others. `None` until then, with what is read of
+    /// it waiting.
+    timeline: Option<Timeline>,
+    /// Windows is not asked for its stream before this.
+    retry: Instant,
+    /// Heard no more, and gone once what is held of it has been taken.
+    over: bool,
+}
+
+impl Part {
+    fn new(process: u32) -> Self {
+        Self {
+            process,
+            open: None,
+            timeline: None,
+            retry: Instant::now(),
+            over: false,
+        }
+    }
+
+    /// Lays down what has been read of it since the last time, once it has joined.
+    fn read(&mut self, origin: i64) -> Result<()> {
+        match (&self.open, &mut self.timeline) {
+            (Some(open), Some(timeline)) => open.read(timeline, origin),
+            _ => Ok(()),
+        }
+    }
+
+    /// Hears no more of it, and says where what was heard ends, if it had joined.
+    fn finish(&mut self, origin: i64) -> Option<i64> {
+        let _ = self.read(origin);
+        self.open = None;
+        self.over = true;
+        self.timeline.as_ref().map(Timeline::end)
+    }
 }
 
 struct Open {
@@ -1004,6 +1107,16 @@ impl Heard {
             stream,
         }
     }
+
+    /// Lays down every packet read of the stream since the last time, each where
+    /// Windows' own stamp puts it. An error is the stream having given out.
+    fn read(&self, timeline: &mut Timeline, origin: i64) -> Result<()> {
+        while let Some(packet) = self.packets.next() {
+            let packet = packet?;
+            timeline.push(placed(packet.flags, packet.stamp, origin), &packet.samples);
+        }
+        Ok(())
+    }
 }
 
 impl Source {
@@ -1016,8 +1129,64 @@ impl Source {
             chosen: chosen.to_owned(),
             timeline: Timeline::new(),
             open: None,
+            parts: Vec::new(),
             recheck: Instant::now(),
             said: String::new(),
+        }
+    }
+
+    /// Whole frames waiting to be taken of all this source is made of.
+    fn available(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|part| !part.over)
+            .filter_map(|part| part.timeline.as_ref())
+            .map(Timeline::available)
+            .fold(self.timeline.available(), usize::min)
+    }
+
+    /// Takes the oldest block, its parts added together. Asked for only with that much
+    /// [`Self::available`].
+    fn pop(&mut self, block: &mut [i16; BLOCK]) {
+        self.timeline.pop(block);
+        if self.parts.iter().all(|part| part.timeline.is_none()) {
+            return;
+        }
+        let mut sum = block.map(i32::from);
+        let mut one = [0; BLOCK];
+        for part in &mut self.parts {
+            let Some(timeline) = &mut part.timeline else {
+                continue;
+            };
+            if part.over {
+                timeline.pop_rest(&mut one);
+            } else {
+                timeline.pop(&mut one);
+            }
+            for (sum, sample) in sum.iter_mut().zip(&one) {
+                *sum += i32::from(*sample);
+            }
+        }
+        *block = sum.map(|sum| sum.clamp(i16::MIN.into(), i16::MAX.into()) as i16);
+        self.parts.retain(|part| {
+            !part.over
+                || part
+                    .timeline
+                    .as_ref()
+                    .is_some_and(|held| held.available() > 0)
+        });
+    }
+
+    /// Forgets what is held and continues from `position`.
+    fn restart(&mut self, position: i64) {
+        self.timeline.restart(position);
+        self.parts.retain(|part| !part.over);
+        for timeline in self
+            .parts
+            .iter_mut()
+            .filter_map(|part| part.timeline.as_mut())
+        {
+            timeline.restart(position);
         }
     }
 
@@ -1034,17 +1203,26 @@ impl Source {
 
     /// Lays down whatever has been read of the device, and keeps the timeline moving when
     /// that is nothing.
-    /// `discord` is Discord's first process while it runs, when it is looked for.
-    fn poll(&mut self, devices: &IMMDeviceEnumerator, origin: i64, now: i64, discord: Option<u32>) {
+    fn poll(&mut self, devices: &IMMDeviceEnumerator, at: Moment, programs: &Programs) {
         if Instant::now() >= self.recheck {
             self.recheck = Instant::now() + RECHECK;
-            self.follow_device(devices, discord);
+            self.follow_device(devices, at, programs);
         }
-        if let Err(e) = self.read(origin) {
+        if let Err(e) = self.read(at.origin) {
             self.open = None;
             self.say(format!("lost, recording silence until it is back ({e})"));
         }
-        self.timeline.tick(now);
+        self.timeline.tick(at.now);
+        for part in self.parts.iter_mut().filter(|part| !part.over) {
+            if let Err(e) = part.read(at.origin) {
+                part.open = None;
+                part.retry = Instant::now() + REFUSED;
+                println!("{}: lost process {} ({e})", self.label, part.process);
+            }
+            if let Some(timeline) = &mut part.timeline {
+                timeline.tick(at.now);
+            }
+        }
     }
 
     /// Opens the device to record if none is open, and moves to another when that
@@ -1052,11 +1230,11 @@ impl Source {
     /// the device chosen in the settings was unplugged or plugged back in. A source of
     /// one program's sound, or of everything but Discord, moves when Discord starts, ends
     /// or starts again.
-    fn follow_device(&mut self, devices: &IMMDeviceEnumerator, discord: Option<u32>) {
+    fn follow_device(&mut self, devices: &IMMDeviceEnumerator, at: Moment, programs: &Programs) {
         let flow = match self.from {
             Tap::Device(flow) => flow,
             Tap::Process(process) => {
-                if let Err(e) = self.follow_process(process, true, "the game's own sound") {
+                if let Err(e) = self.follow_process(process, true, "the game's own sound", at) {
                     if let Some(instead) = self.instead {
                         // Better everything than nothing: the PC's sound from here on.
                         self.say(format!(
@@ -1072,11 +1250,18 @@ impl Source {
                 }
                 return;
             }
-            Tap::Pc => match discord {
-                Some(discord) => {
-                    match self.follow_process(discord, false, "everything but discord") {
+            Tap::Pc => match programs.discords.first() {
+                Some(&discord) => {
+                    if let Some(others) = &programs.others
+                        && self.follow_each(others, "but the discords", at)
+                    {
+                        return;
+                    }
+                    // With more than one, the rest of them twice in the mix is better than
+                    // nothing at all.
+                    match self.follow_process(discord, false, "everything but discord", at) {
                         Ok(()) => return,
-                        // Discord twice in the mix is better than nothing at all.
+                        // As is Discord twice.
                         Err(e) => self.say(format!(
                             "cannot leave discord out, recording all pc audio ({e})"
                         )),
@@ -1086,17 +1271,25 @@ impl Source {
                 None => eRender,
             },
             Tap::Discord => {
-                match discord {
-                    Some(discord) => {
-                        if let Err(e) = self.follow_process(discord, true, "discord's own sound") {
+                match programs.discords.as_slice() {
+                    [] => {
+                        self.finish_parts(at.origin);
+                        self.open = None;
+                        self.say("not running, recording silence".to_owned());
+                    }
+                    [discord] => {
+                        if let Err(e) =
+                            self.follow_process(*discord, true, "discord's own sound", at)
+                        {
                             self.say(format!(
                                 "cannot single out discord, recording silence ({e})"
                             ));
                         }
                     }
-                    None => {
-                        self.open = None;
-                        self.say("not running, recording silence".to_owned());
+                    discords => {
+                        if !self.follow_each(discords, "that are discords", at) {
+                            self.say("cannot single out any discord".to_owned());
+                        }
                     }
                 }
                 return;
@@ -1110,6 +1303,7 @@ impl Source {
         let (id, device) = match unsafe { device_to_record(devices, flow, &self.chosen) } {
             Ok(found) => found,
             Err(e) => {
+                self.finish_parts(at.origin);
                 self.open = None;
                 self.say(format!("no device, recording silence ({e})"));
                 return;
@@ -1119,6 +1313,7 @@ impl Source {
             return;
         }
         // Dropped first: the old stream is stopped before a new one starts.
+        self.finish_parts(at.origin);
         self.open = None;
         let stand_in = !self.chosen.is_empty() && id != self.chosen;
         match unsafe { open(&device, flow, id) } {
@@ -1142,7 +1337,13 @@ impl Source {
     /// Opens Windows' stream of what `process` and the processes it started play
     /// (`include`), or of everything but them, unless it is open already. Says `what` it
     /// records once it is.
-    fn follow_process(&mut self, process: u32, include: bool, what: &str) -> Result<()> {
+    fn follow_process(
+        &mut self,
+        process: u32,
+        include: bool,
+        what: &str,
+        at: Moment,
+    ) -> Result<()> {
         if self
             .open
             .as_ref()
@@ -1153,24 +1354,117 @@ impl Source {
         // The stream recorded until now is kept until the new one is open, so one that
         // will not open leaves no gap.
         let open = unsafe { open_process(process, include) }?;
+        self.finish_parts(at.origin);
         self.open = Some(Heard::new(open));
         self.timeline.resync();
         self.say(what.to_owned());
         Ok(())
     }
 
-    /// Lays down every packet read of the stream since the last time, each where
-    /// Windows' own stamp puts it. An error is the stream having given out.
-    fn read(&mut self, origin: i64) -> Result<()> {
-        let Some(open) = &self.open else {
-            return Ok(());
-        };
-        while let Some(packet) = open.packets.next() {
-            let packet = packet?;
-            self.timeline
-                .push(placed(packet.flags, packet.stamp, origin), &packet.samples);
+    /// Has this source be the sound of each of the programs `wanted`, added together,
+    /// each with what it started. One stream is opened a call, since Windows can be slow
+    /// to give one, and the next call comes at once while there are more to open. What was
+    /// recorded until now is kept until the last is open, and the programs take over
+    /// where it ends, so nothing is heard twice; a program that joins others is heard from
+    /// its first moment. `false` with nothing changed if Windows gives none of them.
+    fn follow_each(&mut self, wanted: &[u32], which: &str, at: Moment) -> bool {
+        for &process in wanted {
+            if !self
+                .parts
+                .iter()
+                .any(|part| part.process == process && !part.over)
+            {
+                self.parts.push(Part::new(process));
+            }
         }
-        Ok(())
+        self.parts
+            .retain(|part| part.timeline.is_some() || wanted.contains(&part.process));
+
+        let to_open = |part: &Part| {
+            part.open.is_none()
+                && !part.over
+                && wanted.contains(&part.process)
+                && Instant::now() >= part.retry
+        };
+        if let Some(part) = self.parts.iter_mut().find(|part| to_open(part)) {
+            match unsafe { open_process(part.process, true) } {
+                Ok(open) => {
+                    part.open = Some(Heard::new(open));
+                    if let Some(timeline) = &mut part.timeline {
+                        timeline.resync();
+                    }
+                }
+                Err(e) => {
+                    part.retry = Instant::now() + REFUSED;
+                    println!(
+                        "{}: cannot single out process {} ({e})",
+                        self.label, part.process
+                    );
+                }
+            }
+        }
+        let more = self.parts.iter().any(to_open);
+        if more {
+            self.recheck = Instant::now();
+        }
+        let leaves = |part: &Part| !part.over && !wanted.contains(&part.process);
+        if more && (self.open.is_some() || self.parts.iter().any(leaves)) {
+            return true;
+        }
+        let heard = self
+            .parts
+            .iter()
+            .filter(|part| part.open.is_some() && wanted.contains(&part.process))
+            .count();
+        if heard == 0 && !wanted.is_empty() {
+            return more;
+        }
+
+        let mut from = at.position;
+        if self.open.is_some() {
+            let _ = self.read(at.origin);
+            self.open = None;
+            from = from.max(self.timeline.end());
+        }
+        for part in self.parts.iter_mut().filter(|part| leaves(part)) {
+            from = from.max(part.finish(at.origin).unwrap_or(from));
+        }
+        for part in &mut self.parts {
+            if part.open.is_some() && part.timeline.is_none() {
+                let mut timeline = Timeline::new();
+                timeline.restart(at.position);
+                timeline.silent_until(from);
+                part.timeline = Some(timeline);
+            }
+        }
+        self.say(format!("{heard} programs {which}, added together"));
+        true
+    }
+
+    /// Hears no more of the programs this source was the sound of. What takes over from
+    /// them starts where they end.
+    fn finish_parts(&mut self, origin: i64) {
+        // One that had not joined yet is let go of, but one Windows would not give is
+        // remembered, so that it is not asked for again too soon.
+        self.parts
+            .retain(|part| part.timeline.is_some() || part.open.is_none());
+        for part in self
+            .parts
+            .iter_mut()
+            .filter(|part| part.timeline.is_some() && !part.over)
+        {
+            if let Some(end) = part.finish(origin) {
+                self.timeline.silent_until(end);
+            }
+        }
+    }
+
+    /// Lays down what has been read of the stream since the last time.
+    fn read(&mut self, origin: i64) -> Result<()> {
+        match &self.open {
+            Some(open) => open.read(&mut self.timeline, origin),
+            None => Ok(()),
+        }
     }
 
     fn say(&mut self, text: String) {
@@ -2273,6 +2567,164 @@ mod tests {
             );
             assert!(frames > 0, "nothing was playing, so nothing was read");
             assert_eq!(skips, 0, "sound was lost");
+        }
+    }
+
+    /// A part that has joined and holds `frames` frames of `value`.
+    fn part_of(process: u32, frames: usize, value: i16) -> Part {
+        let mut part = Part::new(process);
+        let mut timeline = Timeline::new();
+        timeline.push(None, &vec![value; frames * CHANNELS]);
+        part.timeline = Some(timeline);
+        part
+    }
+
+    #[test]
+    fn programs_heard_together_are_added_and_wait_for_each_other() {
+        let mut source = Source::new("discord", Tap::Discord, "", DISCORD);
+        source.timeline.push(None, &vec![0; 3 * FRAME * CHANNELS]);
+        source.parts.push(part_of(1, 2 * FRAME, 300));
+        source.parts.push(part_of(2, FRAME, 50));
+        // One whose stream is open and waiting holds nothing up.
+        source.parts.push(Part::new(3));
+        assert_eq!(source.available(), FRAME);
+        let mut block = [0; BLOCK];
+        source.pop(&mut block);
+        assert_eq!(block, [350; BLOCK]);
+        assert_eq!(source.available(), 0);
+        assert_eq!(source.parts.len(), 3);
+    }
+
+    #[test]
+    fn programs_too_loud_together_clip_and_do_not_wrap() {
+        let mut source = Source::new("discord", Tap::Discord, "", DISCORD);
+        source.timeline.push(None, &vec![0; BLOCK]);
+        // Over the top on the way to a sum that is not: the last brings it back.
+        for (process, value) in [(1, 30_000), (2, 30_000), (3, -30_000)] {
+            source.parts.push(part_of(process, FRAME, value));
+        }
+        let mut block = [0; BLOCK];
+        source.pop(&mut block);
+        assert_eq!(block, [30_000; BLOCK]);
+        source.timeline.push(None, &vec![0; BLOCK]);
+        source.parts = vec![part_of(1, FRAME, 30_000), part_of(2, FRAME, 30_000)];
+        source.pop(&mut block);
+        assert_eq!(block, [i16::MAX; BLOCK]);
+    }
+
+    #[test]
+    fn a_program_that_ended_is_heard_to_its_end_and_then_gone() {
+        let mut source = Source::new("discord", Tap::Discord, "", DISCORD);
+        source.timeline.push(None, &vec![0; 2 * BLOCK]);
+        source.parts.push(part_of(1, 2 * FRAME, 300));
+        source.parts.push(part_of(2, FRAME + 10, 50));
+        let end = source.parts[1].finish(0);
+        assert_eq!(end, Some(FRAME as i64 + 10));
+        // It holds nothing up, however little is left of it.
+        assert_eq!(source.available(), 2 * FRAME);
+        let mut block = [0; BLOCK];
+        source.pop(&mut block);
+        assert_eq!(block, [350; BLOCK]);
+        source.pop(&mut block);
+        assert_eq!(block[..10 * CHANNELS], [350; 10 * CHANNELS]);
+        assert_eq!(block[10 * CHANNELS..], [300; BLOCK - 10 * CHANNELS]);
+        assert_eq!(source.parts.len(), 1);
+    }
+
+    #[test]
+    fn one_stream_takes_over_where_several_programs_end() {
+        let mut source = Source::new("pc audio", Tap::Pc, "", PC);
+        source.parts.push(part_of(1, 500, 300));
+        source.parts.push(part_of(2, 700, 50));
+        // Refused, and so remembered: it is not asked for again too soon.
+        source.parts.push(Part::new(3));
+        source.finish_parts(0);
+        assert_eq!(source.timeline.end(), 700);
+        source
+            .timeline
+            .push(Some(time_of(600)), &[7; 200 * CHANNELS]);
+        assert_eq!(source.timeline.end(), 800);
+        assert!(source.parts[..2].iter().all(|part| part.over));
+        assert!(!source.parts[2].over);
+    }
+
+    #[test]
+    #[ignore = "records what the PC plays, not the microphone, for 14 s and keeps none of it; \
+                something other than Discord must be playing"]
+    fn the_programs_added_together_are_the_pcs_sound_without_the_discords() {
+        enter_apartment();
+        let devices: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
+        let listed = foreground::listed();
+        // This test, which plays nothing, stands in for the Discords not running.
+        let mut discords = foreground::discords(&listed);
+        discords.push(std::process::id());
+        let one = Programs {
+            discords: vec![discords[0]],
+            others: None,
+        };
+        let mut mixer = Mixer::new();
+        let began = Instant::now();
+        let others = mixer.programs(&devices, &listed, &discords);
+        println!("the mixer took {:?}: {others:?}", began.elapsed());
+        let many = Programs { discords, others };
+
+        let origin = clock::now();
+        // The whole of it by one stream, and the same moved to the programs and back.
+        let mut sources = [
+            Source::new("one stream", Tap::Pc, "", PC),
+            Source::new("moved", Tap::Pc, "", PC),
+        ];
+        let mut lefts = [Vec::new(), Vec::new()];
+        let (mut position, mut slowest) = (0, Duration::ZERO);
+        let (to, back, end) = (4 * RATE, 10 * RATE, 14 * RATE);
+        let mut asked = 0;
+        while position < end {
+            std::thread::sleep(POLL);
+            let at = Moment {
+                origin,
+                now: frame_at(clock::now() - origin),
+                position,
+            };
+            let stage = i32::from(at.now >= to) + i32::from(at.now >= back);
+            if stage != asked {
+                asked = stage;
+                sources[1].recheck = Instant::now();
+            }
+            let began = Instant::now();
+            sources[0].poll(&devices, at, &one);
+            sources[1].poll(&devices, at, if stage == 1 { &many } else { &one });
+            slowest = slowest.max(began.elapsed());
+            while sources.iter().all(|source| source.available() >= FRAME) {
+                for (source, left) in sources.iter_mut().zip(&mut lefts) {
+                    let mut block = [0; BLOCK];
+                    source.pop(&mut block);
+                    left.extend(
+                        block
+                            .iter()
+                            .step_by(CHANNELS)
+                            .map(|&sample| f32::from(sample) / 32768.),
+                    );
+                }
+                position += FRAME as i64;
+            }
+        }
+        println!("the slowest step took {slowest:?}");
+        let level = |part: &[f32]| {
+            (part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32).sqrt()
+        };
+        let half = RATE as usize / 2;
+        for n in 1..26 {
+            let part = |left: &[f32]| left[n * half..(n + 1) * half + half / 2].to_vec();
+            let (a, b) = (part(&lefts[0]), part(&lefts[1]));
+            let (frames, alike) = lag(&a, &b, RATE as usize / 20);
+            println!(
+                "{:>4.1} s: levels {:.5} and {:.5}, {:+.1} ms apart, alike {alike:.3}",
+                n as f64 / 2.,
+                level(&a),
+                level(&b),
+                frames as f64 * 1000. / RATE as f64
+            );
         }
     }
 

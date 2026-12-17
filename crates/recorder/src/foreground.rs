@@ -25,6 +25,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::HSTRING;
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
 /// The window in front and the id of the process it belongs to, or `None` if no window
 /// is. Costs next to nothing, so it is what gets asked every second.
 pub fn window() -> Option<(HWND, u32)> {
@@ -99,15 +109,6 @@ pub fn path_of(process: u32) -> Option<PathBuf> {
     }
     /// `SystemProcessIdInformation`: the image path of the process with this id.
     const PROCESS_IMAGE: u32 = 0x58;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(
-            class: u32,
-            information: *mut c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
 
     let mut letters = vec![0u16; 1024];
     let mut image = ProcessImage {
@@ -329,21 +330,24 @@ pub fn running() -> HashMap<u32, String> {
     running
 }
 
-/// Discord's first process, which started the rest: all of Discord's sound comes from it
-/// or from the processes it started. `None` while Discord is not running. This walks the
-/// whole process list, and opens nothing.
-pub fn discord() -> Option<u32> {
+/// A running process: its id, the id of the process that started it, and its file name
+/// without `.exe`.
+pub type Listed = (u32, u32, String);
+
+/// Every process now running. This walks the whole process list, and opens nothing.
+pub fn listed() -> Vec<Listed> {
     let mut listed = Vec::new();
     each_process(|id, parent, file| {
         listed.push((id, parent, file.to_owned()));
         true
     });
-    first_of_discord(&listed)
+    listed
 }
 
-/// Of processes listed as (id, parent's id, file name), the first Discord process not
-/// started by another: Discord, Discord PTB or Discord Canary.
-fn first_of_discord(listed: &[(u32, u32, String)]) -> Option<u32> {
+/// The first process of each Discord running (Discord, Discord PTB, Discord Canary), in
+/// order of id: the one that started the rest, so all of that Discord's sound comes from
+/// it or from the processes it started.
+pub fn discords(listed: &[Listed]) -> Vec<u32> {
     let is_discord = |file: &str| {
         ["Discord", "DiscordPTB", "DiscordCanary"]
             .iter()
@@ -354,10 +358,74 @@ fn first_of_discord(listed: &[(u32, u32, String)]) -> Option<u32> {
         .filter(|(_, _, file)| is_discord(file))
         .map(|(id, _, _)| *id)
         .collect();
-    listed
+    let mut first: Vec<u32> = listed
         .iter()
-        .find(|(_, parent, file)| is_discord(file) && !discord.contains(parent))
+        .filter(|(_, parent, file)| is_discord(file) && !discord.contains(parent))
         .map(|(id, _, _)| *id)
+        .collect();
+    first.sort_unstable();
+    first
+}
+
+/// When each process now running was started, by its id, in 100 ns units. Asked of Windows
+/// for all of them at once, which needs no handle to any. Empty if Windows will not say.
+pub fn started() -> HashMap<u32, i64> {
+    /// The start of what Windows says of each process (`SYSTEM_PROCESS_INFORMATION`).
+    #[repr(C)]
+    struct Entry {
+        /// How many bytes on the next one starts, 0 for the last.
+        next: u32,
+        threads: u32,
+        counts: [u64; 3],
+        started: i64,
+        times: [i64; 2],
+        name: [usize; 2],
+        priority: i32,
+        process: usize,
+    }
+    /// `SystemProcessInformation`: every process, one after another.
+    const PROCESSES: u32 = 5;
+    /// `STATUS_INFO_LENGTH_MISMATCH`: the room given was too small.
+    const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
+
+    // Held as 8-byte numbers, so that what Windows writes is aligned.
+    let mut room = vec![0u64; 1 << 16];
+    for _ in 0..6 {
+        let bytes = room.len() * size_of::<u64>();
+        let status = unsafe {
+            NtQuerySystemInformation(
+                PROCESSES,
+                room.as_mut_ptr().cast(),
+                bytes as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == TOO_SMALL {
+            room = vec![0; room.len() * 2];
+            continue;
+        }
+        if status < 0 {
+            break;
+        }
+        let mut started = HashMap::new();
+        let mut at = 0;
+        while at + size_of::<Entry>() <= bytes {
+            let entry: Entry = unsafe {
+                room.as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<Entry>()
+                    .read_unaligned()
+            };
+            started.insert(entry.process as u32, entry.started);
+            if entry.next == 0 {
+                break;
+            }
+            at += entry.next as usize;
+        }
+        return started;
+    }
+    HashMap::new()
 }
 
 /// Walks Windows' list of the processes now running, giving each one's id, the id of the
@@ -411,13 +479,35 @@ mod tests {
             (10, 7, "Discord"),
             (20, 4, "Game"),
         ]);
-        assert_eq!(first_of_discord(&running), Some(10));
+        assert_eq!(discords(&running), [10]);
         // Its updater has gone, so the parent named is no process at all.
         assert_eq!(
-            first_of_discord(&listed(&[(30, 999, "DiscordPTB"), (31, 30, "discordptb")])),
-            Some(30)
+            discords(&listed(&[(30, 999, "DiscordPTB"), (31, 30, "discordptb")])),
+            [30]
         );
-        assert_eq!(first_of_discord(&listed(&[(4, 1, "explorer")])), None);
+        assert!(discords(&listed(&[(4, 1, "explorer")])).is_empty());
+        // All three at once, each with a helper, listed in any order.
+        assert_eq!(
+            discords(&listed(&[
+                (50, 4, "DiscordCanary"),
+                (51, 50, "DiscordCanary"),
+                (31, 30, "DiscordPTB"),
+                (30, 4, "DiscordPTB"),
+                (10, 7, "Discord"),
+                (11, 10, "Discord"),
+            ])),
+            [10, 30, 50]
+        );
+    }
+
+    #[test]
+    fn this_program_is_said_to_have_started_after_the_one_that_started_it() {
+        let started = started();
+        let (_, parent, _) = listed()
+            .into_iter()
+            .find(|(id, _, _)| *id == std::process::id())
+            .unwrap();
+        assert!(started[&parent] <= started[&std::process::id()]);
     }
 
     #[test]

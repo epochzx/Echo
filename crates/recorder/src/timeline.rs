@@ -126,6 +126,28 @@ impl Timeline {
         true
     }
 
+    /// Takes what is held into `block`, with silence after it if that does not fill it.
+    /// For a source that will deliver no more.
+    pub fn pop_rest(&mut self, block: &mut [i16]) {
+        for slot in block {
+            *slot = self.samples.pop_front().unwrap_or(0);
+        }
+    }
+
+    /// The frame, counted from the origin, that what is held ends at.
+    pub fn end(&self) -> i64 {
+        self.end
+    }
+
+    /// Holds silence up to `frame`, if what is held does not reach it, and places the next
+    /// packet by its stamp: sound from before `frame` is left out.
+    pub fn silent_until(&mut self, frame: i64) {
+        if frame > self.end {
+            self.silence(frame - self.end);
+        }
+        self.exact = true;
+    }
+
     fn silence(&mut self, frames: i64) {
         self.samples
             .extend(std::iter::repeat_n(0, frames as usize * CHANNELS));
@@ -277,6 +299,26 @@ mod tests {
         assert_eq!(timeline.available(), 0);
         timeline.push(Some(time_of(RATE * 60 + 5)), &packet(10, 2));
         assert_eq!(timeline.available(), 15);
+    }
+
+    #[test]
+    fn sound_from_before_a_silence_asked_for_is_left_out() {
+        let mut timeline = Timeline::new();
+        timeline.restart(1000);
+        timeline.silent_until(1100);
+        timeline.push(Some(time_of(1050)), &packet(100, 4));
+        assert_eq!(timeline.end(), 1150);
+        let held = drain(&mut timeline);
+        assert_eq!((held[99], held[100], held.len()), (0, 4, 150));
+    }
+
+    #[test]
+    fn the_rest_is_taken_with_silence_after_it() {
+        let mut timeline = Timeline::new();
+        timeline.push(Some(0), &packet(1, 9));
+        let mut block = [1; 4];
+        timeline.pop_rest(&mut block);
+        assert_eq!(block, [9, 9, 0, 0]);
     }
 
     #[test]

@@ -19,6 +19,7 @@ mod keys;
 mod listen;
 #[cfg(test)]
 mod memory;
+mod programs;
 mod recorder;
 mod room;
 mod saving;
