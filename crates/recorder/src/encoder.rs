@@ -472,14 +472,19 @@ unsafe fn video_type(format: &GUID, settings: &EncoderSettings) -> Result<IMFMed
 
 /// Rate control and frame structure. Each is a request a driver may refuse; a refusal
 /// leaves that encoder's default in place and is reported, not fatal.
+///
+/// ⚠️ An encoder may also say yes and change nothing. NVIDIA's takes the bitrate here, but
+/// rate control and low latency only before its output type is set: it runs at a constant
+/// bitrate with low latency off. Low latency that took would make each frame cost it over
+/// twice as much.
 unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
     let Some(api) = api else {
         eprintln!("encoder: no codec settings interface, using its defaults");
         return;
     };
-    // Low latency also means no B-frames and no lookahead, which is what keeps the encoder's
-    // own memory small. It is not asked for B-frames separately: NVIDIA's H.265 encoder
-    // rejects that setting outright.
+    // Low latency also means no B-frames and no lookahead, which keeps an encoder's own
+    // memory small. B-frames are not asked about separately: NVIDIA's H.265 encoder rejects
+    // that setting outright.
     let requests: [(&str, GUID, VARIANT); 4] = [
         (
             "rate control",
@@ -628,6 +633,39 @@ mod tests {
             assert!(find_hardware_encoder(Codec::H264, gpu.adapter).is_ok());
             assert!(find_hardware_encoder(Codec::H264, none).is_err());
         }
+    }
+
+    /// What the card's encoder reads back of the settings asked of it, before they are
+    /// asked for and after: one it took reads as asked.
+    #[test]
+    #[ignore = "opens the GPU's encoder and gives it nothing"]
+    fn what_the_encoder_takes_of_its_settings() {
+        start_media_foundation();
+        let settings = EncoderSettings {
+            width: 2560,
+            height: 1440,
+            fps: FPS,
+            bitrate: 50_000_000,
+            codec: Codec::H265,
+        };
+        let gpu = Gpu::new().unwrap();
+        let (transform, name, _) = unsafe { open(&gpu, &settings).unwrap() };
+        let api = transform.cast::<ICodecAPI>().unwrap();
+        let read = |when: &str| {
+            for (what, key) in [
+                ("rate control", CODECAPI_AVEncCommonRateControlMode),
+                ("bitrate", CODECAPI_AVEncCommonMeanBitRate),
+                ("keyframe interval", CODECAPI_AVEncMPVGOPSize),
+                ("low latency", CODECAPI_AVLowLatencyMode),
+                ("speed", CODECAPI_AVEncCommonQualityVsSpeed),
+            ] {
+                println!("{when}, {what}: {:?}", unsafe { api.GetValue(&key) });
+            }
+        };
+        println!("{name}");
+        read("before");
+        unsafe { tune(Some(&api), &settings) };
+        read("after");
     }
 
     /// Gives the GPU's encoder a blank frame for each of `slots` and says which came out
