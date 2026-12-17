@@ -32,7 +32,7 @@ use crate::widgets::{
     list_box, toast,
 };
 use crate::zoom::Zoom;
-use crate::{compress, favourites, files, filmstrip, format, mutes, original, theme, trim};
+use crate::{compress, favourites, files, filmstrip, format, mutes, theme, trim, work};
 
 /// Height of the trim bar, and width of each of its two handles.
 const BAR: f32 = 56.;
@@ -266,6 +266,22 @@ pub enum Event {
     /// (`crop_progress`) and when it is done (`crop_ended`); the stop is the player's
     /// Cancel.
     Crop(ClipFile, crop::Asked, compress::Stop),
+    /// Save or Save copy was pressed with the handles moved and no crop asked for. The
+    /// window cuts the clip down, for the same reason, and says when it is done
+    /// (`save_ended`).
+    Save(ClipFile, trim::Asked),
+    /// Restore original was picked from the clip's menu. The window does it, for the same
+    /// reason, and says when it is done (`restore_ended`).
+    Restore(PathBuf),
+}
+
+/// Where the handles of a clip opened again go: where they were, in a clip that is as it
+/// was, and at its ends with none kept.
+fn handles_in(kept: Option<(f64, f64)>, length: f64) -> (f64, f64) {
+    match kept {
+        Some((start, end)) if start < end && end <= length + UNMOVED => (start, end.min(length)),
+        _ => (0., length),
+    }
 }
 
 /// What on the trim bar the mouse has hold of.
@@ -287,6 +303,8 @@ pub struct Player {
     /// Where the trimmed clip starts and ends, in seconds from the start of this one.
     start: f64,
     end: f64,
+    /// Where the handles go once the clip, opened again as it was, says how long it is.
+    handles: Option<(f64, f64)>,
     /// Where play is, or is on its way to.
     at: f64,
     playing: bool,
@@ -445,6 +463,7 @@ impl Player {
             length: 0.,
             start: 0.,
             end: 0.,
+            handles: None,
             at: 0.,
             playing: false,
             apart: None,
@@ -534,6 +553,18 @@ impl Player {
         self.open_on(None, window, cx);
     }
 
+    /// Opens the clip's file again after it was let go of to be written over and was not:
+    /// it is as it was, so the handles and the crop asked for stand.
+    fn open_as_it_was(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let crop = self.crop;
+        // Opened again before it had loaded, they are where they were still to go.
+        let handles = self
+            .handles
+            .or_else(|| self.trimmed().then_some((self.start, self.end)));
+        self.open(window, cx);
+        (self.crop, self.handles) = (crop, handles);
+    }
+
     /// Opens the clip's file as `open` does. With `poster`, the clip's picture as its
     /// card showed it, that is drawn where the clip will show until the engine has the
     /// clip's first picture, and the engine's window is kept off this one until then.
@@ -548,6 +579,7 @@ impl Player {
         self.release_file();
         self.mapped = false;
         (self.length, self.start, self.end, self.at) = (0., 0., 0., 0.);
+        self.handles = None;
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
         self.plays_on = false;
         // The clip's sound is set as it loads, whatever was waiting to be.
@@ -647,7 +679,7 @@ impl Player {
                 self.write_sounds(cx);
                 if let Some(length) = video.length() {
                     self.length = length;
-                    self.end = length;
+                    (self.start, self.end) = handles_in(self.handles.take(), length);
                     // Only for a clip whose file did not say how long it is.
                     let width = f32::from(self.track.get().size.width);
                     self.picture_the_clip(length, width, cx);
@@ -1352,7 +1384,7 @@ impl Player {
             // Not while the clip is being written in its own place.
             ClipAction::SaveAudio | ClipAction::Delete | ClipAction::Restore
                 if self.compressing || self.crop_saving.is_some() => {}
-            ClipAction::Restore => self.restore(window, cx),
+            ClipAction::Restore => self.restore(cx),
             ClipAction::SaveAudio => {
                 // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
@@ -1430,7 +1462,7 @@ impl Player {
                     Err(e) => {
                         this.deleting = false;
                         this.problem = Some(format!("The clip was not deleted: {e}").into());
-                        this.open(window, cx);
+                        this.open_as_it_was(window, cx);
                     }
                 }
                 cx.notify();
@@ -1440,47 +1472,47 @@ impl Player {
         cx.notify();
     }
 
-    /// Puts the clip back as it was recorded, from the Recycle Bin, with its edit going
-    /// there, and plays it from the start. It is opened again either way, and a failure
-    /// says why.
-    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Has the window put the clip back as it was recorded, from the Recycle Bin, with its
+    /// edit going there. It goes on with the player left.
+    fn restore(&mut self, cx: &mut Context<Self>) {
         if self.busy() || !self.edited {
             return;
         }
         // Saving, so leaving writes nothing of what is muted here into either file.
         self.stand_still(true);
-        let clip = self.clip.path.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let file = clip.clone();
-            let done = cx
-                .background_spawn(
-                    async move { original::restore(&file).map_err(|e| e.to_string()) },
-                )
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match done {
-                    Ok(()) => {
-                        cx.emit(Event::Changed(clip.clone()));
-                        // It is muted as it was when it went to the bin.
-                        let said = echo_core::mp4::about(&clip).muted;
-                        this.said = said;
-                        this.muted = said;
-                        this.unwritten = false;
-                        if let Ok(file) = std::fs::metadata(&clip) {
-                            this.clip.size = file.len();
-                            this.clip.saved = file.modified().unwrap_or(this.clip.saved);
-                        }
-                    }
-                    Err(e) => {
-                        this.problem = Some(format!("The original was not restored: {e}").into());
-                    }
+        cx.emit(Event::Restore(self.clip.path.clone()));
+        cx.notify();
+    }
+
+    /// The restore this player asked for has ended: the clip as it was recorded plays from
+    /// the start. It is opened again either way, and a failure says why.
+    pub fn restore_ended(
+        &mut self,
+        done: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        match done {
+            Ok(()) => {
+                let clip = self.clip.path.clone();
+                // It is muted as it was when it went to the bin.
+                let said = echo_core::mp4::about(&clip).muted;
+                self.said = said;
+                self.muted = said;
+                self.unwritten = false;
+                if let Ok(file) = std::fs::metadata(&clip) {
+                    self.clip.size = file.len();
+                    self.clip.saved = file.modified().unwrap_or(self.clip.saved);
                 }
-                this.open(window, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+                cx.emit(Event::Changed(clip));
+                self.open(window, cx);
+            }
+            Err(e) => {
+                self.problem = Some(format!("The original was not restored: {e}").into());
+                self.open_as_it_was(window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1693,10 +1725,12 @@ impl Player {
         cx.notify();
     }
 
-    /// Writes the part between the handles, cropped if a crop was asked for: over the clip
-    /// itself, or as a new clip.
-    fn save(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
+    /// Has the window write the part between the handles, cropped if a crop was asked for:
+    /// over the clip itself, or as a new clip. It goes on with the player left.
+    fn save(&mut self, over: bool, cx: &mut Context<Self>) {
+        // Not until handles that are to go back where they were have: the clip would be
+        // saved whole.
+        if self.busy() || self.handles.is_some() {
             return;
         }
         if self.cropped() {
@@ -1706,30 +1740,28 @@ impl Player {
         if !self.trimmed() {
             return;
         }
-        let start = Duration::from_secs_f64(self.start);
-        let end = Duration::from_secs_f64(self.end);
+        let asked = trim::Asked {
+            start: Duration::from_secs_f64(self.start),
+            end: Duration::from_secs_f64(self.end),
+            // The cut is muted as the clip is here.
+            muted: self.muted(),
+            over,
+        };
         self.stand_still(over);
-        let clip = self.clip.clone();
-        let library = self.library.clone();
-        // The cut is muted as the clip is here.
-        let muted = self.muted();
-        cx.spawn_in(window, async move |this, cx| {
-            let written = cx
-                .background_spawn(async move {
-                    if over {
-                        trim::save_over(&clip.path, start, end, muted).map(|_| clip.path)
-                    } else {
-                        trim::save_copy(&clip.path, &library, &clip.game, start, end, muted)
-                    }
-                    .map_err(|e| e.to_string())
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.saved(over, muted, written, window, cx);
-            });
-        })
-        .detach();
+        cx.emit(Event::Save(self.clip.clone(), asked));
         cx.notify();
+    }
+
+    /// The cut this player asked for has ended: what was written plays from here on.
+    /// `asked` is what was asked of it.
+    pub fn save_ended(
+        &mut self,
+        asked: trim::Asked,
+        written: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved(asked.over, asked.muted, written, window, cx);
     }
 
     /// Has the window write the clip cropped, and cut down to the part between the handles
@@ -1828,7 +1860,7 @@ impl Player {
             None => {
                 self.saving = false;
                 if let_go {
-                    self.open(window, cx);
+                    self.open_as_it_was(window, cx);
                 }
                 self.write_sounds(cx);
                 cx.notify();
@@ -1872,11 +1904,8 @@ impl Player {
             Err(e) => {
                 self.problem = Some(format!("The clip was not saved: {e}").into());
                 // The clip was let go of to be written over, and a copy's is still open.
-                // The crop asked for stands: the clip is as it was.
                 if over {
-                    let crop = self.crop;
-                    self.open(window, cx);
-                    self.crop = crop;
+                    self.open_as_it_was(window, cx);
                 }
                 self.write_sounds(cx);
             }
@@ -2717,17 +2746,15 @@ impl Player {
                     .child(div().flex_none().w(px(1.)).h(px(20.)).bg(theme::border()))
             })
             .child(if can_save {
-                button("save-copy", "Save copy", false).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.save(false, window, cx);
-                    },
-                ))
+                button("save-copy", "Save copy", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.save(false, cx);
+                }))
             } else {
                 button_off("save-copy", "Save copy", false)
             })
             .child(if can_save {
-                button("save", "Save", true).on_click(cx.listener(|this, _, window, cx| {
-                    this.save(true, window, cx);
+                button("save", "Save", true).on_click(cx.listener(|this, _, _, cx| {
+                    this.save(true, cx);
                 }))
             } else {
                 button_off("save", "Save", true)
@@ -3083,6 +3110,7 @@ impl Player {
 /// track of just the sounds left, other players play that one from here on; a clip that
 /// has to be given one is left to the gallery (`mutes::settle`), as that takes longer.
 pub fn write_muted(clip: &Path, muted: Muted) {
+    let _work = work::begin();
     for attempt in 1..=WRITE_TRIES {
         match echo_core::mp4::mark_muted(clip, muted) {
             Ok(()) => {
@@ -3498,6 +3526,16 @@ impl Render for Player {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn a_clip_opened_again_as_it_was_has_its_handles_where_they_were() {
+        assert_eq!(handles_in(Some((2., 8.)), 10.), (2., 8.));
+        // The engine's length may fall a little short of where the last one was.
+        assert_eq!(handles_in(Some((2., 10.01)), 10.), (2., 10.));
+        assert_eq!(handles_in(None, 10.), (0., 10.));
+        // Not in a clip they do not fit.
+        assert_eq!(handles_in(Some((2., 8.)), 5.), (0., 5.));
+    }
 
     #[test]
     fn the_picture_fits_inside_its_space_and_keeps_its_shape() {

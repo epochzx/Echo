@@ -23,6 +23,7 @@ use echo_core::tracks::{self, Lead};
 use crate::compress::{self, Stop};
 use crate::sharing::{self, SHARING_VIOLATION};
 use crate::trim::Problem;
+use crate::work;
 
 /// Room left on the drive after a clip is written again: the recorder may be writing too.
 const ROOM_LEFT: u64 = 2 * 1024 * 1024 * 1024;
@@ -97,6 +98,7 @@ impl Leave {
 
     /// Makes one change to the clip, or none if leave was taken back.
     fn change<T>(&self, change: impl FnOnce(&mut Option<File>) -> T) -> Option<T> {
+        let _work = work::begin();
         let mut kept = self.kept.0.lock().unwrap_or_else(|e| e.into_inner());
         (!self.taken_back() && kept.is_some()).then(|| change(&mut kept))
     }
@@ -137,7 +139,14 @@ pub fn settle(clip: &Path) -> Result<Settled, Problem> {
     if held_open(clip) {
         return Ok(Settled::Held);
     }
-    match tracks::lead(clip) {
+    // Only what is changed in the clip itself is not to be cut off. Writing it again leaves
+    // the clip as it is until what was written takes its place, in one step, and is begun
+    // anew if it never did.
+    let led = {
+        let _work = work::begin();
+        tracks::lead(clip)
+    };
+    match led {
         Ok(Lead::First) => Ok(Settled::Done),
         Ok(Lead::Unknown) => Ok(Settled::Never),
         Ok(Lead::Missing(sounds)) => add_first(clip, &sounds, None),

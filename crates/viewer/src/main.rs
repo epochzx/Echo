@@ -39,6 +39,7 @@ mod volume;
 mod web;
 mod whats_new;
 mod widgets;
+mod work;
 mod zoom;
 
 use std::time::Duration;

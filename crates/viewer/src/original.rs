@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use echo_core::mp4::{self, Original};
 
-use crate::trim;
+use crate::{trim, work};
 
 /// The bin's folder at the root of every drive.
 const BIN: &str = "$Recycle.Bin";
@@ -190,6 +190,7 @@ pub fn remember(clip: &Path, kept: Option<Binned>, size: u64, partial: &Path) {
 /// An original a restore that was cut short had already taken out of the bin is beside the
 /// clip, and is what is put back: it is in no bin to be found.
 pub fn restore(clip: &Path) -> Result<(), trim::Problem> {
+    let _work = work::begin();
     let aside = aside(clip);
     if aside.is_file() {
         trim::recycle_when_let_go(clip)

@@ -31,7 +31,8 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::core::PCWSTR;
 
-use crate::{mutes, trim};
+use crate::trim::{self, NewClip};
+use crate::{mutes, work};
 
 /// The program that does the work: beside the viewer, or wherever this PC keeps one.
 const FFMPEG: &str = "ffmpeg.exe";
@@ -262,6 +263,7 @@ pub fn compress(
     stop: &Stop,
     mut progress: impl FnMut(Progress),
 ) -> Result<Done, Failed> {
+    let _work = work::begin();
     let program = program().ok_or(Failed::NoProgram)?;
     let holds = mp4::streams(clip).unwrap_or_default();
     let kind = holds
@@ -273,11 +275,13 @@ pub fn compress(
         .ok_or_else(|| Failed::Problem("its file does not say how long it runs".to_owned()))?;
     let details = fs::metadata(clip)?;
     let (was, saved) = (details.len(), details.modified()?);
-    let target = if asked.replace {
-        clip.to_owned()
+    // A new clip's name is held from here.
+    let copy = if asked.replace {
+        None
     } else {
-        trim::new_clip(library, game)?
+        Some(NewClip::claim(library, game)?)
     };
+    let target = copy.as_ref().map_or(clip, NewClip::path).to_owned();
     // Written under another name and renamed when whole, so the gallery never lists half
     // a clip.
     let partial = unfinished(&target);
@@ -302,17 +306,16 @@ pub fn compress(
     carry_marks(clip, &partial, asked.muted, true);
     mutes::settle_made(&partial);
     let is = fs::metadata(&partial)?.len();
-    let placed = if asked.replace {
-        trim::take_the_place_of(&partial, clip, saved).map_err(|e| Failed::Problem(e.to_string()))
-    } else {
-        fs::rename(&partial, &target).map_err(Failed::from)
-    };
-    if let Err(e) = placed {
+    if let Some(copy) = copy {
+        let clip = copy.place()?;
+        return Ok(Done { clip, was, is });
+    }
+    if let Err(e) = trim::take_the_place_of(&partial, clip, saved) {
         // Left where it is only if the clip has already gone to the bin for it.
         if clip.exists() {
             let _ = fs::remove_file(&partial);
         }
-        return Err(e);
+        return Err(Failed::Problem(e.to_string()));
     }
     Ok(Done {
         clip: target,

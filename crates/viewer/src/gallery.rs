@@ -34,7 +34,7 @@ use crate::widgets::{
     autoscroll_ending, button, clip_menu, danger_button, dots, icon, icon_by_words, list_box,
     list_line, toast,
 };
-use crate::{favourites, files, folders, format, logo, original, theme};
+use crate::{favourites, files, folders, format, logo, theme};
 
 /// Space around the grid and between cards.
 const EDGE: f32 = 24.;
@@ -106,8 +106,9 @@ pub struct Gallery {
     /// The clip being compressed, or waiting to be: its card says so where its size is,
     /// and it is neither played nor deleted meanwhile.
     compressing: Option<PathBuf>,
-    /// The clips being cropped, which are held as one being compressed is.
-    cropping: Vec<PathBuf>,
+    /// The clips the window is doing something else to, which are held as one being
+    /// compressed is.
+    busy: Vec<(PathBuf, Doing)>,
     /// Why the last thing asked of a clip's menu did not happen.
     problem: Option<SharedString>,
     /// The session being recorded whole, which has a card until its file is a clip.
@@ -280,6 +281,38 @@ pub struct SaveAudio(pub ClipFile);
 
 impl EventEmitter<SaveAudio> for Gallery {}
 
+/// Restore original was picked from a clip's menu.
+pub struct Restore(pub PathBuf);
+
+impl EventEmitter<Restore> for Gallery {}
+
+/// What the window is doing to a clip, which its card says where its size is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    Cropping,
+    /// Cutting it down, over itself or as a copy.
+    Saving,
+    /// Putting it back as it was recorded.
+    Restoring,
+}
+
+impl Doing {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Cropping => "Cropping...",
+            Self::Saving => "Saving...",
+            Self::Restoring => "Restoring...",
+        }
+    }
+}
+
+/// What is being done to `clip`, of the clips something is being done to.
+fn doing(busy: &[(PathBuf, Doing)], clip: &Path) -> Option<Doing> {
+    busy.iter()
+        .find(|(held, _)| held == clip)
+        .map(|(_, doing)| *doing)
+}
+
 impl Gallery {
     pub fn new(library: Library, cx: &mut Context<Self>) -> Self {
         let (made, mut pictures_made) = mpsc::unbounded::<Done>();
@@ -340,7 +373,7 @@ impl Gallery {
             autoscroll: None,
             menu: None,
             compressing: None,
-            cropping: Vec::new(),
+            busy: Vec::new(),
             problem: None,
             recording: None,
             saving: Vec::new(),
@@ -699,18 +732,19 @@ impl Gallery {
         }
     }
 
-    /// Says which clips are being cropped.
-    pub fn set_cropping(&mut self, clips: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.cropping != clips {
-            self.cropping = clips;
+    /// Says which clips something else is being done to, and what.
+    pub fn set_busy(&mut self, busy: Vec<(PathBuf, Doing)>, cx: &mut Context<Self>) {
+        if self.busy != busy {
+            self.busy = busy;
             cx.notify();
         }
     }
 
-    /// The clip is being compressed or cropped: written in its own place, or read to be
-    /// written anew, it is not played, deleted or offered anything else meanwhile.
+    /// The clip is being compressed, cropped, saved or restored: written in its own place,
+    /// or read to be written anew, it is not played, deleted or offered anything else
+    /// meanwhile.
     fn held(&self, clip: &Path) -> bool {
-        self.compressing.as_deref() == Some(clip) || self.cropping.iter().any(|held| held == clip)
+        self.compressing.as_deref() == Some(clip) || doing(&self.busy, clip).is_some()
     }
 
     /// Lets go of the GPU's copies of the cards' pictures while the player takes the
@@ -1213,7 +1247,7 @@ impl Gallery {
             .is_some_and(|(open, _)| *open == clip.path);
         let selected = self.selected.contains(&clip.path);
         let compressing = self.compressing.as_deref() == Some(clip.path.as_path());
-        let cropping = self.cropping.contains(&clip.path);
+        let doing = doing(&self.busy, &clip.path);
         // The circle that selects a clip shows on the card under the mouse, and on every
         // card once any is selected.
         let circles_show = !self.selected.is_empty();
@@ -1423,8 +1457,8 @@ impl Gallery {
                                             })
                                             .child(if compressing {
                                                 "Compressing...".to_owned()
-                                            } else if cropping {
-                                                "Cropping...".to_owned()
+                                            } else if let Some(doing) = doing {
+                                                doing.said().to_owned()
                                             } else {
                                                 format::size(clip.size)
                                             }),
@@ -1467,10 +1501,10 @@ impl Gallery {
         // A clip is compressed once: one that says it has been is not offered it again.
         let compressed = self.about.get(&clip).is_some_and(|about| about.compressed);
         let under_way = self.compressing.as_deref() == Some(clip.as_path());
-        let cropping = self.cropping.contains(&clip);
+        let busy = doing(&self.busy, &clip).is_some();
         // One at a time: while another clip is, this one is not offered it. Nor while
-        // this one is being cropped.
-        let elsewhere = (self.compressing.is_some() && !under_way) || cropping;
+        // something else is being done to this one.
+        let elsewhere = (self.compressing.is_some() && !under_way) || busy;
         let held = self.held(&clip);
         let edited = self.about.get(&clip).is_some_and(|about| about.edited());
         let favourite = favourites::is(self.library.root(), &clip);
@@ -1511,7 +1545,12 @@ impl Gallery {
                             this.set_favourite(&clip, !favourite, cx);
                         }
                         ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
-                        ClipAction::Restore => this.restore(clip.clone(), cx),
+                        // The window does it, and holds the clip meanwhile.
+                        ClipAction::Restore => {
+                            this.menu = None;
+                            cx.emit(Restore(clip.clone()));
+                            cx.notify();
+                        }
                         ClipAction::Delete => this.delete(clip.clone(), cx),
                     }),
                 )
@@ -1564,35 +1603,6 @@ impl Gallery {
                 this.problem = shown
                     .err()
                     .map(|e| format!("Explorer could not be opened: {e}").into());
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Puts a clip back as it was recorded, from the Recycle Bin, with its edit going
-    /// there in its place (`original::restore`).
-    fn restore(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
-        self.menu = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let file = clip.clone();
-            let done = cx
-                .background_spawn(
-                    async move { original::restore(&file).map_err(|e| e.to_string()) },
-                )
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match done {
-                    Ok(()) => {
-                        this.problem = None;
-                        this.forget(&clip, cx);
-                    }
-                    Err(e) => {
-                        let name = clip.file_name().unwrap_or_default().to_string_lossy();
-                        this.problem = Some(format!("{name} was not restored: {e}").into());
-                    }
-                }
                 cx.notify();
             });
         })

@@ -15,7 +15,8 @@ use echo_core::library::{Library, unfinished};
 use echo_core::mp4::Muted;
 
 use crate::compress::{self, Stop};
-use crate::trim;
+use crate::trim::{self, NewClip};
+use crate::work;
 
 /// A crop is never narrower or lower than an eighth of the picture, nor than this many
 /// pixels, unless the picture itself is: an encoder refuses a picture that small.
@@ -222,14 +223,17 @@ pub fn save(
     stop: &Stop,
     progress: impl FnMut(f32),
 ) -> Result<PathBuf, String> {
+    let _work = work::begin();
     let saved = fs::metadata(clip)
         .and_then(|file| file.modified())
         .map_err(|e| e.to_string())?;
-    let target = if asked.over {
-        clip.to_owned()
+    // A new clip's name is held from here.
+    let copy = if asked.over {
+        None
     } else {
-        trim::new_clip(library, game).map_err(|e| e.to_string())?
+        Some(NewClip::claim(library, game).map_err(|e| e.to_string())?)
     };
+    let target = copy.as_ref().map_or(clip, NewClip::path).to_owned();
     // Written under other names and renamed when whole, so the gallery never lists half
     // a clip: neither name ends in `.mp4`.
     let partial = unfinished(&target);
@@ -261,17 +265,15 @@ pub fn save(
     if let Err(e) = echo_core::mp4::mark_cropped(&partial) {
         eprintln!("the clip is not marked as cropped: {e}");
     }
-    let placed = if asked.over {
-        trim::take_the_place_of(&partial, clip, saved).map_err(|e| e.to_string())
-    } else {
-        fs::rename(&partial, &target).map_err(|e| e.to_string())
-    };
-    if let Err(e) = placed {
+    if let Some(copy) = copy {
+        return copy.place().map_err(|e| e.to_string());
+    }
+    if let Err(e) = trim::take_the_place_of(&partial, clip, saved) {
         // Left where it is only if the clip has already gone to the bin for it.
         if clip.exists() {
             let _ = fs::remove_file(&partial);
         }
-        return Err(e);
+        return Err(e.to_string());
     }
     Ok(target)
 }

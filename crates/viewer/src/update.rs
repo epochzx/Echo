@@ -33,7 +33,7 @@ use velopack::{
 
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-use crate::{link, system};
+use crate::{link, system, work};
 
 /// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
 /// installed copy finds updates only while the repository is public.
@@ -555,6 +555,10 @@ pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     }
     if !link::stop_and_wait() {
         return Err("the recorder did not stop, so the update waits".into());
+    }
+    // Begun while the recorder was stopping: the viewer ends outright, and would cut it off.
+    if work::under_way() {
+        return Err("a clip is being saved, so the update waits".into());
     }
     manager
         .wait_exit_then_apply_updates(&waiting, true, true, started_with(again))

@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use echo_core::library::{ClipTime, Library, free_name, unfinished};
+use echo_core::library::{ClipTime, Library, claim, complete, unfinished};
 use echo_core::mp4::{Bookmark, Muted};
 use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
@@ -27,7 +27,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HSTRING};
 
-use crate::{files, mutes, original};
+use crate::{files, mutes, original, work};
 
 pub type Problem = Box<dyn Error + Send + Sync>;
 
@@ -120,9 +120,37 @@ fn mute(cut: &Path, muted: Muted) {
     mutes::settle_made(cut);
 }
 
+/// What is asked of a save that cuts a clip down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asked {
+    /// The part of the clip kept.
+    pub start: Duration,
+    pub end: Duration,
+    /// What the cut says is muted: as the clip is in the player.
+    pub muted: Muted,
+    /// It takes the clip's place, as Save does; otherwise it is a new clip, as Save copy.
+    pub over: bool,
+}
+
+/// Cuts `clip`, one of `game`'s, down as `asked`. Returns where the cut is. Nothing must
+/// hold the clip open if it is to be replaced.
+pub fn save(clip: &Path, library: &Library, game: &str, asked: Asked) -> Result<PathBuf, Problem> {
+    let Asked {
+        start,
+        end,
+        muted,
+        over,
+    } = asked;
+    if over {
+        save_over(clip, start, end, muted).map(|_| clip.to_owned())
+    } else {
+        save_copy(clip, library, game, start, end, muted)
+    }
+}
+
 /// Saves the part of `clip` from `start` to `end` as a new clip of the same game, dated
 /// now, with the sounds in `muted` muted in it. Returns where it is.
-pub fn save_copy(
+fn save_copy(
     clip: &Path,
     library: &Library,
     game: &str,
@@ -130,25 +158,56 @@ pub fn save_copy(
     end: Duration,
     muted: Muted,
 ) -> Result<PathBuf, Problem> {
-    let copy = new_clip(library, game)?;
-    // Written under another name and renamed when whole, so the gallery never lists half
-    // a clip.
-    let partial = unfinished(&copy);
+    let _work = work::begin();
+    let copy = NewClip::claim(library, game)?;
+    let partial = copy.partial();
     trim(clip, &partial, start, end)?;
     mute(&partial, muted);
-    fs::rename(&partial, &copy).inspect_err(|_| {
-        let _ = fs::remove_file(&partial);
-    })?;
-    Ok(copy)
+    Ok(copy.place()?)
 }
 
-/// Where a new clip of `game` made now goes: a name no clip has, in a folder that is there.
-pub(crate) fn new_clip(library: &Library, game: &str) -> std::io::Result<PathBuf> {
-    let clip = free_name(&library.clip_path(game, &now()));
-    if let Some(folder) = clip.parent() {
-        fs::create_dir_all(folder)?;
+/// A new clip being made. Its name is its own from the start (`library::claim`), whatever
+/// the recorder saves meanwhile, and it is written under another and renamed when whole,
+/// so the gallery never lists half a clip. Dropped before it has been placed, what was
+/// written of it is deleted.
+pub(crate) struct NewClip {
+    clip: PathBuf,
+    placed: bool,
+}
+
+impl NewClip {
+    /// Holds a name for a clip of `game` made now, in a folder that is there.
+    pub fn claim(library: &Library, game: &str) -> std::io::Result<Self> {
+        Ok(Self {
+            clip: claim(&library.clip_path(game, &now()))?,
+            placed: false,
+        })
     }
-    Ok(clip)
+
+    /// Where it goes, unless something else is there by the time it is whole.
+    pub fn path(&self) -> &Path {
+        &self.clip
+    }
+
+    /// Where it is written until then.
+    pub fn partial(&self) -> PathBuf {
+        unfinished(&self.clip)
+    }
+
+    /// Gives the clip, whole now, its name, never over another. Returns where it is.
+    pub fn place(mut self) -> std::io::Result<PathBuf> {
+        let clip = complete(&self.clip)?;
+        self.placed = true;
+        Ok(clip)
+    }
+}
+
+impl Drop for NewClip {
+    fn drop(&mut self) {
+        if !self.placed {
+            let _ = fs::remove_file(self.partial());
+        }
+    }
 }
 
 /// Sends `clip` to the Recycle Bin, trying again a few times: a player that has just let
@@ -201,12 +260,8 @@ pub(crate) fn take_the_place_of(
 /// Cuts `clip` itself down to the part from `start` to `end`. The clip as it was goes to
 /// the Recycle Bin, and the cut keeps its name and its date, with the sounds in `muted`
 /// muted in it. Nothing must hold the clip open.
-pub fn save_over(
-    clip: &Path,
-    start: Duration,
-    end: Duration,
-    muted: Muted,
-) -> Result<Cut, Problem> {
+fn save_over(clip: &Path, start: Duration, end: Duration, muted: Muted) -> Result<Cut, Problem> {
+    let _work = work::begin();
     let saved = fs::metadata(clip)?.modified()?;
     let partial = unfinished(clip);
     let cut = trim(clip, &partial, start, end)?;
@@ -380,6 +435,7 @@ pub fn save_sounds(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
 
+    let _work = work::begin();
     let [first, ..] = sounds else {
         return Err("there is no sound to save".into());
     };
