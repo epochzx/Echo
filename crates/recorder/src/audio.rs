@@ -1819,21 +1819,23 @@ mod tests {
                 tracks.keep(&[[block as i16; BLOCK]; 2], block * FRAME as i64);
             }
         };
-        feed_on(0..200);
+        // Memory holds 141 blocks, so the last of these has the first handed to the drive.
+        // Any more could come before or after the drive is found to have given out.
+        feed_on(0..142);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !tracks.older.as_ref().unwrap().gave_out() {
             assert!(Instant::now() < deadline, "the drive never gave out");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // What memory held, 141 blocks, is the oldest there is, and nothing since is lost.
+        // What memory held is the oldest there is, and nothing since is lost.
         let positions =
             |blocks: std::ops::Range<i64>| blocks.map(|at| at * FRAME as i64).collect::<Vec<_>>();
-        feed_on(200..400);
-        assert_eq!(kept(&tracks), positions(59..400));
+        feed_on(142..400);
+        assert_eq!(kept(&tracks), positions(1..400));
         {
             let kept = tracks.kept.lock().unwrap();
-            for index in 0..341 {
-                assert_eq!(kept.history.block(1, index)[0], 59 + index as i16);
+            for index in 0..399 {
+                assert_eq!(kept.history.block(1, index)[0], 1 + index as i16);
             }
         }
         feed_on(400..2000);
