@@ -7,9 +7,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use echo_core::control::{VIEWER_CLOSE, VIEWER_EXE, VIEWER_SHOW, newer_build};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -19,16 +20,18 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
-    NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    EndMenu, GetMessageW, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_ENDSESSION, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    EndMenu, GetMessageW, GetSystemMetrics, HICON, KillTimer, LR_DEFAULTCOLOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -54,6 +57,13 @@ static STOP: AtomicIsize = AtomicIsize::new(0);
 static ICON: AtomicIsize = AtomicIsize::new(0);
 /// The message Explorer sends every window when it has started again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// How many times in a row Explorer has refused the icon.
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+/// Whether the icon has been taken away for good, and is not to be put up again.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+/// The timer for putting a refused icon up again.
+const AGAIN: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -81,6 +91,7 @@ impl Tray {
     /// if it could not be made: the recorder runs the same without it.
     pub fn show(stop: HANDLE) -> Option<Self> {
         STOP.store(stop.0 as isize, Ordering::Release);
+        GONE.store(false, Ordering::Release);
         let (made, window) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("tray".into())
@@ -105,6 +116,7 @@ impl Tray {
     /// this is dropped: that thread may be holding Windows back from ending the process
     /// (`WM_ENDSESSION`) until the recorder has finished.
     pub fn hide(&self) {
+        GONE.store(true, Ordering::Release);
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(HWND(self.window as _))) };
     }
 }
@@ -201,8 +213,23 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// Puts the icon up. Explorer refuses while it is not running, and says when it is.
+/// How long after Explorer has refused the icon this many times in a row it is asked
+/// again: often at first, then now and then, and after about five minutes no more.
+fn again_after(refused: u32) -> Option<Duration> {
+    match refused {
+        0..=30 => Some(Duration::from_secs(1)),
+        31..=57 => Some(Duration::from_secs(10)),
+        _ => None,
+    }
+}
+
+/// Puts the icon up. Explorer refuses while it is not running, and says when it is. It can
+/// refuse while it is running too, too busy to answer in time, and says nothing later: the
+/// icon is put up again on a timer until it is taken.
 fn add(window: HWND) {
+    if GONE.load(Ordering::Acquire) {
+        return;
+    }
     let mut tip = [0u16; 128];
     for (to, from) in tip.iter_mut().zip("Echo".encode_utf16()) {
         *to = from;
@@ -218,10 +245,27 @@ fn add(window: HWND) {
         ..icon_data(window)
     };
     unsafe {
-        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+        // An icon whose adding was not answered in time may be there all the same: adding
+        // it again is then refused, and changing it is not.
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+        {
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
-        } else {
-            eprintln!("the tray icon was not taken: Explorer is not running, or has it already");
+            let refused = REFUSED.swap(0, Ordering::AcqRel);
+            if refused > 0 {
+                println!("the tray icon is up, after being refused {refused} times");
+            }
+            return;
+        }
+        let refused = REFUSED.fetch_add(1, Ordering::AcqRel) + 1;
+        let again = again_after(refused);
+        if refused == 1 {
+            eprintln!("the tray icon was refused: trying again");
+        } else if again.is_none() {
+            eprintln!("the tray icon was refused {refused} times: not tried again");
+        }
+        if let Some(again) = again {
+            SetTimer(Some(window), AGAIN, again.as_millis() as u32, None);
         }
     }
 }
@@ -241,7 +285,16 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == AGAIN => {
+            // A timer goes on until it is ended: `add` sets it again if it is refused.
+            unsafe {
+                let _ = KillTimer(Some(window), AGAIN);
+            }
+            add(window);
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            GONE.store(true, Ordering::Release);
             unsafe {
                 // A menu that is up goes with the icon.
                 let _ = EndMenu();
@@ -264,6 +317,7 @@ unsafe extern "system" fn window_proc(
         _ => {
             // Explorer has started again and has forgotten every icon.
             if message != WM_NULL && message == TASKBAR_CREATED.load(Ordering::Acquire) {
+                REFUSED.store(0, Ordering::Release);
                 add(window);
             }
             unsafe { DefWindowProcW(window, message, wparam, lparam) }
@@ -489,6 +543,22 @@ mod tests {
             .expect("an icon");
             unsafe { DestroyIcon(icon).unwrap() };
         }
+    }
+
+    #[test]
+    fn a_refused_icon_is_tried_again_for_about_five_minutes() {
+        let mut waited = Duration::ZERO;
+        let mut refused = 1;
+        while let Some(again) = again_after(refused) {
+            // Seen soon after Explorer has time for it.
+            assert!(refused > 30 || again <= Duration::from_secs(1));
+            waited += again;
+            refused += 1;
+        }
+        assert_eq!(waited, Duration::from_secs(300));
+        // Given up on, it stays given up on.
+        assert_eq!(again_after(refused + 1), None);
+        assert_eq!(again_after(u32::MAX), None);
     }
 
     #[test]
