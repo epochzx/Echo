@@ -1031,8 +1031,8 @@ impl Settings {
         let current = self.draft.capture.buffer;
         row(
             "Buffer",
-            "Memory is the fastest. Disk will substantially reduce memory usage,\n\
-             but writes to your drive constantly and clips will save slower",
+            "Memory is the fastest. Disk will substantially reduce memory usage, but writes\n\
+             to your drive constantly and clips will save slower",
             div()
                 .flex()
                 .gap_2()
@@ -1758,7 +1758,7 @@ impl Render for Settings {
                                 "switch-game",
                                 "Automatically switch game",
                                 "Switch to the new game if you open one. When off, this \
-                                         will keep capturing the original game",
+                                         will keep capturing\nthe original game",
                                 switch,
                                 |draft| draft.recording.switch = !draft.recording.switch,
                                 cx,
