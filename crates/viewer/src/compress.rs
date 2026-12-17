@@ -1483,7 +1483,12 @@ mod tests {
         assert!(about.cropped && !about.trimmed && !about.compressed);
         assert_eq!(about.muted, no_mic);
         assert!(about.duration.unwrap().abs_diff(Duration::from_secs(8)) < SLACK);
-        assert_eq!(mp4::sounds(&copy), mp4::sounds(&clip));
+        // The same sounds, with the one that leaves the microphone out first: other players
+        // play that one.
+        assert_eq!(
+            mp4::sounds(&copy),
+            Some(vec![tracks::PC, tracks::PC | tracks::MIC, tracks::MIC])
+        );
 
         // Over itself, cut down to 2 s to 6 s too.
         let over = crop::save(
@@ -1677,7 +1682,8 @@ mod tests {
             assert_eq!(done.clip, clip);
             assert!(done.is < was);
             let details = fs::metadata(&clip).unwrap();
-            assert_eq!(details.len(), done.is);
+            // With where its original is in the Recycle Bin added since.
+            assert!((done.is..done.is + 1024).contains(&details.len()));
             assert_eq!(details.modified().unwrap(), then);
             let said = mp4::about(&clip);
             assert!(said.compressed && said.trimmed);
