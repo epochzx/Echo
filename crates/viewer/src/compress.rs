@@ -174,6 +174,9 @@ pub enum Failed {
     NoSmaller,
     /// There is no ffmpeg beside the viewer or on this PC's `PATH`.
     NoProgram,
+    /// The clip could not be read or what came of it not written: the same with every
+    /// encoder.
+    File(String),
     Problem(String),
 }
 
@@ -183,7 +186,7 @@ impl fmt::Display for Failed {
             Self::Stopped => f.write_str("it was stopped"),
             Self::NoSmaller => f.write_str("it is already about as small as this would make it"),
             Self::NoProgram => f.write_str("ffmpeg.exe is not beside Echo or on this PC"),
-            Self::Problem(problem) => f.write_str(problem),
+            Self::File(problem) | Self::Problem(problem) => f.write_str(problem),
         }
     }
 }
@@ -787,10 +790,29 @@ pub(crate) fn run(
     }
     match ended {
         Some(Ok(status)) if status.success() => Ok(()),
-        Some(Ok(status)) => Err(Failed::Problem(reason(&errors, &status.to_string()))),
+        Some(Ok(status)) => Err(failure(&errors, &status.to_string())),
         Some(Err(e)) => Err(Failed::Problem(e.to_string())),
         None => Err(Failed::Problem("ffmpeg was lost track of".to_owned())),
     }
+}
+
+/// Whether ffmpeg failed over a file, which another encoder would not change, or for
+/// anything else it may have said: that is taken to be the encoder's.
+fn failure(errors: &str, ended: &str) -> Failed {
+    if errors
+        .lines()
+        .any(|line| line.trim_end().ends_with("No space left on device"))
+    {
+        return Failed::File("the drive is full".to_owned());
+    }
+    let reason = reason(errors, ended);
+    if errors
+        .lines()
+        .any(|line| line.starts_with("Error opening input file"))
+    {
+        return Failed::File(reason);
+    }
+    Failed::Problem(reason)
 }
 
 /// Why ffmpeg failed, from what it said: its last few lines, or how it ended if it said
@@ -954,6 +976,37 @@ pub(crate) fn carry_marks(clip: &Path, made: &Path, muted: Option<Muted>, compre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failure_over_a_file_is_the_same_with_every_encoder() {
+        let ended = "exit code: 1";
+        assert_eq!(
+            failure(
+                "[out#0/mp4 @ 01] Error muxing a packet: No space left on device\r\n\
+                 [out#0/mp4 @ 01] Error writing trailer\r\n",
+                ended
+            ),
+            Failed::File("the drive is full".to_owned())
+        );
+        assert!(matches!(
+            failure(
+                "[in#0 @ 01] Error opening input: Invalid data found when processing input\n\
+                 Error opening input file D:/Clips/Echo 1.mp4.\n\
+                 Error opening input files: Invalid data found when processing input\n",
+                ended
+            ),
+            Failed::File(_)
+        ));
+        // A card that has no such encoder, and anything not known.
+        for errors in [
+            "[hevc_nvenc @ 01] Cannot load nvcuda.dll\n\
+             Error while opening encoder - maybe incorrect parameters\n",
+            "[hevc_nvenc @ 01] OpenEncodeSessionEx failed: out of memory (10)\n",
+            "",
+        ] {
+            assert!(matches!(failure(errors, ended), Failed::Problem(_)));
+        }
+    }
 
     #[test]
     fn a_clip_is_compressed_the_way_it_already_is() {
