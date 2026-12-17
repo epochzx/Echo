@@ -1775,9 +1775,9 @@ mod tests {
     }
 
     /// The program other than this one that Windows' volume mixer shows loudest on
-    /// `speakers` this moment, by process id. Asked of the mixer: the program is never
-    /// opened.
-    unsafe fn playing(speakers: &IMMDevice) -> Option<u32> {
+    /// `speakers` this moment, of those `wanted`, by process id; `None` if all are quiet.
+    /// Asked of the mixer: the program is never opened.
+    unsafe fn playing(speakers: &IMMDevice, wanted: impl Fn(u32) -> bool) -> Option<u32> {
         use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
         use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2};
         unsafe {
@@ -1800,7 +1800,11 @@ mod tests {
                         .GetPeakValue()
                         .ok()?;
                     println!("mixer: process {process} at {peak:.4}");
-                    (process != 0 && process != std::process::id()).then_some((process, peak))
+                    (process != 0
+                        && process != std::process::id()
+                        && peak > QUIET
+                        && wanted(process))
+                    .then_some((process, peak))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(process, _)| process)
@@ -2434,7 +2438,7 @@ mod tests {
             let chosen = std::env::var("ECHO_TEST_PROCESS")
                 .ok()
                 .and_then(|process| process.parse().ok())
-                .or_else(|| playing(&speakers));
+                .or_else(|| playing(&speakers, |_| true));
             match chosen {
                 Some(process) => streams.push(measured(
                     format!("process {process} alone"),
@@ -2650,15 +2654,42 @@ mod tests {
 
     #[test]
     #[ignore = "records what the PC plays, not the microphone, for 14 s and keeps none of it; \
-                something other than Discord must be playing"]
+                something must be playing, and is taken for a second Discord: \
+                ECHO_TEST_PROCESS names it, or it is the loudest but Discord, or Discord"]
     fn the_programs_added_together_are_the_pcs_sound_without_the_discords() {
         enter_apartment();
         let devices: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
         let listed = foreground::listed();
-        // This test, which plays nothing, stands in for the Discords not running.
-        let mut discords = foreground::discords(&listed);
-        discords.push(std::process::id());
+        let running = foreground::discords(&listed);
+        // Not a recorder: the mixer shows one as loud as what it records.
+        let recorders: Vec<u32> = listed
+            .iter()
+            .filter(|(_, _, file)| file == "echo-recorder")
+            .map(|(id, _, _)| *id)
+            .collect();
+        let outside = Mixer::new()
+            .programs(&devices, &listed, &running)
+            .unwrap_or_default();
+        let stand_in = std::env::var("ECHO_TEST_PROCESS")
+            .ok()
+            .and_then(|process| process.parse().ok())
+            .or_else(|| unsafe {
+                let speakers = devices.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
+                playing(&speakers, |id| {
+                    outside.contains(&id) && !recorders.contains(&id)
+                })
+            })
+            .or(running.first().copied())
+            .expect("nothing is playing");
+        // This test, which plays nothing, is the first if no other Discord is running.
+        let first = running
+            .iter()
+            .copied()
+            .find(|id| *id != stand_in)
+            .unwrap_or(std::process::id());
+        let discords = vec![first, stand_in];
+        println!("discord {first}, and {stand_in} as a second");
         let one = Programs {
             discords: vec![discords[0]],
             others: None,
@@ -2670,12 +2701,16 @@ mod tests {
         let many = Programs { discords, others };
 
         let origin = clock::now();
-        // The whole of it by one stream, and the same moved to the programs and back.
+        // The PC and Discord by one stream each, the same two moved to several and back,
+        // and the second Discord's stand-in alone.
         let mut sources = [
-            Source::new("one stream", Tap::Pc, "", PC),
-            Source::new("moved", Tap::Pc, "", PC),
+            Source::new("pc", Tap::Pc, "", PC),
+            Source::new("discord", Tap::Discord, "", DISCORD),
+            Source::new("moved pc", Tap::Pc, "", PC),
+            Source::new("moved discord", Tap::Discord, "", DISCORD),
+            Source::new("stand-in", Tap::Process(stand_in), "", GAME),
         ];
-        let mut lefts = [Vec::new(), Vec::new()];
+        let mut lefts = [const { Vec::new() }; 5];
         let (mut position, mut slowest) = (0, Duration::ZERO);
         let (to, back, end) = (4 * RATE, 10 * RATE, 14 * RATE);
         let mut asked = 0;
@@ -2689,11 +2724,14 @@ mod tests {
             let stage = i32::from(at.now >= to) + i32::from(at.now >= back);
             if stage != asked {
                 asked = stage;
-                sources[1].recheck = Instant::now();
+                sources[2].recheck = Instant::now();
+                sources[3].recheck = Instant::now();
             }
             let began = Instant::now();
-            sources[0].poll(&devices, at, &one);
-            sources[1].poll(&devices, at, if stage == 1 { &many } else { &one });
+            for (n, source) in sources.iter_mut().enumerate() {
+                let moved = stage == 1 && (n == 2 || n == 3);
+                source.poll(&devices, at, if moved { &many } else { &one });
+            }
             slowest = slowest.max(began.elapsed());
             while sources.iter().all(|source| source.available() >= FRAME) {
                 for (source, left) in sources.iter_mut().zip(&mut lefts) {
@@ -2714,16 +2752,29 @@ mod tests {
             (part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32).sqrt()
         };
         let half = RATE as usize / 2;
+        let [pc, discord, moved_pc, moved_discord, alone] = &lefts;
         for n in 1..26 {
             let part = |left: &[f32]| left[n * half..(n + 1) * half + half / 2].to_vec();
-            let (a, b) = (part(&lefts[0]), part(&lefts[1]));
+            let both = |a: &[f32], b: &[f32]| -> Vec<f32> {
+                part(a).iter().zip(part(b)).map(|(a, b)| a + b).collect()
+            };
+            let (a, b) = (both(pc, discord), both(moved_pc, moved_discord));
             let (frames, alike) = lag(&a, &b, RATE as usize / 20);
+            let alone = part(alone);
+            let holds = |left: &[f32]| lag(&alone, &part(left), RATE as usize / 20).1;
             println!(
-                "{:>4.1} s: levels {:.5} and {:.5}, {:+.1} ms apart, alike {alike:.3}",
+                "{:>4.1} s: both levels {:.5} and moved {:.5}, {:+.1} ms apart, alike \
+                 {alike:.3}; the stand-in ({:.5}) is like the moved pc {:.3} ({:.5}), the \
+                 moved discord {:.3} ({:.5})",
                 n as f64 / 2.,
                 level(&a),
                 level(&b),
-                frames as f64 * 1000. / RATE as f64
+                frames as f64 * 1000. / RATE as f64,
+                level(&alone),
+                holds(moved_pc),
+                level(&part(moved_pc)),
+                holds(moved_discord),
+                level(&part(moved_discord)),
             );
         }
     }
