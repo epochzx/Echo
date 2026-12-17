@@ -2,7 +2,8 @@
 //! cursor included, and hands over each new frame as a GPU texture. Nothing runs inside the
 //! game being shown.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
@@ -29,6 +30,8 @@ pub enum Capture {
         session: GraphicsCaptureSession,
         pool: Direct3D11CaptureFramePool,
         token: i64,
+        /// Set once Windows says the display captured has gone.
+        closed: Arc<AtomicBool>,
     },
     Duplication(Duplication),
 }
@@ -36,6 +39,8 @@ pub enum Capture {
 /// A monitor or a window that can be captured, before capture starts.
 pub struct Source {
     item: GraphicsCaptureItem,
+    /// Whether it is a whole display. A window that closes is the game's to follow.
+    display: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -47,6 +52,7 @@ impl Source {
         let size = item.Size()?;
         Ok(Self {
             item,
+            display: true,
             width: size.Width as u32,
             height: size.Height as u32,
         })
@@ -60,6 +66,7 @@ impl Source {
         let size = item.Size()?;
         Ok(Self {
             item,
+            display: false,
             width: size.Width as u32,
             height: size.Height as u32,
         })
@@ -136,11 +143,25 @@ impl Capture {
             }
         }))?;
 
+        // A display that goes sends no more frames, which is also how a still screen looks.
+        let closed = Arc::new(AtomicBool::new(false));
+        if source.display {
+            let gone = Arc::clone(&closed);
+            let _ = source.item.Closed(&TypedEventHandler::<
+                GraphicsCaptureItem,
+                windows::core::IInspectable,
+            >::new(move |_, _| {
+                gone.store(true, Ordering::Release);
+                Ok(())
+            }));
+        }
+
         session.StartCapture()?;
         Ok(Self::Wgc {
             session,
             pool,
             token,
+            closed,
         })
     }
 
@@ -156,11 +177,11 @@ impl Capture {
         )?))
     }
 
-    /// True when the capture backend stopped on its own (for example, a display mode
-    /// change under Desktop Duplication).
+    /// True when the capture backend stopped on its own (for example, the display captured
+    /// has gone, or a display mode change under Desktop Duplication).
     pub fn ended(&self) -> bool {
         match self {
-            Self::Wgc { .. } => false,
+            Self::Wgc { closed, .. } => closed.load(Ordering::Acquire),
             Self::Duplication(duplication) => duplication.ended(),
         }
     }
@@ -181,11 +202,42 @@ impl Drop for Capture {
             session,
             pool,
             token,
+            ..
         } = self
         {
             let _ = pool.RemoveFrameArrived(*token);
             let _ = session.Close();
             let _ = pool.Close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    use echo_core::displays;
+
+    use super::*;
+    use crate::com::enter_apartment;
+
+    #[test]
+    #[ignore = "captures the main display for 2 s, keeping nothing"]
+    fn a_display_that_stays_is_not_taken_for_gone() {
+        enter_apartment();
+        let gpu = Gpu::new().unwrap();
+        let display = displays::current(0).unwrap();
+        let source = Source::monitor(HMONITOR(display.handle as _)).unwrap();
+        let frames = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&frames);
+        let capture = Capture::start(&gpu, &source, 0, move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!capture.ended());
+        assert_eq!(displays::current(0), Some(display));
+        assert!(frames.load(Ordering::Relaxed) > 0, "no frame came");
     }
 }

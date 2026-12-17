@@ -40,10 +40,11 @@ use std::time::{Duration, Instant};
 
 use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use echo_core::displays::{self, Shown};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library, claim, free_name};
 use echo_core::platform;
-use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
@@ -196,7 +197,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             last_look = Instant::now();
             // The note lists the open games too, so it is written again whenever they
             // change, whether or not what is recorded did.
-            if watch.look() {
+            if watch.look() || session.display_moved(&watch, &config) {
                 if let Err(e) = session.follow(&watch, &config, &library, None) {
                     eprintln!("cannot record: {e}");
                 }
@@ -483,6 +484,8 @@ struct Target {
     /// The one window recorded, and its size then. `None` for the whole display.
     window: Option<isize>,
     size: (i32, i32),
+    /// The display recorded whole, where there is no window.
+    display: Option<Shown>,
     /// The monitor the game's window is on, tracked only under Desktop Duplication so
     /// moving a game to another monitor follows it.
     monitor: Option<isize>,
@@ -498,7 +501,41 @@ fn recorded(game: Option<&Game>, target: ClipTarget) -> Option<&Game> {
     game.filter(|game| target != ClipTarget::Hybrid || game.window.is_some())
 }
 
+/// Whether what is recorded no longer fits the display there is `now`: the one recorded
+/// whole has gone or changed, or one is there again and nothing is recorded. One that has
+/// `refused` to start is left to the tries made for it.
+fn display_differs(running: Option<&Target>, refused: Option<&Target>, now: Option<Shown>) -> bool {
+    if now.is_some() && refused.is_some_and(|target| target.display == now) {
+        return false;
+    }
+    match running {
+        Some(target) => target.window.is_none() && target.display != now,
+        None => now.is_some(),
+    }
+}
+
 impl Target {
+    /// What to record now, with this game, or no game, being played: nothing where that
+    /// is a whole display and none is connected.
+    fn now(game: Option<&Game>, config: &Config) -> Option<Self> {
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        Self::wanted(game, target)?.on(displays::current(config.capture.monitor))
+    }
+
+    /// The same, of `display` where it is of a whole one.
+    fn on(self, display: Option<Shown>) -> Option<Self> {
+        if self.window.is_some() {
+            return Some(self);
+        }
+        display.map(|display| Self {
+            display: Some(display),
+            ..self
+        })
+    }
+
     /// What the settings say to record with this game, or no game, being played.
     fn wanted(game: Option<&Game>, target: ClipTarget) -> Option<Self> {
         let game = recorded(game, target);
@@ -509,6 +546,7 @@ impl Target {
                 title: game.map_or_else(|| games::DESKTOP.to_owned(), |game| game.title.clone()),
                 window: None,
                 size: (0, 0),
+                display: None,
                 monitor: None,
                 process: game.map(|game| game.process),
             });
@@ -523,6 +561,7 @@ impl Target {
             // A game whose window has gone is not recorded until it shows another.
             window: Some(window),
             size: game.size,
+            display: None,
             monitor,
             process: Some(game.process),
         })
@@ -536,6 +575,7 @@ impl Target {
     fn differs_in_kind_for(&self, other: &Self, config: &Config, process_loopback: bool) -> bool {
         self.window != other.window
             || self.size != other.size
+            || self.display != other.display
             || self.monitor != other.monitor
             || (process_loopback
                 && match config.audio.pc {
@@ -738,6 +778,33 @@ impl Session {
         true
     }
 
+    /// Whether the display recorded whole, or to be, is another than it was, for `follow`
+    /// to go over to: one switched off leaves the recording on its last picture for good.
+    /// With no display connected nothing is recorded until one is. Asked once a look.
+    fn display_moved(&self, watch: &Watch, config: &Config) -> bool {
+        let target = effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        );
+        if Target::wanted(watch.game(), target).is_none_or(|wanted| wanted.window.is_some()) {
+            return false;
+        }
+        let now = displays::current(config.capture.monitor);
+        let running = self.running.as_ref().map(|(_, target)| target);
+        let moved = display_differs(running, self.refused.as_ref(), now);
+        if moved {
+            println!(
+                "{}",
+                match (running, now) {
+                    (_, None) => "the display has gone: nothing is recorded until one is back",
+                    (None, _) => "a display is there to record",
+                    _ => "the display to record changed",
+                }
+            );
+        }
+        moved
+    }
+
     /// Starts the recording over when its picture has stopped coming (`Recorder::stalled`:
     /// a graphics driver that reset, an encoder that failed), as a window that changes
     /// size does: the replay buffer starts empty and a session's file ends and begins
@@ -772,13 +839,11 @@ impl Session {
         if !self.mending {
             return changed;
         }
-        // Nothing wanted any longer (the game closed): nothing to start again.
-        let target = effective_target(
-            config.capture.target,
-            platform::supports_borderless_capture(),
-        );
-        if Target::wanted(watch.game(), target).is_none() {
+        // Nothing to record any longer (the game closed, the display went): nothing to
+        // start again, and nothing refused once there is.
+        if Target::now(watch.game(), config).is_none() {
             self.mending = false;
+            self.refused = None;
             return changed;
         }
         if !display_changed && !self.restarts.allow(Instant::now()) {
@@ -801,11 +866,7 @@ impl Session {
         fallback: Option<&Config>,
     ) -> windows::core::Result<bool> {
         let anew = fallback.is_some();
-        let target = effective_target(
-            config.capture.target,
-            platform::supports_borderless_capture(),
-        );
-        let Some(wanted) = Target::wanted(watch.game(), target) else {
+        let Some(wanted) = Target::now(watch.game(), config) else {
             return Ok(self.stop());
         };
         if let Some((recorder, now)) = &mut self.running
@@ -819,7 +880,8 @@ impl Session {
             *now = wanted;
             return Ok(renamed);
         }
-        replace_unless_refused(
+        let whole_display = wanted.window.is_none();
+        let aimed = replace_unless_refused(
             &mut self.running,
             &mut self.refused,
             wanted,
@@ -836,7 +898,13 @@ impl Session {
                 }
                 Ok(recorder)
             },
-        )
+        );
+        // A display just switched on may not be ready to be recorded: it is tried again as
+        // a recording whose picture stopped is.
+        if aimed.is_err() && whole_display && self.running.is_none() {
+            self.mending = true;
+        }
+        aimed
     }
 
     /// Stops the recording. True if there was one.
@@ -1030,8 +1098,15 @@ unsafe extern "system" fn on_console_signal(kind: u32) -> BOOL {
     true.into()
 }
 
-/// Starts recording `target` as the settings say.
+/// Starts recording `target` as the settings say. A display that has gone since is not
+/// recorded, nor another in its place.
 fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
+    if target.display.is_some() && target.display != displays::current(config.capture.monitor) {
+        return Err(windows::core::Error::new(
+            E_FAIL,
+            "the display to record has gone",
+        ));
+    }
     Recorder::start(
         &config.capture,
         &config.audio,
@@ -1446,6 +1521,55 @@ mod tests {
         assert!(alone.differs_in_kind_for(&window, &config, false));
     }
 
+    #[test]
+    fn a_display_recorded_whole_is_followed_as_it_goes_and_comes_back() {
+        let shown = |handle| {
+            Some(Shown {
+                handle,
+                width: 2560,
+                height: 1440,
+            })
+        };
+        let whole = |display| {
+            Target::wanted(None, ClipTarget::Hybrid)
+                .unwrap()
+                .on(display)
+        };
+        let (first, second) = (whole(shown(1)).unwrap(), whole(shown(2)).unwrap());
+        let config = Config::default();
+
+        // Still there: the recording runs on.
+        assert!(!display_differs(Some(&first), None, shown(1)));
+        // Switched off with another on, that one is recorded, and the first again once it
+        // is the one the settings mean.
+        assert!(display_differs(Some(&first), None, shown(2)));
+        assert!(first.differs_in_kind_for(&second, &config, true));
+        assert!(display_differs(Some(&second), None, shown(1)));
+        // With none on there is nothing to record, and nothing to do until one is back.
+        assert!(display_differs(Some(&first), None, None));
+        assert_eq!(whole(None), None);
+        assert!(!display_differs(None, None, None));
+        assert!(display_differs(None, None, shown(1)));
+        // At another resolution it is another picture.
+        let smaller = Some(Shown {
+            handle: 1,
+            width: 1920,
+            height: 1080,
+        });
+        assert!(display_differs(Some(&first), None, smaller));
+        // One that would not start is not asked for on every look, and one that replaces
+        // it is.
+        assert!(!display_differs(None, Some(&first), shown(1)));
+        assert!(!display_differs(Some(&second), Some(&first), shown(1)));
+        assert!(display_differs(None, Some(&first), shown(2)));
+
+        // A game's window is recorded wherever the displays are.
+        let game = Game::for_test(7, "Wardogs", Some(99));
+        let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
+        assert!(!display_differs(Some(&window), None, shown(1)));
+        assert_eq!(window.clone().on(None), Some(window));
+    }
+
     /// A window that will not be recorded is asked for once, not on every look: each try
     /// stops the recording in its place and empties its buffer.
     #[test]
@@ -1458,6 +1582,7 @@ mod tests {
             title: "A Game".to_owned(),
             window: Some(7),
             size: (1920, 1080),
+            display: None,
             monitor: None,
             process: Some(4242),
         };

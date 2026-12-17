@@ -158,16 +158,29 @@ fn monitors() -> Vec<Monitor> {
     found
 }
 
+/// What Windows calls the stand-in it has for a display while there is none.
+const NO_DISPLAY: &str = "WinDisc";
+
 /// Every connected display, in the order Windows' display settings number them.
 pub fn connected() -> Vec<Display> {
+    let mut list = unnamed();
+    number_as_windows_does(&mut list, monitors());
+    list
+}
+
+/// Every connected display as Windows lists them, without the names and numbers its
+/// settings show.
+fn unnamed() -> Vec<Display> {
     unsafe extern "system" fn found(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<Display>) };
         let mut about = MONITORINFOEXW::default();
         about.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if unsafe { GetMonitorInfoW(monitor, (&raw mut about).cast()) }.as_bool() {
+        let known = unsafe { GetMonitorInfoW(monitor, (&raw mut about).cast()) }.as_bool();
+        let device = text(&about.szDevice);
+        if known && !device.eq_ignore_ascii_case(NO_DISPLAY) {
             let place = about.monitorInfo.rcMonitor;
             list.push(Display {
-                number: number_in(&text(&about.szDevice)).unwrap_or(list.len() as u32 + 1),
+                number: number_in(&device).unwrap_or(list.len() as u32 + 1),
                 shown: 0,
                 name: String::new(),
                 primary: about.monitorInfo.dwFlags & PRIMARY != 0,
@@ -181,8 +194,26 @@ pub fn connected() -> Vec<Display> {
 
     let mut list = Vec::<Display>::new();
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(found), LPARAM(&raw mut list as isize)) };
-    number_as_windows_does(&mut list, monitors());
     list
+}
+
+/// A display as it is now. One that is switched off and on again, or changes resolution,
+/// is another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    pub handle: isize,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The display the `[capture] monitor` setting means now, or nothing while no display is
+/// connected, as when every monitor is switched off. Cheap enough to ask every second.
+pub fn current(monitor: u32) -> Option<Shown> {
+    chosen(&unnamed(), monitor).map(|display| Shown {
+        handle: display.handle,
+        width: display.width,
+        height: display.height,
+    })
 }
 
 /// The display the `[capture] monitor` setting means: the one with that number, or the
@@ -319,6 +350,17 @@ mod tests {
     #[test]
     fn this_pcs_primary_display_says_how_many_lines_it_shows() {
         assert!(primary_lines().is_some_and(|lines| lines >= 360));
+    }
+
+    #[test]
+    fn the_display_recorded_is_the_one_the_settings_offer() {
+        let displays = connected();
+        for number in 0..=3 {
+            assert_eq!(
+                current(number).map(|shown| shown.handle),
+                chosen(&displays, number).map(|display| display.handle)
+            );
+        }
     }
 
     #[test]
