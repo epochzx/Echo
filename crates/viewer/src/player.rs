@@ -983,6 +983,9 @@ impl Player {
         if self.seek_in_flight() {
             self.wanted = Some(seconds);
         } else {
+            // One wanted before this, while a seek that was waited out was in flight, is
+            // wanted no more.
+            self.wanted = None;
             // Short of the very end, which would count as playing the clip out.
             video.seek(seconds.min((self.length - UNMOVED).max(0.)));
             self.seeking = Some(Instant::now());
