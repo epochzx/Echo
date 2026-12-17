@@ -170,6 +170,24 @@ impl Status {
         (text.len() <= STATUS_SIZE - STATUS_HEADER).then_some(text)
     }
 
+    /// As [`Status::encode`], of a note too long to fit: without the game's pictures, then
+    /// without the clips being saved, then without the games that are open, for as much of
+    /// it as fits. What is recorded is said for as long as anything can be.
+    pub fn encode_shortened(&self) -> Option<Vec<u8>> {
+        let mut short = self.clone();
+        short.logo.clear();
+        short.art.clear();
+        if let Some(text) = short.encode() {
+            return Some(text);
+        }
+        short.saving.clear();
+        if let Some(text) = short.encode() {
+            return Some(text);
+        }
+        short.games.clear();
+        short.encode()
+    }
+
     pub fn decode(text: &[u8]) -> Option<Self> {
         toml::from_str(std::str::from_utf8(text).ok()?).ok()
     }
@@ -314,6 +332,40 @@ mod tests {
             saving: Vec::new(),
         };
         assert_eq!(status.encode(), None);
+        // Nor any part of it, when what is recorded is itself too long to say.
+        assert_eq!(status.encode_shortened(), None);
+
+        // Shortened by as little as will do: here its pictures, then the clips too.
+        let status = Status {
+            app: "Battlefield 6".to_owned(),
+            art: "x".repeat(STATUS_SIZE),
+            saving: vec![Saving {
+                id: 1,
+                game: "Battlefield 6".to_owned(),
+                length: 30_000,
+                file: String::new(),
+            }],
+            games: vec![OpenGame {
+                process: 7,
+                title: "Battlefield 6".to_owned(),
+            }],
+            ..status
+        };
+        let short = |status: &Status| Status::decode(&status.encode_shortened().unwrap()).unwrap();
+        let without_pictures = Status {
+            art: String::new(),
+            ..status.clone()
+        };
+        assert_eq!(short(&status), without_pictures);
+        let mut longer = status;
+        longer.saving[0].file = "x".repeat(STATUS_SIZE);
+        assert_eq!(
+            short(&longer),
+            Status {
+                saving: Vec::new(),
+                ..without_pictures
+            }
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! `record` and `stop` set the events, the viewer sets them too, and the hotkeys set the
 //! clip and record events, so there is one path for every trigger.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use echo_core::control::{CLIP, RECORD, STOP};
 use echo_core::control::{
@@ -138,9 +138,25 @@ impl Control {
     }
 
     /// Replaces the status anyone can read. The counter at the front is odd while the text
-    /// is being changed, so a reader that catches it mid-write knows to look again.
+    /// is being changed, so a reader that catches it mid-write knows to look again. One too
+    /// long for its memory is shortened, which is said once.
     pub fn publish(&self, status: &Status) {
-        let Some(text) = status.encode() else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let text = status.encode().or_else(|| {
+            let short = status.encode_shortened();
+            if !SAID.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "what the viewer is told is too long, and {}",
+                    if short.is_some() {
+                        "was shortened"
+                    } else {
+                        "could not be shortened enough: it goes on showing what it was told before"
+                    }
+                );
+            }
+            short
+        });
+        let Some(text) = text else {
             return;
         };
         unsafe {
