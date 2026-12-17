@@ -701,7 +701,14 @@ impl Settings {
     /// Writes the settings to the file if they differ from it, and has a running recorder
     /// read them. A file that could not be read is never written over.
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.unreadable.is_some() || self.draft == self.saved {
+        if self.unreadable.is_some() {
+            return;
+        }
+        // Put back to what the file says: there is no change left that was not saved.
+        if self.draft == self.saved {
+            if self.problem.take().is_some() {
+                cx.notify();
+            }
             return;
         }
         match self.draft.save(&self.path) {
