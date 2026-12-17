@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use echo_core::config::{Buffer, ClipTarget, Codec, Config, Height, Hotkeys, PcAudio};
 use echo_core::displays::{self, Display};
@@ -39,6 +39,8 @@ const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, Cli
 const STORAGE_LIMITS: [u32; 6] = [50, 100, 250, 500, 1000, 2000];
 /// The most digits a custom limit is typed with: up to 999,999 GB.
 const LIMIT_DIGITS: usize = 6;
+/// How long after a first look finds no H.265 the second is taken, which H.264 is saved on.
+const CODEC_WAIT: Duration = Duration::from_secs(30);
 /// Megabits per second: the slider's ends and the steps between them.
 const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
@@ -455,20 +457,31 @@ impl Settings {
 
     /// Asks the graphics card's driver and Windows whether this PC can record and play
     /// H.265, off the window's thread. A PC that cannot has H.264 picked for it: the
-    /// recorder falls back to H.264 anyway, and the settings then say what it records.
+    /// recorder falls back to H.264 anyway, and the settings then say what it records. It
+    /// is shown at once, and saved only once a second look, a while later, has said the
+    /// same: a driver being restarted or replaced has no encoder either, for a moment.
     fn read_codecs(&mut self, cx: &mut Context<Self>) {
+        let look = || {
+            H265::from_capabilities(
+                encoders::can_make(Codec::H265),
+                encoders::can_decode(Codec::H265),
+            )
+        };
         self._codecs = cx.spawn(async move |this, cx| {
-            let h265 = cx
-                .background_spawn(async {
-                    H265::from_capabilities(
-                        encoders::can_make(Codec::H265),
-                        encoders::can_decode(Codec::H265),
-                    )
-                })
-                .await;
+            let first = cx.background_spawn(async move { look() }).await;
+            let unsure = this.update(cx, |this, cx| {
+                this.h265 = first;
+                cx.notify();
+                codec_supported(this.draft.capture.codec, first) != this.draft.capture.codec
+            });
+            if !unsure.unwrap_or(false) {
+                return;
+            }
+            cx.background_executor().timer(CODEC_WAIT).await;
+            let second = cx.background_spawn(async move { look() }).await;
             let _ = this.update(cx, |this, cx| {
-                this.h265 = h265;
-                let codec = codec_supported(this.draft.capture.codec, h265);
+                this.h265 = second;
+                let codec = codec_supported(this.draft.capture.codec, second);
                 if codec != this.draft.capture.codec {
                     this.change(cx, |draft| draft.capture.codec = codec);
                 }
@@ -1521,7 +1534,7 @@ impl Settings {
     }
 
     fn codec_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.draft.capture.codec;
+        let current = codec_supported(self.draft.capture.codec, self.h265);
         let about = about_codec(self.h265);
         row(
             "Codec",

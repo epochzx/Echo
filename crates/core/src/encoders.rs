@@ -3,7 +3,9 @@
 //! decoded), and the settings grey out a codec this PC cannot record and play.
 
 use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, MF_VERSION, MFCreateAttributes, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown,
     MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
@@ -133,6 +135,16 @@ pub fn can_decode(codec: Codec) -> bool {
     }
 }
 
+/// Whether the first card Windows lists is only its own software one, which stands in for
+/// the real card while that card's driver is away.
+fn stands_in() -> Result<bool> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let flags = factory.EnumAdapters1(0)?.GetDesc1()?.Flags;
+        Ok(flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    }
+}
+
 /// Whether the recorder's card can make the codec. Yes where that cannot be told, so a
 /// codec is never taken away on a guess.
 pub fn can_make(codec: Codec) -> bool {
@@ -140,9 +152,10 @@ pub fn can_make(codec: Codec) -> bool {
         // The calling thread may have no COM yet (a background thread) or its own kind
         // already (a window's thread, which is refused here and needs nothing).
         let entered = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let found = default_adapter()
-            .and_then(|adapter| hardware(codec, adapter))
-            .map_or(true, |encoders| !encoders.is_empty());
+        let found = stands_in().unwrap_or(true)
+            || default_adapter()
+                .and_then(|adapter| hardware(codec, adapter))
+                .map_or(true, |encoders| !encoders.is_empty());
         if entered.is_ok() {
             CoUninitialize();
         }
