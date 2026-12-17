@@ -1372,8 +1372,14 @@ impl Player {
             ClipAction::Favourite => {
                 let root = self.library.root();
                 let on = !favourites::is(root, &self.clip.path);
-                favourites::set(root, &self.clip.path, on, cx);
-                cx.emit(Event::Favourited);
+                match favourites::set(root, &self.clip.path, on, cx) {
+                    Ok(()) => cx.emit(Event::Favourited),
+                    Err(e) => {
+                        self.problem =
+                            Some(format!("Your favourites could not be read: {e}").into());
+                        cx.notify();
+                    }
+                }
             }
             ClipAction::ShowInFolder => self.show_in_folder(cx),
             ClipAction::Delete => self.delete(window, cx),
@@ -1416,7 +1422,8 @@ impl Player {
                     // that is gone. Told after the change: leaving is the last thing the
                     // window hears from here.
                     Ok(()) => {
-                        favourites::set(this.library.root(), &clip, false, cx);
+                        // The clip is gone either way.
+                        let _ = favourites::set(this.library.root(), &clip, false, cx);
                         cx.emit(Event::Changed(clip));
                         cx.emit(Event::Closed);
                     }

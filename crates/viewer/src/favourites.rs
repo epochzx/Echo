@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use echo_core::config::Config;
 use gpui::{App, AppContext};
@@ -64,9 +65,21 @@ fn key(root: &Path, clip: &Path) -> String {
         .to_lowercase()
 }
 
+/// The favourites as far as they are known.
+enum Known {
+    /// Not asked for yet.
+    Unread,
+    /// The file was there and could not be read, when it was last tried, and why.
+    Unreadable(Instant, String),
+    Read(Favourites),
+}
+
+/// How long after a failed read the file is tried again.
+const READ_AGAIN: Duration = Duration::from_secs(1);
+
 thread_local! {
-    /// The favourites, once read. Only the window's thread asks.
-    static NOW: RefCell<Option<Favourites>> = const { RefCell::new(None) };
+    /// Only the window's thread asks.
+    static NOW: RefCell<Known> = const { RefCell::new(Known::Unread) };
 }
 
 /// The order the list was changed in, so that a write overtaken by a later one is dropped.
@@ -80,22 +93,49 @@ fn file() -> PathBuf {
     Config::folder().join("favourites.txt")
 }
 
-fn with<R>(f: impl FnOnce(&mut Favourites) -> R) -> R {
-    NOW.with_borrow_mut(|now| f(now.get_or_insert_with(|| read(&file()))))
+impl Known {
+    /// The favourites, read from `file` if they have not been. Why not, if they cannot be:
+    /// they are not none then, and nothing is to be written over the file.
+    fn favourites(&mut self, file: &Path) -> Result<&mut Favourites, String> {
+        let due = match self {
+            Self::Unread => true,
+            Self::Unreadable(tried, _) => tried.elapsed() >= READ_AGAIN,
+            Self::Read(_) => false,
+        };
+        if due {
+            *self = match read(file) {
+                Ok(favourites) => Self::Read(favourites),
+                Err(e) => {
+                    eprintln!("the favourites could not be read: {e}");
+                    Self::Unreadable(Instant::now(), e.to_string())
+                }
+            };
+        }
+        match self {
+            Self::Read(favourites) => Ok(favourites),
+            Self::Unreadable(_, why) => Err(why.clone()),
+            Self::Unread => unreachable!("they were just read"),
+        }
+    }
 }
 
 /// Whether the clip at `clip`, in the library whose clip folder is `root`, is a favourite.
 pub fn is(root: &Path, clip: &Path) -> bool {
-    with(|favourites| favourites.has(root, clip))
+    NOW.with_borrow_mut(|now| {
+        now.favourites(&file())
+            .is_ok_and(|favourites| favourites.has(root, clip))
+    })
 }
 
 /// Marks the clip a favourite, or takes the mark away, and writes the list down off the
-/// window's thread.
-pub fn set(root: &Path, clip: &Path, on: bool, cx: &App) {
-    let Some(text) =
-        with(|favourites| favourites.set(root, clip, on).then(|| favourites.written()))
-    else {
-        return;
+/// window's thread. Why not, if the list there is cannot be read: it is left as it is.
+pub fn set(root: &Path, clip: &Path, on: bool, cx: &App) -> Result<(), String> {
+    let changed = NOW.with_borrow_mut(|now| {
+        now.favourites(&file())
+            .map(|favourites| favourites.set(root, clip, on).then(|| favourites.written()))
+    })?;
+    let Some(text) = changed else {
+        return Ok(());
     };
     let change = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
     cx.background_spawn(async move {
@@ -109,13 +149,17 @@ pub fn set(root: &Path, clip: &Path, on: bool, cx: &App) {
         *written = change;
     })
     .detach();
+    Ok(())
 }
 
-/// What `file` says the favourites are: none if it is not there.
-fn read(file: &Path) -> Favourites {
-    fs::read_to_string(file)
-        .map(|text| Favourites::parse(&text))
-        .unwrap_or_default()
+/// What `file` says the favourites are: none if it is not there. A line that is not text
+/// names no clip, and takes none of the others with it.
+fn read(file: &Path) -> io::Result<Favourites> {
+    match fs::read(file) {
+        Ok(text) => Ok(Favourites::parse(&String::from_utf8_lossy(&text))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Favourites::default()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Writes the list's `text` into `file`, making its folder if need be. Written beside it
@@ -191,12 +235,42 @@ mod tests {
         let file = folder.join("favourites.txt");
         let _ = fs::remove_dir_all(&folder);
         // No file yet: no favourites.
-        assert_eq!(read(&file), Favourites::default());
+        assert_eq!(read(&file).unwrap(), Favourites::default());
         let root = Path::new(r"D:\Echo");
         let mut favourites = Favourites::default();
         favourites.set(root, Path::new(r"D:\Echo\Clips\A\1.mp4"), true);
         keep(&favourites.written(), &file).unwrap();
-        assert_eq!(read(&file), favourites);
+        assert_eq!(read(&file).unwrap(), favourites);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder =
+            std::env::temp_dir().join(format!("echo-favourites-held-{}", std::process::id()));
+        let file = folder.join("favourites.txt");
+        let (root, clip) = (Path::new(r"D:\Echo"), Path::new(r"D:\Echo\Clips\A\1.mp4"));
+        let mut kept = Favourites::default();
+        kept.set(root, clip, true);
+        keep(&kept.written(), &file).unwrap();
+
+        // Held by another program, shared with none.
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut known = Known::Unread;
+        assert!(known.favourites(&file).is_err());
+        drop(held);
+        // Not tried again at every ask, but read once it is.
+        assert!(known.favourites(&file).is_err());
+        let Known::Unreadable(tried, _) = &mut known else {
+            panic!("the list was read");
+        };
+        *tried -= READ_AGAIN;
+        assert_eq!(known.favourites(&file), Ok(&mut kept));
         fs::remove_dir_all(&folder).unwrap();
     }
 }

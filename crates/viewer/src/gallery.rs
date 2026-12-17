@@ -624,7 +624,9 @@ impl Gallery {
 
     /// Makes a clip a favourite, or no longer one, from its star or its menu.
     fn set_favourite(&mut self, clip: &Path, on: bool, cx: &mut Context<Self>) {
-        favourites::set(self.library.root(), clip, on, cx);
+        if let Err(e) = favourites::set(self.library.root(), clip, on, cx) {
+            self.problem = Some(format!("Your favourites could not be read: {e}").into());
+        }
         self.favourites_changed(cx);
     }
 
@@ -1616,7 +1618,8 @@ impl Gallery {
                             .update(cx, |cache, cx| cache.forget(&picture, cx));
                         this.pictures.remove(&clip);
                         this.about.remove(&clip);
-                        favourites::set(this.library.root(), &clip, false, cx);
+                        // The clip is gone either way.
+                        let _ = favourites::set(this.library.root(), &clip, false, cx);
                         this.problem = None;
                         this.refresh(cx);
                     }
@@ -1666,7 +1669,7 @@ impl Gallery {
                         this.pictures.remove(clip);
                         this.about.remove(clip);
                         this.selected.remove(clip);
-                        favourites::set(this.library.root(), clip, false, cx);
+                        let _ = favourites::set(this.library.root(), clip, false, cx);
                     }
                 }
                 this.problem = done
