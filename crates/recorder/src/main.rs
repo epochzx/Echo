@@ -43,7 +43,7 @@ use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
 use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
 use echo_core::displays::{self, Shown};
 use echo_core::games;
-use echo_core::library::{ClipTime, Library, claim, free_name};
+use echo_core::library::{ClipTime, Library, Tidied, claim, free_name};
 use echo_core::platform;
 use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
@@ -76,6 +76,9 @@ const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// How often the recorder looks at which app is in front.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// How long nothing must have written to an unfinished file for it to have been left behind.
+const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
 
 /// The stop event, for the console handler, which Windows calls on a thread of its own.
 static STOP: AtomicIsize = AtomicIsize::new(0);
@@ -146,6 +149,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     room::keep(&library, &config.storage);
     // What a recorder that was killed may have left of a buffer on the drive.
     spill::sweep(&config.library_dir);
+    tidy(&library);
     let [clip_key, record_key] = hotkeys(&config);
     keys::listen(&[(clip_key, control.clip), (record_key, control.record)])?;
     STOP.store(control.stop.0 as isize, Ordering::Release);
@@ -417,6 +421,30 @@ fn make_folders(library: &Library) {
             "the folders in {} were not made: {e}",
             library.root().display()
         );
+    }
+}
+
+/// Names or deletes the files among the clips that a recorder or a viewer ended part of the
+/// way left there (`Library::tidy`). On a thread of its own: a large library on a slow
+/// drive must not hold the first recording up.
+fn tidy(library: &Library) {
+    let library = library.clone();
+    let work = move || {
+        for done in library.tidy(LEFT_BEHIND) {
+            match done {
+                Tidied::Named(path) => {
+                    println!("kept {}, which had been left unnamed", path.display());
+                }
+                Tidied::Removed(path, size) => println!(
+                    "deleted {} ({} MB), which was left unfinished",
+                    path.display(),
+                    size / 1_000_000
+                ),
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("tidy".into()).spawn(work) {
+        eprintln!("unfinished files were not looked for: {e}");
     }
 }
 

@@ -173,7 +173,8 @@ fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
 ///
 /// The file is written under a temporary name and renamed when complete, so a half-written
 /// clip never appears in the library, nor one without its marks. The name is never taken
-/// from a file already there (`library::complete`): gives the one it got.
+/// from a file already there (`library::complete`): gives the one it got. A clip that
+/// cannot be given one stays under its temporary name, whole.
 pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Result<PathBuf> {
     let partial = unfinished(path);
 
@@ -226,7 +227,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Re
         eprintln!("what the clip's sound tracks hold was not written into it: {e}");
     }
     complete(path).map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
+        eprintln!("the clip is whole, and is kept as {}", partial.display());
         windows::core::Error::from(e)
     })
 }

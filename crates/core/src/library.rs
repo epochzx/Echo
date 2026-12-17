@@ -6,9 +6,15 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::config::Config;
+use crate::mp4;
+
+/// How many more times a finished file another program has open is tried for its name, and
+/// how far apart.
+const NAME_TRIES: u32 = 20;
+const NAME_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
@@ -281,20 +287,143 @@ pub fn claim(clip: &Path) -> io::Result<PathBuf> {
 
 /// Gives the finished file written as `unfinished(clip)` its name, never over a file
 /// already there: one that is (put there by something else since the name was claimed)
-/// sends it to the next free name instead. Gives the name it got.
+/// sends it to the next free name instead. Gives the name it got. A file another program
+/// has open for a moment, as a virus scanner has one just written, is waited for. Where it
+/// cannot be given a name it is left as it is: it is whole, and no longer needs its writer.
 pub fn complete(clip: &Path) -> io::Result<PathBuf> {
     let partial = unfinished(clip);
     for name in names_for(clip) {
         if name != clip && unfinished(&name).exists() {
             continue;
         }
-        match move_without_replacing(&partial, &name) {
+        let mut moved = move_without_replacing(&partial, &name);
+        for _ in 0..NAME_TRIES {
+            if !moved.as_ref().is_err_and(in_use) {
+                break;
+            }
+            std::thread::sleep(NAME_WAIT);
+            moved = move_without_replacing(&partial, &name);
+        }
+        match moved {
             Ok(()) => return Ok(name),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
     unreachable!("some number is free")
+}
+
+/// Whether `error` says another program has the file open in a way that stops this.
+/// Windows refuses some of these as access denied.
+fn in_use(error: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    // The code is bare from the standard library, and the low half of one from `windows`.
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code & 0xFFFF,
+            ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION
+        )
+    })
+}
+
+/// What [`Library::tidy`] did with a file that was left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tidied {
+    /// It was whole, and has its name now.
+    Named(PathBuf),
+    /// It was no use to any player, and is gone. How many bytes it took.
+    Removed(PathBuf, u64),
+}
+
+/// What a file a program left behind when it was ended part of the way was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Left {
+    /// The clip or recording that goes here, or an edit of it, written by a program that
+    /// was ended before it gave the file its name.
+    Unfinished(PathBuf),
+    /// The clip that goes here as it was recorded, on its way back from the Recycle Bin.
+    Original(PathBuf),
+    /// A step on the way to another file, of no use by itself.
+    Step,
+}
+
+/// What the file of this name was for, if it is one of those this app leaves.
+fn left(path: &Path) -> Option<Left> {
+    let name = path.file_name()?.to_str()?;
+    if let Some(clip) = name.strip_suffix(".restoring") {
+        return clip
+            .ends_with(".mp4")
+            .then(|| Left::Original(path.with_file_name(clip)));
+    }
+    let of = name.strip_suffix(".partial")?;
+    if of.ends_with(".mp4") {
+        return Some(Left::Unfinished(path.with_file_name(of)));
+    }
+    let numbered = |of: &str| {
+        of.rsplit_once('.')
+            .is_some_and(|(_, number)| number.parse::<u64>().is_ok())
+    };
+    (of.ends_with(".mp4.cut") || of.strip_suffix(".sound").is_some_and(numbered))
+        .then_some(Left::Step)
+}
+
+/// Whether nothing has the file open, and nothing has written to it for `idle`.
+fn abandoned(file: &Path, idle: Duration) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Opened sharing nothing, which Windows refuses while any other has it open.
+    let Ok(file) = fs::File::options().read(true).share_mode(0).open(file) else {
+        return false;
+    };
+    file.metadata()
+        .and_then(|file| file.modified())
+        .is_ok_and(|written| written.elapsed().is_ok_and(|since| since >= idle))
+}
+
+impl Library {
+    /// Deals with the files that programs ended part of the way left among the clips: one
+    /// that is whole is given its name, never over another, and one no player could open
+    /// is deleted. Only those nothing has open and nothing has written to for `idle`: the
+    /// viewer may be writing one now. One that cannot be read is left alone, and so is a
+    /// clip's original while the clip is there (`Restore original` takes it up).
+    pub fn tidy(&self, idle: Duration) -> Vec<Tidied> {
+        let mut tidied = Vec::new();
+        for game in self.kinds().iter().flat_map(|kind| entries(kind)) {
+            if !game.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            for file in entries(&game.path()) {
+                let path = file.path();
+                let Some(left) = left(&path) else {
+                    continue;
+                };
+                if !abandoned(&path, idle) {
+                    continue;
+                }
+                let size = file.metadata().map_or(0, |file| file.len());
+                let done = match left {
+                    Left::Original(clip) => move_without_replacing(&path, &clip)
+                        .ok()
+                        .map(|()| Tidied::Named(clip)),
+                    Left::Unfinished(clip) => match mp4::finished(&path) {
+                        Ok(true) => complete(&clip).ok().map(Tidied::Named),
+                        Ok(false) => remove(path, size),
+                        Err(_) => None,
+                    },
+                    Left::Step => remove(path, size),
+                };
+                tidied.extend(done);
+            }
+        }
+        tidied
+    }
+}
+
+fn remove(path: PathBuf, size: u64) -> Option<Tidied> {
+    fs::remove_file(&path)
+        .is_ok()
+        .then_some(Tidied::Removed(path, size))
 }
 
 /// Renames `from` to `to`, failing with `AlreadyExists` where `to` is there:
@@ -449,6 +578,121 @@ mod tests {
         assert_eq!(fs::read(&late).unwrap(), b"there first");
         assert_eq!(fs::read(folder.join("Late (3).mp4")).unwrap(), b"late");
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_finished_file_waits_for_a_program_that_has_it_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("echo-in-use-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let clip = claim(&folder.join("Alpha.mp4")).unwrap();
+        fs::write(unfinished(&clip), b"whole").unwrap();
+        // Open for reading by a program that lets nothing move it.
+        let hold = || {
+            fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(unfinished(&clip))
+                .unwrap()
+        };
+        let held = hold();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(NAME_WAIT * 3);
+            drop(held);
+        });
+        assert_eq!(complete(&clip).unwrap(), clip);
+        letting_go.join().unwrap();
+        assert_eq!(fs::read(&clip).unwrap(), b"whole");
+
+        // Never let go of, it keeps the name it was written under.
+        fs::rename(&clip, unfinished(&clip)).unwrap();
+        let held = hold();
+        assert!(complete(&clip).is_err());
+        drop(held);
+        assert_eq!(fs::read(unfinished(&clip)).unwrap(), b"whole");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_the_files_this_app_leaves_are_known_by_name() {
+        let folder = Path::new(r"D:\Echo\Clips\Alpha");
+        let of = |name: &str| left(&folder.join(name));
+        let clip = folder.join("Alpha v1.2.mp4");
+        assert_eq!(
+            of("Alpha v1.2.mp4.partial"),
+            Some(Left::Unfinished(clip.clone()))
+        );
+        assert_eq!(of("Alpha v1.2.mp4.restoring"), Some(Left::Original(clip)));
+        assert_eq!(of("Alpha v1.2.mp4.cut.partial"), Some(Left::Step));
+        assert_eq!(of("Alpha v1.2.14.sound.partial"), Some(Left::Step));
+        for other in [
+            "Alpha v1.2.mp4",
+            "Alpha.partial",
+            "Alpha.mkv.partial",
+            "Alpha.sound.partial",
+            "Alpha.restoring",
+        ] {
+            assert_eq!(of(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn what_an_ended_program_left_is_named_if_whole_and_deleted_if_not() {
+        let root = std::env::temp_dir().join(format!("echo-tidy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let library = Library::new(&root);
+        let (clips, recordings) = (library.clips_dir("Alpha"), library.recordings_dir("Alpha"));
+        fs::create_dir_all(&clips).unwrap();
+        fs::create_dir_all(&recordings).unwrap();
+        let whole = [&b"\0\0\0\x08ftyp"[..], b"\0\0\0\x08moov"].concat();
+        let cut_off = b"\0\0\0\x08ftyp\x7f\0\0\0mdatframes".to_vec();
+        let hour = Duration::from_secs(3600);
+        let put = |path: PathBuf, holds: &[u8], old: bool| {
+            fs::write(&path, holds).unwrap();
+            let age = if old { hour * 2 } else { Duration::ZERO };
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+            path
+        };
+        let saved = clips.join("saved.mp4");
+        put(unfinished(&saved), &whole, true);
+        let taken = put(clips.join("taken.mp4"), b"there first", true);
+        put(unfinished(&taken), &whole, true);
+        let killed = put(unfinished(&recordings.join("killed.mp4")), &cut_off, true);
+        let claimed = put(unfinished(&recordings.join("claimed.mp4")), b"", true);
+        let step = put(clips.join("a.mp4.cut.partial"), &whole, true);
+        let original = clips.join("original.mp4");
+        put(clips.join("original.mp4.restoring"), b"recorded", true);
+        // Left alone: one written to lately, one open, and an original whose clip is there.
+        let writing = put(unfinished(&clips.join("writing.mp4")), &cut_off, false);
+        let open = put(unfinished(&clips.join("open.mp4")), &cut_off, true);
+        let reading = fs::File::open(&open).unwrap();
+        let waiting = put(clips.join("taken.mp4.restoring"), b"recorded", true);
+
+        let mut tidied = library.tidy(hour);
+        drop(reading);
+        let mut expected = vec![
+            Tidied::Named(saved.clone()),
+            Tidied::Named(clips.join("taken (2).mp4")),
+            Tidied::Named(original.clone()),
+            Tidied::Removed(killed.clone(), cut_off.len() as u64),
+            Tidied::Removed(claimed.clone(), 0),
+            Tidied::Removed(step.clone(), whole.len() as u64),
+        ];
+        let by_name = |done: &Tidied| format!("{done:?}");
+        tidied.sort_by_key(by_name);
+        expected.sort_by_key(by_name);
+        assert_eq!(tidied, expected);
+        assert_eq!(fs::read(&saved).unwrap(), whole);
+        assert_eq!(fs::read(&taken).unwrap(), b"there first");
+        assert_eq!(fs::read(&original).unwrap(), b"recorded");
+        assert!(!killed.exists() && !claimed.exists() && !step.exists());
+        assert!(writing.exists() && open.exists() && waiting.exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

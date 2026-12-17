@@ -210,6 +210,24 @@ pub fn duration(path: &Path) -> Option<Duration> {
     about(path).duration
 }
 
+/// Whether the file at `path` is an MP4 written to its end: a player finds its frames by
+/// its `moov` box, which a writer adds last. An error if the file could not be read to
+/// tell.
+pub fn finished(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    finished_in(&mut file, length)
+}
+
+fn finished_in(file: &mut (impl Read + Seek), length: u64) -> io::Result<bool> {
+    let mut indexed = false;
+    each_box(file, length, |kind, _, _| {
+        indexed |= kind == b"moov";
+        Ok(())
+    })?;
+    Ok(indexed)
+}
+
 /// Marks the clip at `path` as cut down from a longer one. The mark is a box of our own
 /// added to the end of the file, so nothing in the file moves. Marking twice adds one.
 pub fn mark_trimmed(path: &Path) -> io::Result<()> {
@@ -775,6 +793,23 @@ mod tests {
         assert_eq!(read(file.clone()), Some(Duration::from_secs(1)));
         let length = file.len() as u64;
         assert!(!each_box(&mut Cursor::new(file), length, |_, _, _| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn a_file_is_finished_once_it_says_where_its_frames_are() {
+        let finished = |file: Vec<u8>| {
+            let length = file.len() as u64;
+            finished_in(&mut Cursor::new(file), length).unwrap()
+        };
+        assert!(finished(clip()));
+        assert!(!finished(Vec::new()));
+        // Cut off among its frames, whose box says it is longer than the file.
+        assert!(!finished(clip()[..200].to_vec()));
+        // Every frame written, and what finds them not.
+        let mut frames = boxed(b"ftyp", b"isom");
+        frames.extend(boxed(b"mdat", &[7; 300]));
+        assert!(!finished(frames));
+        assert!(finished_in(&mut Cursor::new(vec![0; 4]), 400).is_err());
     }
 
     #[test]

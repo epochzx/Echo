@@ -186,16 +186,42 @@ pub fn remember(clip: &Path, kept: Option<Binned>, size: u64, partial: &Path) {
 /// Puts the clip at `clip` back as it was recorded, from the Recycle Bin, and the clip
 /// as it is in the bin in its place, so nothing is lost. Nothing must hold the clip open.
 /// If the original cannot be put back, the clip stays as it is and the bin as it was.
+///
+/// An original a restore that was cut short had already taken out of the bin is beside the
+/// clip, and is what is put back: it is in no bin to be found.
 pub fn restore(clip: &Path) -> Result<(), trim::Problem> {
+    let aside = aside(clip);
+    if aside.is_file() {
+        trim::recycle_when_let_go(clip)
+            .map_err(|e| format!("the clip could not be put in the Recycle Bin: {e}"))?;
+        return name_again(&aside, clip);
+    }
     let original = of(clip).ok_or("its original is not in the Recycle Bin.")?;
     put_back(clip, &original)
+}
+
+/// Where a clip's original is between leaving the bin and being given the clip's name.
+fn aside(clip: &Path) -> PathBuf {
+    clip.with_extension("mp4.restoring")
+}
+
+/// Gives the original at `aside` the name of `clip`, which has gone to the bin.
+fn name_again(aside: &Path, clip: &Path) -> Result<(), trim::Problem> {
+    fs::rename(aside, clip).map_err(|e| {
+        format!(
+            "the clip is in the Recycle Bin, and its original is at {} but could not be \
+             given its name: {e}",
+            aside.display()
+        )
+        .into()
+    })
 }
 
 /// Puts the item `original` back at `clip`, sending what is there to the bin.
 fn put_back(clip: &Path, original: &Binned) -> Result<(), trim::Problem> {
     // Out of the bin first, beside the clip under a name no clip has, so that nothing is
     // in the bin's way and nothing waits on the clip's name.
-    let aside = clip.with_extension("mp4.restoring");
+    let aside = aside(clip);
     if aside.exists() {
         return Err(format!("{} is in the way", aside.display()).into());
     }
@@ -212,13 +238,7 @@ fn put_back(clip: &Path, original: &Binned) -> Result<(), trim::Problem> {
         }
         .into());
     }
-    fs::rename(&aside, clip).map_err(|e| {
-        format!(
-            "the clip is in the Recycle Bin, and its original is at {} but could not be \
-             given its name: {e}",
-            aside.display()
-        )
-    })?;
+    name_again(&aside, clip)?;
     // The item is out of the bin: its record goes, as Explorer's Restore does.
     if let Err(e) = fs::remove_file(&original.record) {
         eprintln!("the Recycle Bin's record of the original stays: {e}");
@@ -288,6 +308,22 @@ mod tests {
         said.deleted += 1;
         assert_eq!(named(from, &said), None);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Leaves one item in the Recycle Bin (`echo-cut-short-test.mp4`).
+    #[test]
+    #[ignore = "puts a file in the Recycle Bin"]
+    fn a_restore_cut_short_is_taken_up_by_the_next() {
+        let clip = std::env::temp_dir().join("echo-cut-short-test.mp4");
+        fs::write(&clip, "a test file from Echo: cut").unwrap();
+        fs::write(aside(&clip), "a test file from Echo: recorded").unwrap();
+        restore(&clip).unwrap();
+        assert_eq!(
+            fs::read_to_string(&clip).unwrap(),
+            "a test file from Echo: recorded"
+        );
+        assert!(!aside(&clip).exists());
+        fs::remove_file(&clip).unwrap();
     }
 
     /// Puts clips in the Recycle Bin and brings the first back, leaving two items there

@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use echo_core::library::{complete, unfinished};
+use echo_core::library::{complete, drive, unfinished};
 use echo_core::mp4::{self, Bookmark};
 use echo_core::tracks;
 use echo_core::writer::{add_copied, mp4_writer};
@@ -44,6 +44,14 @@ const WAITING_MOST: usize = 1500;
 /// How far a sound track may fall behind the picture before the file is told the track has
 /// a gap there. Sound trails the picture by a fifth of a second at most while it runs.
 const STARVED: i64 = 2 * SECOND;
+
+/// A file ends by itself once its drive has less than this free, in bytes. What lets a
+/// player find the frames is written last and needs room of its own: a file that filled
+/// the drive could not be finished, and would be lost whole.
+const LEAST_FREE: u64 = 256 << 20;
+
+/// How much of the recording goes by between two looks at the room left on the drive.
+const LOOK_EVERY: i64 = SECOND;
 
 type Sample = Frame<Bytes>;
 
@@ -91,6 +99,19 @@ impl SessionFile {
         frame_time: i64,
         from: Option<i64>,
     ) -> Self {
+        Self::start_leaving(LEAST_FREE, path, picture, sound, held, frame_time, from)
+    }
+
+    /// As [`Self::start`], ending by itself with less than `least_free` bytes on the drive.
+    fn start_leaving(
+        least_free: u64,
+        path: &Path,
+        picture: impl Fn() -> Result<IMFMediaType> + Send + 'static,
+        sound: Vec<Agile<IMFMediaType>>,
+        held: Vec<u8>,
+        frame_time: i64,
+        from: Option<i64>,
+    ) -> Self {
         let (to, messages) = mpsc::channel();
         let (collected, told) = mpsc::channel();
         let into = path.to_owned();
@@ -105,6 +126,8 @@ impl SessionFile {
                     held,
                     frame_time,
                     from,
+                    least_free,
+                    looked: None,
                     open: None,
                     waiting: VecDeque::new(),
                     bookmarks: Vec::new(),
@@ -179,6 +202,10 @@ struct Writer {
     frame_time: i64,
     /// The time the file may not start before, where it is held off.
     from: Option<i64>,
+    /// The file ends by itself with less than this free on its drive.
+    least_free: u64,
+    /// The picture the room on the drive was last looked at.
+    looked: Option<i64>,
     /// The file, once its first picture has come.
     open: Option<Open>,
     /// Sound that came before the first picture.
@@ -219,8 +246,13 @@ impl Writer {
         loop {
             match from.recv() {
                 Ok(Message::Frame(stream, frame)) => {
+                    let time = frame.time;
                     if let Err(e) = self.frame(stream, frame) {
-                        failed = Some(e);
+                        failed = Some(e.to_string());
+                        break;
+                    }
+                    if stream == PICTURE && self.drive_is_full(time) {
+                        failed = Some("its drive is almost full".to_owned());
                         break;
                     }
                 }
@@ -262,12 +294,21 @@ impl Writer {
                 let _ = std::fs::remove_file(&partial);
                 println!("nothing was recorded to {}", path.display());
             }
-            Err(e) => {
-                // Without its last part the file is frames no player can find.
-                let _ = std::fs::remove_file(&partial);
-                eprintln!("recording not saved to {}: {e}", path.display());
-            }
+            Err(e) => eprintln!("recording not saved to {}: {e}", path.display()),
         }
+    }
+
+    /// Whether the drive has too little room left for the file to go on, looked at every
+    /// [`LOOK_EVERY`] of the picture, which is now at `time`. Not where Windows cannot say.
+    fn drive_is_full(&mut self, time: i64) -> bool {
+        if self.open.is_none() || self.looked.is_some_and(|at| time - at < LOOK_EVERY) {
+            return false;
+        }
+        self.looked = Some(time);
+        self.path
+            .parent()
+            .and_then(drive)
+            .is_some_and(|drive| drive.free < self.least_free)
     }
 
     /// Takes the sound that belongs before the picture's end and is still on its way.
@@ -377,18 +418,22 @@ impl Writer {
     }
 
     /// Writes what is left and closes the file. `None` if there never was a picture, and
-    /// so no file.
+    /// so no file. A file that cannot be closed is deleted: without its last part it is
+    /// frames no player can find. One that only its name cannot be given is left as it is.
     fn finish(mut self) -> std::result::Result<Option<Finished>, Box<dyn Error>> {
         let Some(mut open) = self.open.take() else {
             return Ok(None);
         };
-        // The last frame of each stream lasts as long as any other: nothing follows it.
+        // The last frame of each stream lasts as long as any other: nothing follows it. One
+        // that cannot be written is one frame, and everything before it can still be kept.
         for stream in 0..open.held.len() {
-            if let Some(last) = open.held[stream].take() {
-                open.write(stream, &last, self.lasts(stream))?;
+            if let Some(last) = open.held[stream].take()
+                && let Err(e) = open.write(stream, &last, self.lasts(stream))
+            {
+                eprintln!("the last frame of stream {stream} was not written: {e}");
             }
         }
-        unsafe { open.writer.Finalize()? };
+        let closed = unsafe { open.writer.Finalize() };
         let Open {
             writer,
             start,
@@ -399,6 +444,10 @@ impl Writer {
         drop(writer);
 
         let partial = self.partial();
+        if let Err(e) = closed {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e.into());
+        }
         // The file is whole and plays either way, so neither failure here is a failed save.
         tracks::settle(&partial);
         let length = reach[PICTURE] - start;
@@ -421,7 +470,8 @@ impl Writer {
         }
         Ok(Some(Finished {
             // Never over a file already there, which a clip of the same second may be.
-            path: complete(&self.path)?,
+            path: complete(&self.path)
+                .map_err(|e| format!("it is whole, and is kept as {}: {e}", partial.display()))?,
             length,
             bookmarks: bookmarks.len(),
         }))
@@ -696,6 +746,45 @@ mod tests {
         let third = folder.join("Alpha 2026-12-13 20-00-00 (3).mp4");
         let length = mp4::about(&third).duration.unwrap().as_secs_f64();
         assert!((length * SECOND as f64 / FRAME_TIME as f64 - 200.).abs() < 2.);
+        assert!(!unfinished(&name).exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Every drive is too full for a file that asks for more room than any has: it ends at
+    /// its first look, on its own, and what was written is whole under its own name.
+    #[test]
+    fn a_recording_that_runs_out_of_room_ends_and_is_kept() {
+        let folder = scratch(&format!("echo-full-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let name = echo_core::library::claim(&folder.join("Alpha.mp4")).unwrap();
+        let _alone = one_at_a_time();
+        start_media_foundation();
+        let kind = || Aac::new(192_000).unwrap().stream().unwrap();
+        let picture = Agile(kind());
+        let file = SessionFile::start_leaving(
+            u64::MAX,
+            &name,
+            move || Ok(Agile::clone(&picture).0),
+            vec![Agile(kind())],
+            Vec::new(),
+            FRAME_TIME,
+            None,
+        );
+        let mut taps: Vec<_> = (0..2).map(|stream| file.tap(stream)).collect();
+        for number in 0..200 {
+            let small = frame(number, 300);
+            taps[1](&small);
+            taps[PICTURE](&small);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !file.gave_out() {
+            assert!(Instant::now() < deadline, "it never ended by itself");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(file);
+        finish();
+        assert!(mp4::finished(&name).unwrap());
+        assert!(mp4::about(&name).duration.unwrap() > Duration::ZERO);
         assert!(!unfinished(&name).exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
