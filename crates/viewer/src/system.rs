@@ -48,6 +48,13 @@ pub fn start_with_windows(on: bool) -> io::Result<()> {
     turn(&WINDOWS, on.then(|| command(&viewer)).as_deref())
 }
 
+/// Has Windows start this viewer as the user signs in, as this copy is installed. An entry
+/// already there stays as it is, whichever copy it starts and switched off or not.
+pub fn start_with_windows_unless_set() -> io::Result<()> {
+    let viewer = std::env::current_exe()?;
+    turn_on_unless_set(&WINDOWS, &command(&viewer))
+}
+
 /// Takes Windows' entry away if it starts this viewer, as this copy is uninstalled. One
 /// that starts a copy somewhere else is that copy's, and stays.
 pub fn forget_this_viewer() -> io::Result<()> {
@@ -109,6 +116,15 @@ fn turn(list: &List, command: Option<&str>) -> io::Result<()> {
             (letters.len() * 2) as u32,
         )
     })
+}
+
+/// Writes the entry only where there is none. Windows' note is left alone with an entry
+/// there, so one switched off stays off.
+fn turn_on_unless_set(list: &List, command: &str) -> io::Result<()> {
+    if text(list.run, list.name).is_some() {
+        return Ok(());
+    }
+    turn(list, Some(command))
 }
 
 /// Windows notes an entry switched off as a few bytes under its name, the first of them
@@ -260,6 +276,18 @@ mod tests {
         assert_eq!(text(&run, "Echo test"), None);
         assert!(!switched_off(&list));
         assert!(!is_on(&list, &ours));
+
+        // Installed: on where there is no entry. One there stays as it is, switched off
+        // or another viewer's.
+        turn_on_unless_set(&list, &ours).unwrap();
+        assert!(is_on(&list, &ours));
+        note(3);
+        turn_on_unless_set(&list, &ours).unwrap();
+        assert!(starts(&list, &ours) && switched_off(&list));
+        turn(&list, Some(&theirs)).unwrap();
+        turn_on_unless_set(&list, &ours).unwrap();
+        assert_eq!(text(&run, "Echo test").as_deref(), Some(theirs.as_str()));
+        turn(&list, None).unwrap();
 
         unsafe {
             let scratch = HSTRING::from(scratch.as_str());

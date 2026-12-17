@@ -63,6 +63,10 @@ pub fn take_part() {
     VelopackApp::build()
         // Never on its own at a start: the viewer can be opened with a game open.
         .set_auto_apply_on_startup(false)
+        // As the installer puts this copy in place, never at an update.
+        .on_after_install_fast_callback(|_| {
+            let _ = system::start_with_windows_unless_set();
+        })
         .on_before_uninstall_fast_callback(|_| {
             // The recorder runs from the folder about to go, and Windows would go on
             // starting a viewer that is not there. ⚠️ The recorder stopped is whichever
