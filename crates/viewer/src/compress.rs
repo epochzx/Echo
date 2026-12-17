@@ -619,9 +619,9 @@ fn arguments_with(
     );
     say(&mut all, &encoder(kind, with));
     if with == Encoder::Nvidia {
-        // ⚠️ With no ceiling named it keeps to one of its own, about 20 Mbit/s on a 1440p
-        // clip, and the busy seconds of a clip come out crushed whatever the level. A
-        // ceiling far above the clip's own level has the file say a higher level.
+        // ⚠️ With no ceiling named it keeps to one of its own, too low for a clip's busy
+        // seconds, which come out crushed whatever the level. A ceiling far above the
+        // clip's own level has the file say a higher level.
         // AMD's and Intel's are not named one: it would take them off a fixed quality.
         let most = format!("{ceiling}k");
         say(&mut all, &["-maxrate", &most, "-bufsize", &most]);
@@ -715,9 +715,8 @@ fn level_word(with: Encoder) -> &'static str {
     }
 }
 
-/// The level each quality is for each encoder: lower keeps more. On NVIDIA's H.265 each
-/// step is about two thirds the size of the one before. The H.264 ones are the H.265
-/// ones, or x264's usual equals of them. AMD's and Intel's are NVIDIA's, on scales that
+/// The level each quality is for each encoder: lower keeps more. The H.264 ones are the
+/// H.265 ones, or x264's usual equals of them. AMD's and Intel's are NVIDIA's, on scales that
 /// run the same way.
 fn level(kind: Picture, with: Encoder, quality: Quality) -> &'static str {
     match (with, kind, quality) {

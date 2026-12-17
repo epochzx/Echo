@@ -130,8 +130,7 @@ impl Video {
                 attributes.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window.0 as u64)?;
                 let factory: IMFMediaEngineClassFactory =
                     CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                // In its real-time mode a change of sound track holds play up a few
-                // hundredths of a second; without it, an eighth of a second and more.
+                // In its real-time mode a change of sound track holds play up far less.
                 let engine =
                     factory.CreateInstance(MF_MEDIA_ENGINE_REAL_TIME_MODE.0 as u32, &attributes)?;
                 // Before the clip is given, so not one sample of it is heard.

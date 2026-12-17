@@ -2,7 +2,7 @@
 
 logo.png is the grey play triangle trimmed to its edges, on nothing. It is centred on a
 clear square with a thin margin and made at each size straight from the full picture.
-Run from this folder with `py icon.py` (Pillow), then remake icon.res (docs/viewer.md).
+Run from this folder with `py icon.py` (Pillow), then remake icon.res.
 """
 
 import io
