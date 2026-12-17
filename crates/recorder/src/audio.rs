@@ -85,8 +85,9 @@ const POLL: Duration = Duration::from_millis(20);
 const DEVICE_BUFFER: i64 = SECOND / 2;
 /// How often a missing device is tried again, and a working one checked against the default.
 const RECHECK: Duration = Duration::from_secs(2);
-/// How long one of several programs heard together is left alone after Windows would not
-/// give its stream, or the stream gave out. Asking can take Windows seconds.
+/// How long a program is left alone after Windows would not give its stream, or the stream
+/// of one of several heard together gave out. Asking can take Windows seconds, on the
+/// thread every sound is laid down by.
 const REFUSED: Duration = Duration::from_secs(10);
 /// The sound kept reaches this much further back than the video's, which starts on a
 /// keyframe up to a keyframe interval before the clip length.
@@ -1041,8 +1042,18 @@ struct Source {
     parts: Vec<Part>,
     /// When to next try the device, or check it is still the one to record.
     recheck: Instant,
+    /// The stream of one program, or of everything but it, that Windows would not give.
+    refused: Option<Refused>,
     /// The last thing said about this source, so it is said once.
     said: String,
+}
+
+/// A stream Windows would not give, and is not asked for again for a while.
+struct Refused {
+    /// As [`process_stream`] names it.
+    stream: String,
+    why: windows::core::Error,
+    until: Instant,
 }
 
 /// One of several programs heard as one source.
@@ -1131,6 +1142,7 @@ impl Source {
             open: None,
             parts: Vec::new(),
             recheck: Instant::now(),
+            refused: None,
             said: String::new(),
         }
     }
@@ -1205,8 +1217,14 @@ impl Source {
     /// that is nothing.
     fn poll(&mut self, devices: &IMMDeviceEnumerator, at: Moment, programs: &Programs) {
         if Instant::now() >= self.recheck {
-            self.recheck = Instant::now() + RECHECK;
+            let next = Instant::now() + RECHECK;
+            self.recheck = next;
             self.follow_device(devices, at, programs);
+            // Counted from the end of it, unless it asked to be looked at again sooner: it
+            // can take Windows longer than the wait to answer.
+            if self.recheck == next {
+                self.recheck = Instant::now() + RECHECK;
+            }
         }
         if let Err(e) = self.read(at.origin) {
             self.open = None;
@@ -1336,7 +1354,8 @@ impl Source {
 
     /// Opens Windows' stream of what `process` and the processes it started play
     /// (`include`), or of everything but them, unless it is open already. Says `what` it
-    /// records once it is.
+    /// records once it is. One Windows would not give is asked for again only after
+    /// [`REFUSED`]; until then the answer is the one it gave.
     fn follow_process(
         &mut self,
         process: u32,
@@ -1344,16 +1363,34 @@ impl Source {
         what: &str,
         at: Moment,
     ) -> Result<()> {
+        let stream = process_stream(process, include);
         if self
             .open
             .as_ref()
-            .is_some_and(|open| open.stream.id == process_stream(process, include))
+            .is_some_and(|open| open.stream.id == stream)
         {
             return Ok(());
         }
+        if let Some(refused) = &self.refused
+            && refused.stream == stream
+            && Instant::now() < refused.until
+        {
+            return Err(refused.why.clone());
+        }
         // The stream recorded until now is kept until the new one is open, so one that
         // will not open leaves no gap.
-        let open = unsafe { open_process(process, include) }?;
+        let open = match unsafe { open_process(process, include) } {
+            Ok(open) => open,
+            Err(why) => {
+                self.refused = Some(Refused {
+                    stream,
+                    why: why.clone(),
+                    until: Instant::now() + REFUSED,
+                });
+                return Err(why);
+            }
+        };
+        self.refused = None;
         self.finish_parts(at.origin);
         self.open = Some(Heard::new(open));
         self.timeline.resync();
@@ -1547,12 +1584,24 @@ unsafe fn start(client: IAudioClient, loopback: bool, id: String) -> Result<Open
 /// of what everything but them plays, in the same format as a device's. Windows does the
 /// singling out, in its own audio engine: the process is named by id and never opened.
 unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
-    /// Told when Windows has the stream ready.
+    /// Told when Windows has the stream ready. Windows holds on to it until then, however
+    /// long that takes, so what it was asked with is kept here: the wait for it may be
+    /// over first.
     #[implement(IActivateAudioInterfaceCompletionHandler)]
-    struct Ready(Mutex<Sender<()>>);
+    struct Ready {
+        tell: Mutex<Sender<()>>,
+        _asked: Asked,
+    }
+    struct Asked {
+        _wanted: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
+        _block: Box<Block>,
+    }
+    // Only ever read once made, and the pointer in the block is to what is beside it.
+    unsafe impl Send for Asked {}
+    unsafe impl Sync for Asked {}
     impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
         fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> Result<()> {
-            let _ = self.0.lock().unwrap().send(());
+            let _ = self.tell.lock().unwrap().send(());
             Ok(())
         }
     }
@@ -1568,7 +1617,7 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
     const BLOCK: u16 = 65; // VT_BLOB
 
     unsafe {
-        let wanted = AUDIOCLIENT_ACTIVATION_PARAMS {
+        let wanted = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -1580,19 +1629,27 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
                     },
                 },
             },
-        };
-        let block = Block {
+        });
+        let block = Box::new(Block {
             kind: BLOCK,
             reserved: [0; 3],
             bytes: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-            data: (&raw const wanted).cast(),
-        };
+            data: (&raw const *wanted).cast(),
+        });
+        let asked_with: *const Block = &raw const *block;
         let (ready, readied) = mpsc::channel();
-        let handler: IActivateAudioInterfaceCompletionHandler = Ready(Mutex::new(ready)).into();
+        let handler: IActivateAudioInterfaceCompletionHandler = Ready {
+            tell: Mutex::new(ready),
+            _asked: Asked {
+                _wanted: wanted,
+                _block: block,
+            },
+        }
+        .into();
         let asked = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some((&raw const block).cast()),
+            Some(asked_with.cast()),
             &handler,
         )?;
         if readied.recv_timeout(Duration::from_secs(3)).is_err() {
@@ -2581,6 +2638,27 @@ mod tests {
         timeline.push(None, &vec![value; frames * CHANNELS]);
         part.timeline = Some(timeline);
         part
+    }
+
+    #[test]
+    fn a_program_windows_would_not_give_is_left_alone_for_a_while() {
+        let mut source = Source::new("discord", Tap::Discord, "", DISCORD);
+        let at = Moment {
+            origin: 0,
+            now: 0,
+            position: 0,
+        };
+        // No process has this id, and this is Windows' answer to no one else.
+        let process = u32::MAX;
+        let why = windows::core::Error::new(E_FAIL, "asked before");
+        source.refused = Some(Refused {
+            stream: process_stream(process, true),
+            why: why.clone(),
+            until: Instant::now() + REFUSED,
+        });
+        let again = source.follow_process(process, true, "it", at);
+        assert_eq!(again.unwrap_err().message(), why.message());
+        assert!(source.open.is_none());
     }
 
     #[test]
