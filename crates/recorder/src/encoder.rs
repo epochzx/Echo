@@ -474,9 +474,8 @@ unsafe fn video_type(format: &GUID, settings: &EncoderSettings) -> Result<IMFMed
 /// leaves that encoder's default in place and is reported, not fatal.
 ///
 /// ⚠️ An encoder may also say yes and change nothing. NVIDIA's takes the bitrate here, but
-/// rate control and low latency only before its output type is set: it runs at a constant
-/// bitrate with low latency off. Low latency that took would make each frame cost it over
-/// twice as much.
+/// low latency only before its output type is set, so it stays off; rate control reads
+/// back unchanged too.
 unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
     let Some(api) = api else {
         eprintln!("encoder: no codec settings interface, using its defaults");
