@@ -535,14 +535,18 @@ impl Config {
     }
 
     /// Writes the settings file, creating its folder. The file is replaced in one step, so
-    /// a reader never sees half of it.
+    /// a reader never sees half of it, and only once the new one's contents are on the
+    /// drive: losing power then leaves the old file or the new, never an empty one.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string(self).map_err(io::Error::other)?;
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
         let unfinished = path.with_extension("toml.new");
-        fs::write(&unfinished, text)?;
+        let mut file = fs::File::create(&unfinished)?;
+        io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&unfinished, path)
     }
 }
