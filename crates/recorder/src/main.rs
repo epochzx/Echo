@@ -1642,6 +1642,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a signed-in, unlocked desktop session"]
     fn whether_the_pc_is_locked_is_read() {
         // The tests run with someone signed in and the PC unlocked.
         assert_eq!(lock_state(), Some(false));
