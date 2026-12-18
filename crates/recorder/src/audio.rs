@@ -592,17 +592,15 @@ impl Tracks {
         self.between_pinned(&[], start, end, patience)
     }
 
-    /// What of the sound a clip asked for now will want, held from now on. A buffer that
-    /// keeps sound on the drive goes on letting go of the oldest while the clips before
-    /// this one are saved, which for long ones takes a while. Nothing with none on the
-    /// drive: the clips before a short one take a moment.
+    /// What of the sound a clip asked for now will want, held from now on. The buffer goes
+    /// on letting go of the oldest while the clip waits to be written: behind the clips
+    /// before it, and while its file is made, which on a drive that has to spin up takes
+    /// seconds. Memory reaches back only `SLACK` further than a clip, so a clip that took
+    /// its sound when written would lose its start.
     pub fn pin(&self) -> Vec<Frame<Held>> {
-        let Some(older) = &self.older else {
-            return Vec::new();
-        };
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
-        let mut all = older.held();
+        let mut all = self.older.as_ref().map_or_else(Vec::new, Spill::held);
         all.extend((0..history.positions.len()).map(|index| in_memory(history.bytes(index))));
         all
     }
@@ -1999,6 +1997,36 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_written_late_from_memory_still_has_the_start_of_its_sound() {
+        crate::com::start_media_foundation();
+        // 10 s is 469 blocks, all in memory.
+        let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
+        let (mut noise, mut position) = (Noise(7), 0);
+        feed(&tracks, &mut noise, &mut position, 469);
+        let pinned = tracks.pin();
+        assert_eq!(pinned.len(), 469);
+
+        // Written once memory has let go of its start, as one whose file waited on a
+        // drive spinning up would be, and ending after it was asked for.
+        feed(&tracks, &mut noise, &mut position, 300);
+        assert!(
+            kept(&tracks)[0] > 10 * FRAME as i64,
+            "memory has let go of it"
+        );
+        let clip = tracks.between_pinned(
+            &pinned,
+            time_of(10 * FRAME as i64),
+            time_of(600 * FRAME as i64),
+            Duration::ZERO,
+        );
+        assert_eq!(clip.len(), 3);
+        for track in &clip {
+            let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
+            assert_eq!(made, times(10..600));
+        }
+    }
+
+    #[test]
     fn a_long_clip_is_made_of_the_drive_and_memory_alike() {
         crate::com::start_media_foundation();
         let library = std::env::temp_dir().join(format!("echo-long-sound-{}", std::process::id()));
@@ -2251,11 +2279,17 @@ mod tests {
         feed(&tracks, &mut noise, &mut position, 2 * blocks);
         let (kept, kept_set) = (private(), working_set());
 
-        // A clip of the last half minute and a second more, as the key would save.
+        // A clip of the last half minute and a second more, as the key would save: its
+        // sound pinned on the key's thread, under the sound thread's lock, then made.
         let end = time_of(position);
         let began = Instant::now();
-        let clip = tracks.between(end - 31 * SECOND, end, Duration::ZERO);
+        let pinned = tracks.pin();
+        let pinning = began.elapsed();
+        let pinned_mb = (private() - kept).max(0.0);
+        let began = Instant::now();
+        let clip = tracks.between_pinned(&pinned, end - 31 * SECOND, end, Duration::ZERO);
         let took = began.elapsed();
+        drop(pinned);
         let frames: usize = clip.iter().map(|track| track.frames.len()).sum();
         let bytes: usize = clip
             .iter()
@@ -2283,6 +2317,7 @@ mod tests {
             kept - start,
             kept_set - start_set
         );
+        println!("pinning a clip's sound took {pinning:?} and {pinned_mb:.1} MB private");
         println!(
             "a clip's {} tracks took {took:?} to make: {frames} frames, {:.1} MB; {:.1} MB \
              private at the most while they were made, {:.1} MB once it was let go",

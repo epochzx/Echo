@@ -358,8 +358,9 @@ impl Recorder {
 
     /// Takes what the replay buffer holds right now. Cheap: the frames are shared with the
     /// buffer, not copied, and those on the drive stay there until the file is written,
-    /// so the slow part can happen elsewhere. The sound is collected when the clip is
-    /// written, once it has caught up with the picture.
+    /// so the slow part can happen elsewhere. The sound kept so far is held now, as the
+    /// picture is (`Tracks::pin`); what comes after it is added when the clip is written,
+    /// once it has caught up with the picture.
     pub fn clip(&self) -> Result<Clip> {
         let sound = self.audio.as_ref().map(Audio::tracks);
         Ok(Clip {
