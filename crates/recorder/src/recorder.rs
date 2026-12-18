@@ -20,7 +20,7 @@ use windows::Win32::Media::MediaFoundation::IMFMediaType;
 use windows::core::Result;
 
 use crate::aac::FRAME_TIME;
-use crate::audio::{Audio, Tracks};
+use crate::audio::{Audio, Pinned, Tracks};
 use crate::buffer::{Frame, MEMORY, ReplayBuffer};
 use crate::capture::{Capture, Source};
 use crate::clip::{Frames, Stream, write_mp4};
@@ -367,7 +367,9 @@ impl Recorder {
             frames: self.buffer.lock().unwrap().snapshot(),
             stream: Agile(self.encoder.output_type()?),
             last_duration: self.interval,
-            pinned: sound.as_ref().map_or_else(Vec::new, |tracks| tracks.pin()),
+            pinned: sound
+                .as_ref()
+                .map_or_else(Pinned::default, |tracks| tracks.pin()),
             sound,
         })
     }
@@ -488,9 +490,8 @@ pub struct Clip {
     stream: Agile<IMFMediaType>,
     last_duration: i64,
     sound: Option<Arc<Tracks>>,
-    /// The sound held for it when it was asked for, where the buffer keeps sound on the
-    /// drive (`Tracks::pin`).
-    pinned: Vec<Frame<Held>>,
+    /// The sound held for it when it was asked for (`Tracks::pin`).
+    pinned: Pinned,
 }
 
 pub struct Written {

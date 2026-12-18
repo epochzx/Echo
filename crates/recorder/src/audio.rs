@@ -275,6 +275,18 @@ struct Stretch {
 }
 
 impl Stretch {
+    /// Its blocks `blocks`, counted from its first, copied.
+    fn part(&self, blocks: std::ops::Range<usize>) -> Self {
+        Self {
+            positions: self.positions[blocks.clone()].to_vec(),
+            sound: self
+                .sound
+                .iter()
+                .map(|sound| sound[blocks.start * BLOCK..blocks.end * BLOCK].to_vec())
+                .collect(),
+        }
+    }
+
     /// Reads `blocks` of `sources` sources, as [`History::bytes`] lays them out, from
     /// wherever each is kept.
     fn read(blocks: &[Frame<Held>], sources: usize) -> std::io::Result<Self> {
@@ -589,20 +601,26 @@ impl Tracks {
     /// As [`Tracks::between_pinned`], with nothing pinned.
     #[cfg(test)]
     pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
-        self.between_pinned(&[], start, end, patience)
+        self.between_pinned(&Pinned::default(), start, end, patience)
     }
 
     /// What of the sound a clip asked for now will want, held from now on. The buffer goes
     /// on letting go of the oldest while the clip waits to be written: behind the clips
     /// before it, and while its file is made, which on a drive that has to spin up takes
     /// seconds. Memory reaches back only `SLACK` further than a clip, so a clip that took
-    /// its sound when written would lose its start.
-    pub fn pin(&self) -> Vec<Frame<Held>> {
+    /// its sound when written would lose its start. Memory's is copied out as the
+    /// stretches the clip's tracks are made of, so it is copied once.
+    pub fn pin(&self) -> Pinned {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
-        let mut all = self.older.as_ref().map_or_else(Vec::new, Spill::held);
-        all.extend((0..history.positions.len()).map(|index| in_memory(history.bytes(index))));
-        all
+        Pinned {
+            held: self.older.as_ref().map_or_else(Vec::new, Spill::held),
+            copied: history
+                .stretches(0..history.positions.len())
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+        }
     }
 
     /// Each track's frames from `start` up to `end`, made now of the sound `pinned` when
@@ -615,7 +633,7 @@ impl Tracks {
     /// are given the sound a stretch at a time, read in turn from where it is kept.
     pub fn between_pinned(
         &self,
-        pinned: &[Frame<Held>],
+        pinned: &Pinned,
         start: i64,
         end: i64,
         patience: Duration,
@@ -624,12 +642,14 @@ impl Tracks {
         while self.reach() < end && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let (held, copied) = self.blocks(pinned, start, end);
         let sources = self.sources.len();
-        let in_turn = held
-            .chunks(STRETCH)
-            .map(|part| Stretch::read(part, sources))
-            .chain(copied.into_iter().map(Ok));
+        let in_turn = self
+            .blocks(pinned, start, end)
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Held(blocks) => Stretch::read(&blocks, sources).map(Arc::new),
+                Piece::Copied(stretch) => Ok(stretch),
+            });
         std::thread::scope(|scope| {
             let (stretches, making): (Vec<_>, Vec<_>) = self
                 .tracks
@@ -650,7 +670,7 @@ impl Tracks {
                 .unzip();
             for stretch in in_turn {
                 let stretch = match stretch {
-                    Ok(stretch) => Arc::new(stretch),
+                    Ok(stretch) => stretch,
                     Err(e) => {
                         eprintln!(
                             "audio: the clip's sound ends early, as it could not be read: {e}"
@@ -676,18 +696,14 @@ impl Tracks {
     }
 
     /// The blocks a clip from `start` up to `end` is made of, oldest first, with the
-    /// encoder's run-up before them: those `pinned`, then those kept since, where on the
-    /// drive those that are there are, and the rest copied out as stretches of samples, so
-    /// the sound thread is not kept waiting while tracks are made.
-    fn blocks(
-        &self,
-        pinned: &[Frame<Held>],
-        start: i64,
-        end: i64,
-    ) -> (Vec<Frame<Held>>, Vec<Stretch>) {
+    /// encoder's run-up before them: those `pinned`, then those kept since. Those on the
+    /// drive are where they are, in pieces of at most [`STRETCH`]; memory's are copied out
+    /// as stretches of samples, so the sound thread is not kept waiting while tracks are
+    /// made.
+    fn blocks(&self, pinned: &Pinned, start: i64, end: i64) -> Vec<Piece> {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
-        let after = pinned.last().map_or(i64::MIN, |block| block.time);
+        let after = pinned.last().unwrap_or(i64::MIN);
         let older: Vec<Frame<Held>> = self
             .older
             .as_ref()
@@ -696,22 +712,39 @@ impl Tracks {
             .filter(|block| block.time > after)
             .collect();
         let newer = history.positions.partition_point(|at| *at <= after);
-        let (pins, olds) = (pinned.len(), older.len());
-        // Where the block `index` into all of those is.
-        let place = |index: usize| {
-            if index < pins {
-                (Some(&pinned[index]), 0)
-            } else if index < pins + olds {
-                (Some(&older[index - pins]), 0)
-            } else {
-                (None, newer + index - pins - olds)
+        // Every block in four runs, one after another: the drive's and memory's that were
+        // pinned, then the drive's and memory's since. `bounds` is where each run starts,
+        // counted in blocks into all of them.
+        let mut copied_starts = Vec::with_capacity(pinned.copied.len());
+        let mut copied = 0;
+        for stretch in &pinned.copied {
+            copied_starts.push(copied);
+            copied += stretch.positions.len();
+        }
+        let runs = [
+            pinned.held.len(),
+            copied,
+            older.len(),
+            history.positions.len() - newer,
+        ];
+        let mut bounds = [0; 5];
+        for (run, length) in runs.iter().enumerate() {
+            bounds[run + 1] = bounds[run] + length;
+        }
+        let at = |index: usize| {
+            let run = bounds.partition_point(|bound| *bound <= index) - 1;
+            let within = index - bounds[run];
+            match run {
+                0 => pinned.held[within].time,
+                1 => {
+                    let stretch = copied_starts.partition_point(|at| *at <= within) - 1;
+                    pinned.copied[stretch].positions[within - copied_starts[stretch]]
+                }
+                2 => older[within].time,
+                _ => history.positions[newer + within],
             }
         };
-        let at = |index: usize| match place(index) {
-            (Some(block), _) => block.time,
-            (None, kept) => history.positions[kept],
-        };
-        let count = pins + olds + history.positions.len() - newer;
+        let count = bounds[4];
         let first = |time: i64| {
             let (mut low, mut high) = (0, count);
             while low < high {
@@ -726,18 +759,37 @@ impl Tracks {
         };
         let (wanted, until) = (first(start), first(end));
         let from = wanted.saturating_sub(RUN_UP);
-        // Those pinned or on the drive come first, and the rest are in memory.
-        let split = (pins + olds).clamp(from, until);
-        let held = (from..split)
-            .filter_map(|index| place(index).0.cloned())
-            .collect();
-        let copied = if split < until {
-            let memory = |index: usize| newer + index - pins - olds;
-            history.stretches(memory(split)..memory(until))
-        } else {
-            Vec::new()
+        // What of `from..until` is in a run, counted from where that run starts.
+        let within = |start: usize, length: usize| {
+            from.clamp(start, start + length) - start..until.clamp(start, start + length) - start
         };
-        (held, copied)
+        let mut pieces = Vec::new();
+        let held = |pieces: &mut Vec<Piece>, blocks: &[Frame<Held>]| {
+            pieces.extend(
+                blocks
+                    .chunks(STRETCH)
+                    .map(|part| Piece::Held(part.to_vec())),
+            );
+        };
+        held(&mut pieces, &pinned.held[within(bounds[0], runs[0])]);
+        for (stretch, at) in pinned.copied.iter().zip(&copied_starts) {
+            let length = stretch.positions.len();
+            let part = within(bounds[1] + at, length);
+            if part.len() == length {
+                pieces.push(Piece::Copied(Arc::clone(stretch)));
+            } else if !part.is_empty() {
+                pieces.push(Piece::Copied(Arc::new(stretch.part(part))));
+            }
+        }
+        held(&mut pieces, &older[within(bounds[2], runs[2])]);
+        let memory = within(bounds[3], runs[3]);
+        pieces.extend(
+            history
+                .stretches(newer + memory.start..newer + memory.end)
+                .into_iter()
+                .map(|stretch| Piece::Copied(Arc::new(stretch))),
+        );
+        pieces
     }
 
     /// The frames of one track that start within `wanted`, made of the stretches of
@@ -787,13 +839,41 @@ impl Tracks {
     }
 }
 
-/// A block of every source copied out of memory, as a clip is given it.
-fn in_memory(block: Frame<Bytes>) -> Frame<Held> {
-    Frame {
-        time: block.time,
-        keyframe: block.keyframe,
-        payload: Held::Memory(block.payload),
+/// The sound held for a clip from when it was asked for ([`Tracks::pin`]): the blocks on
+/// the drive then, and memory's copied out as stretches of samples.
+#[derive(Default)]
+pub struct Pinned {
+    held: Vec<Frame<Held>>,
+    copied: Vec<Arc<Stretch>>,
+}
+
+impl Pinned {
+    /// The sample frame the newest block held starts at.
+    fn last(&self) -> Option<i64> {
+        self.copied
+            .iter()
+            .rev()
+            .find_map(|stretch| stretch.positions.last().copied())
+            .or_else(|| self.held.last().map(|block| block.time))
     }
+
+    /// How many blocks are held.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.held.len()
+            + self
+                .copied
+                .iter()
+                .map(|stretch| stretch.positions.len())
+                .sum::<usize>()
+    }
+}
+
+/// Blocks a clip's tracks are given, in turn: some on the drive, to be read, or a stretch
+/// of samples already copied out of memory.
+enum Piece {
+    Held(Vec<Frame<Held>>),
+    Copied(Arc<Stretch>),
 }
 
 /// Has the calling thread give way to any other that wants a processor: a game's above
@@ -2005,20 +2085,34 @@ mod tests {
         feed(&tracks, &mut noise, &mut position, 469);
         let pinned = tracks.pin();
         assert_eq!(pinned.len(), 469);
+        let span = |from: i64, until: i64, pinned: &Pinned| {
+            tracks.between_pinned(
+                pinned,
+                time_of(from * FRAME as i64),
+                time_of(until * FRAME as i64),
+                Duration::ZERO,
+            )
+        };
+        let at_once = span(10, 469, &Pinned::default());
 
         // Written once memory has let go of its start, as one whose file waited on a
-        // drive spinning up would be, and ending after it was asked for.
+        // drive spinning up would be: the same sound, and to its end after the key.
         feed(&tracks, &mut noise, &mut position, 300);
         assert!(
             kept(&tracks)[0] > 10 * FRAME as i64,
             "memory has let go of it"
         );
-        let clip = tracks.between_pinned(
-            &pinned,
-            time_of(10 * FRAME as i64),
-            time_of(600 * FRAME as i64),
-            Duration::ZERO,
-        );
+        for (late, early) in span(10, 469, &pinned).iter().zip(&at_once) {
+            let payloads = |track: &TrackClip| -> Vec<Bytes> {
+                track
+                    .frames
+                    .iter()
+                    .map(|frame| frame.payload.clone())
+                    .collect()
+            };
+            assert_eq!(payloads(late), payloads(early));
+        }
+        let clip = span(10, 600, &pinned);
         assert_eq!(clip.len(), 3);
         for track in &clip {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
@@ -2045,18 +2139,19 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(500));
 
-        let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
+        let pieces = tracks.blocks(&Pinned::default(), i64::MIN, i64::MAX);
         // From the newest block a full 50 s (2343.75 blocks) back, to the last.
         let first = 3000 - 2345;
         assert!(
-            matches!(held[0].payload, Held::Disk(_)),
+            matches!(&pieces[0], Piece::Held(blocks) if matches!(blocks[0].payload, Held::Disk(_))),
             "the oldest is on the drive"
         );
-        assert!(!copied.is_empty(), "the newest are copied out of memory");
+        assert!(
+            matches!(pieces.last(), Some(Piece::Copied(_))),
+            "the newest are copied out of memory"
+        );
         // Those held read back, then those copied, follow on as one.
-        let stretches: Vec<Stretch> = std::iter::once(Stretch::read(&held, 2).unwrap())
-            .chain(copied)
-            .collect();
+        let stretches = read(pieces, 2);
         let positions: Vec<i64> = stretches
             .iter()
             .flat_map(|stretch| stretch.positions.iter().copied())
@@ -2119,12 +2214,7 @@ mod tests {
         );
         assert_eq!(tail[0].frames.len(), 200);
         feed_on(3150..5500);
-        let oldest = {
-            let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
-            held.first()
-                .map_or_else(|| copied[0].positions[0], |block| block.time)
-        };
-        assert!(oldest > 3000 * FRAME as i64);
+        assert!(kept(&tracks)[0] > 3000 * FRAME as i64);
         let late = tracks.between_pinned(
             &pinned,
             time_of(first * FRAME as i64),
@@ -2135,7 +2225,7 @@ mod tests {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
             assert_eq!(made, times(first..3000));
         }
-        drop((held, clip, late, tail, pinned, tracks));
+        drop((clip, late, tail, pinned, tracks));
         assert!(
             !library.join(crate::spill::FOLDER).exists(),
             "nothing is left on the drive"
@@ -2145,12 +2235,21 @@ mod tests {
 
     /// The sample frames of the blocks a clip of everything kept would be made of.
     fn kept(tracks: &Tracks) -> Vec<i64> {
-        let sources = tracks.sources.len();
-        let (held, copied) = tracks.blocks(&[], i64::MIN, i64::MAX);
-        let read = Stretch::read(&held, sources).unwrap();
-        std::iter::once(read)
-            .chain(copied)
-            .flat_map(|stretch| stretch.positions)
+        let pieces = tracks.blocks(&Pinned::default(), i64::MIN, i64::MAX);
+        read(pieces, tracks.sources.len())
+            .iter()
+            .flat_map(|stretch| stretch.positions.iter().copied())
+            .collect()
+    }
+
+    /// The stretches `pieces` of `sources` sources are, those on the drive read back.
+    fn read(pieces: Vec<Piece>, sources: usize) -> Vec<Arc<Stretch>> {
+        pieces
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Held(blocks) => Arc::new(Stretch::read(&blocks, sources).unwrap()),
+                Piece::Copied(stretch) => stretch,
+            })
             .collect()
     }
 
