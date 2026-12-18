@@ -49,6 +49,10 @@ use windows::Win32::Foundation::{E_FAIL, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEO
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -202,7 +206,11 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             last_look = Instant::now();
             // The note lists the open games too, so it is written again whenever they
             // change, whether or not what is recorded did.
-            if watch.look() || session.display_moved(&watch, &config) {
+            let locked = locked();
+            if watch.look()
+                || session.display_moved(&watch, &config, locked)
+                || session.unlocked(locked)
+            {
                 if let Err(e) = session.follow(&watch, &config, &library, None) {
                     eprintln!("cannot record: {e}");
                 }
@@ -530,6 +538,48 @@ fn recorded(game: Option<&Game>, target: ClipTarget) -> Option<&Game> {
     game.filter(|game| target != ClipTarget::Hybrid || game.window.is_some())
 }
 
+/// Whether the PC is on its lock screen. A display's capture begun there shows only the
+/// pointer, black behind it, and goes on so after the PC is unlocked. Unlocked where
+/// Windows will not say.
+fn locked() -> bool {
+    lock_state() == Some(true)
+}
+
+/// Whether this session is locked, as Windows says.
+fn lock_state() -> Option<bool> {
+    let mut data = windows::core::PWSTR::null();
+    let mut bytes = 0;
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut data,
+            &mut bytes,
+        )
+    }
+    .ok()?;
+    if data.is_null() {
+        return None;
+    }
+    let state = (bytes as usize >= size_of::<WTSINFOEXW>()).then(|| {
+        let info = unsafe { &*data.0.cast::<WTSINFOEXW>() };
+        (info.Level == 1).then_some(unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32)
+    });
+    unsafe { WTSFreeMemory(data.0.cast()) };
+    match state.flatten()? {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a recording of the whole display begun on the lock screen is to start over,
+/// now that the PC is unlocked.
+fn begun_locked_ends(begun_locked: bool, whole_display: bool, locked: bool) -> bool {
+    begun_locked && whole_display && !locked
+}
+
 /// Whether what is recorded no longer fits the display there is `now`: the one recorded
 /// whole has gone or changed, or one is there again and nothing is recorded. One that has
 /// `refused` to start is left to the tries made for it.
@@ -703,6 +753,9 @@ struct Session {
     /// started again when `restarts` allows.
     mending: bool,
     restarts: Restarts,
+    /// Whether the recording under way was started with the PC locked, and so is started
+    /// over once it is unlocked where it is of the whole display.
+    begun_locked: bool,
     whole: Whole,
     /// Whether a file was being written when the sound for one starting or ending was
     /// last played. A file that starts while it was follows another, as when the
@@ -809,8 +862,13 @@ impl Session {
 
     /// Whether the display recorded whole, or to be, is another than it was, for `follow`
     /// to go over to: one switched off leaves the recording on its last picture for good.
-    /// With no display connected nothing is recorded until one is. Asked once a look.
-    fn display_moved(&self, watch: &Watch, config: &Config) -> bool {
+    /// With no display connected nothing is recorded until one is. Asked once a look; a
+    /// change while the PC is `locked` waits for it to be unlocked, as monitors coming on
+    /// do while the lock screen is up.
+    fn display_moved(&self, watch: &Watch, config: &Config, locked: bool) -> bool {
+        if locked {
+            return false;
+        }
         let target = effective_target(
             config.capture.target,
             platform::supports_borderless_capture(),
@@ -832,6 +890,24 @@ impl Session {
             );
         }
         moved
+    }
+
+    /// Stops a recording of the whole display that was begun on the lock screen, now that
+    /// the PC is no longer `locked`, for `follow` to start it again: its picture would stay
+    /// black. Asked once a look; true if it was stopped.
+    fn unlocked(&mut self, locked: bool) -> bool {
+        let whole_display = self
+            .running
+            .as_ref()
+            .is_some_and(|(_, target)| target.window.is_none());
+        if !begun_locked_ends(self.begun_locked, whole_display, locked) {
+            return false;
+        }
+        self.begun_locked = false;
+        if let Some((_, target)) = &self.running {
+            println!("the PC was unlocked: {} is recorded again", target.title);
+        }
+        self.stop()
     }
 
     /// Starts the recording over when its picture has stopped coming (`Recorder::stalled`:
@@ -910,6 +986,7 @@ impl Session {
             return Ok(renamed);
         }
         let whole_display = wanted.window.is_none();
+        let mut started = false;
         let aimed = replace_unless_refused(
             &mut self.running,
             &mut self.refused,
@@ -925,9 +1002,13 @@ impl Session {
                     println!("recording {}: {}", target.title, recorder.describe());
                     println!("sound: {}", recorder.sound());
                 }
+                started = true;
                 Ok(recorder)
             },
         );
+        if started {
+            self.begun_locked = locked();
+        }
         // A display just switched on may not be ready to be recorded: it is tried again as
         // a recording whose picture stopped is.
         if aimed.is_err() && whole_display && self.running.is_none() {
@@ -1548,6 +1629,22 @@ mod tests {
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind_for(&window, &config, true));
         assert!(alone.differs_in_kind_for(&window, &config, false));
+    }
+
+    #[test]
+    fn a_display_begun_on_the_lock_screen_starts_over_once_unlocked() {
+        // Begun locked: kept while locked, started over once unlocked.
+        assert!(!begun_locked_ends(true, true, true));
+        assert!(begun_locked_ends(true, true, false));
+        // Begun unlocked, or of a game's window: left alone.
+        assert!(!begun_locked_ends(false, true, false));
+        assert!(!begun_locked_ends(true, false, false));
+    }
+
+    #[test]
+    fn whether_the_pc_is_locked_is_read() {
+        // The tests run with someone signed in and the PC unlocked.
+        assert_eq!(lock_state(), Some(false));
     }
 
     #[test]
