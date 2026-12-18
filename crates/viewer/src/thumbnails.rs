@@ -239,26 +239,6 @@ impl Stills {
         unsafe { trim::seek(&self.reader, trim::ticks(time))? };
         self.read()
     }
-
-    /// The picture showing at `time` and its own time: the last frame at or before it,
-    /// read on from the keyframe a seek lands on. Up to a second of frames' work in our
-    /// clips.
-    pub fn exactly(&self, time: Duration) -> Result<(Duration, RgbImage), Box<dyn Error>> {
-        // A frame this close past the time is taken as the one there: the player's place
-        // and a frame's own time are counted apart.
-        const SLACK: Duration = Duration::from_millis(5);
-        let (mut at, mut shown) = self.at(time)?;
-        for _ in 0..PATIENCE {
-            if at + SLACK >= time {
-                break;
-            }
-            match self.read() {
-                Ok((next, picture)) if next <= time + SLACK => (at, shown) = (next, picture),
-                _ => break,
-            }
-        }
-        Ok((at, shown))
-    }
 }
 
 /// Plain 32-bit pixels, blue first, at `size` if one is given.
@@ -389,34 +369,5 @@ mod tests {
             started.elapsed().as_millis(),
             echo_core::mp4::duration(&clip)
         );
-    }
-
-    /// Times the still the crop's frame is drawn over, with no window open:
-    /// `ECHO_TEST_CLIP=<clip> cargo test -p echo-viewer gives_the_frame_showing --
-    /// --ignored --nocapture` prints the time asked for, the frame's own time and how long
-    /// it took, for places between keyframes.
-    #[test]
-    #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
-    fn gives_the_frame_showing_not_the_keyframe_before() {
-        let clip = PathBuf::from(std::env::var_os("ECHO_TEST_CLIP").expect("a clip"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
-        }
-        let stills = Stills::open(&clip, (1920, 1080)).unwrap();
-        for asked in [0.0, 0.5, 1.95, 2.5, 3.01] {
-            let asked = Duration::from_secs_f64(asked);
-            let started = std::time::Instant::now();
-            let (at, picture) = stills.exactly(asked).unwrap();
-            println!(
-                "asked {asked:?}, got the frame at {at:?}, {}x{}, in {} ms",
-                picture.width(),
-                picture.height(),
-                started.elapsed().as_millis()
-            );
-            // The frame showing then: at or before it, and less than a frame before.
-            assert!(at <= asked + Duration::from_millis(5));
-            assert!(asked.saturating_sub(at) < Duration::from_millis(40));
-        }
     }
 }

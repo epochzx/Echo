@@ -174,40 +174,6 @@ fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
     }
 }
 
-/// Makes a picture of the frame showing at `time` in `clip`, fitting inside `within`, on
-/// a thread of its own below normal priority, and sends it to `made`: nothing if the clip
-/// gives none. The clip's file is held open until it has been sent.
-pub fn still(
-    clip: PathBuf,
-    time: Duration,
-    within: (u32, u32),
-    made: futures::channel::oneshot::Sender<Option<RenderImage>>,
-) {
-    let spawned = std::thread::Builder::new()
-        .name("still".into())
-        .spawn(move || {
-            let picture = unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
-                    None
-                } else {
-                    let picture = Stills::open(&clip, within)
-                        .and_then(|stills| stills.exactly(time))
-                        .inspect_err(|e| eprintln!("no still of the clip to crop: {e}"))
-                        .ok()
-                        .map(|(_, picture)| drawable(&picture));
-                    let _ = MFShutdown();
-                    picture
-                }
-            };
-            let _ = made.send(picture);
-        });
-    if let Err(e) = spawned {
-        eprintln!("no still of the clip to crop: {e}");
-    }
-}
-
 /// A picture as GPUI draws one: blue first, and nothing see-through.
 pub fn drawable(picture: &RgbImage) -> RenderImage {
     let mut pixels = Vec::with_capacity(picture.as_raw().len() / 3 * 4);

@@ -12,7 +12,7 @@ use echo_core::library::{ClipFile, Library};
 use echo_core::mp4::Muted;
 use echo_core::tracks;
 use futures::StreamExt;
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use gpui::{
     Anchor, Bounds, Context, CursorStyle, EventEmitter, FocusHandle, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta,
@@ -79,16 +79,9 @@ const BAR_STAYS: Duration = Duration::from_millis(2500);
 const SEEK_KNOB: f32 = 12.;
 /// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
 const CROP_REACH: f32 = 10.;
-/// The crop's corner marks: how long each arm is and how thick, and an edge's mark.
-const CROP_CORNER: (f32, f32) = (22., 3.);
-const CROP_EDGE: f32 = 26.;
-/// How much of the picture outside the crop is dimmed.
-const CROP_DIM: f32 = 0.62;
 /// A press on the zoomed picture that moves this many of the window's pixels drags it,
 /// and plays nothing.
 const DRAG_FROM: f32 = 3.;
-/// The still the frame is drawn over fits inside this.
-const STILL_WITHIN: (u32, u32) = (1920, 1080);
 /// A list that drops up.
 const CHEVRON_UP: &str = "\u{e70e}";
 /// A speaker and a microphone, and each crossed out.
@@ -400,10 +393,8 @@ pub struct Player {
     /// The picture's size as the clip's file says, read when it is opened: the engine's
     /// can count rows the picture does not show.
     picture_size: Option<(u32, u32)>,
-    /// The crop is open: its frame is drawn over a still of the clip, to be moved.
+    /// The crop is open: its frame is drawn over the clip, to be moved.
     cropping: bool,
-    /// That still, once made. The picture is off the window while it shows.
-    still: Option<Arc<RenderImage>>,
     /// What on the crop's frame the mouse has hold of, the frame then, and where it was
     /// taken.
     crop_hold: Option<(CropGrip, Area, Point<Pixels>)>,
@@ -434,7 +425,6 @@ pub struct Player {
     keys: FocusHandle,
     _events: Task<()>,
     _pictures: Task<()>,
-    _still: Task<()>,
     _writing: Task<()>,
     _released: Subscription,
 }
@@ -510,7 +500,6 @@ impl Player {
             crop: None,
             picture_size: None,
             cropping: false,
-            still: None,
             crop_hold: None,
             crop_over: None,
             space: Default::default(),
@@ -527,7 +516,6 @@ impl Player {
             keys: cx.focus_handle(),
             _events: Task::ready(()),
             _pictures: Task::ready(()),
-            _still: Task::ready(()),
             _writing: Task::ready(()),
             _released: cx.on_release(|this: &mut Self, cx| {
                 // Closed with the window and not left: what was muted is written here.
@@ -536,7 +524,7 @@ impl Player {
                     mutes::settle_on_closing(&clip);
                 }
                 // GPUI keeps a drawn picture until told to drop it.
-                for picture in this.strip.drain(..).flatten().chain(this.still.take()) {
+                for picture in this.strip.drain(..).flatten() {
                     cx.drop_image(picture, None);
                 }
             }),
@@ -1031,10 +1019,6 @@ impl Player {
         if self.length <= 0. {
             return;
         }
-        // The crop is framed on a still: playing closes it, keeping what was asked for.
-        if self.cropping {
-            self.close_crop(cx);
-        }
         // While the line is held the clip stands still, to play on when it is let go:
         // the button shows that as playing, and stops it.
         if std::mem::take(&mut self.plays_on) {
@@ -1102,11 +1086,10 @@ impl Player {
         }
     }
 
-    /// Has the picture on the window unless a list of the top bar's shows where it is, or
-    /// the crop's frame is drawn there over a still of it.
+    /// Has the picture on the window unless a list of the top bar's shows where it is.
     fn show_picture(&self) {
         if let Some(video) = &self.video {
-            video.show(self.first_frame && !self.covered && self.still.is_none());
+            video.show(self.first_frame && !self.covered);
         }
     }
 
@@ -1150,10 +1133,8 @@ impl Player {
         }
     }
 
-    /// Opens the crop: the clip stands still, and its frame is drawn over a still of the
-    /// picture where play is, made off the window's thread. Until that comes the picture
-    /// itself shows, standing still, with no frame over it: it is a window of its own,
-    /// over anything drawn here, and has no part that lets what is under it through.
+    /// Opens the crop: its frame is drawn over the whole picture (`Video::frame`, once the
+    /// picture is laid out), playing or standing still as it was.
     fn open_crop(&mut self, cx: &mut Context<Self>) {
         let Some(size) = self.crop_size() else {
             return;
@@ -1161,55 +1142,31 @@ impl Player {
         if self.busy() || self.length <= 0. || self.cropping {
             return;
         }
-        if let Some(video) = &self.video {
-            video.pause();
-        }
-        (self.playing, self.plays_on) = (false, false);
         self.menu = false;
         self.sounds_list = false;
         if let Some(video) = &self.video {
             video.cut(None);
+            // The frame is over all of the picture, zoomed in or not.
+            if !self.zoom.is_whole() {
+                video.show_part(Zoom::default().part());
+            }
         }
         self.crop.get_or_insert(Area::whole(size));
         self.cropping = true;
-        let (made, still) = oneshot::channel();
-        let time = Duration::from_secs_f64(self.at.max(0.));
-        filmstrip::still(self.clip.path.clone(), time, STILL_WITHIN, made);
-        self._still = cx.spawn(async move |this, cx| {
-            let Ok(Some(still)) = still.await else {
-                // No still, no frame: the crop closes and says so.
-                let _ = this.update(cx, |this: &mut Self, cx| {
-                    if this.cropping {
-                        this.close_crop(cx);
-                        this.problem = Some("No picture of the clip to crop could be made.".into());
-                    }
-                });
-                return;
-            };
-            let _ = this.update(cx, |this: &mut Self, cx| {
-                let still = Arc::new(still);
-                if this.cropping {
-                    this.still = Some(still);
-                    this.show_picture();
-                    cx.notify();
-                } else {
-                    cx.drop_image(still, None);
-                }
-            });
-        });
         cx.notify();
     }
 
-    /// Closes the crop, keeping what was asked for: the picture comes back, and what was
-    /// asked for stands until it is saved or the clip is opened again.
+    /// Closes the crop, keeping what was asked for, which stands until it is saved or the
+    /// clip is opened again. The picture is zoomed in again if it was.
     fn close_crop(&mut self, cx: &mut Context<Self>) {
         self.cropping = false;
         (self.crop_hold, self.crop_over) = (None, None);
-        self._still = Task::ready(());
-        if let Some(still) = self.still.take() {
-            cx.drop_image(still, None);
+        if let Some(video) = &self.video {
+            video.frame(None);
+            if !self.zoom.is_whole() {
+                video.show_part(self.zoom.part());
+            }
         }
-        self.show_picture();
         cx.notify();
     }
 
@@ -1239,7 +1196,7 @@ impl Player {
 
     /// Takes hold of the crop's frame where it is pressed, if it is.
     fn take_crop(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if self.still.is_none() {
+        if !self.cropping {
             return;
         }
         if let (Some(grip), Some(crop)) = (self.crop_grip_at(event.position), self.crop) {
@@ -1539,10 +1496,6 @@ impl Player {
         if self.length <= 0. || self.busy() {
             return;
         }
-        // Moving play shows the picture moving: the crop's still would not.
-        if self.cropping {
-            self.close_crop(cx);
-        }
         let track = self.track.get();
         let width = f32::from(track.size.width);
         let x = f32::from(event.position.x - track.origin.x);
@@ -1695,8 +1648,7 @@ impl Player {
     /// The window full screen with only the clip in it, or back.
     fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_fullscreen() {
-            // The bar takes the picture's one hole, and the crop's still would stand in
-            // for the clip.
+            // The bar takes the picture's one hole, and has no crop button to close it.
             if self.menu {
                 self.show_menu(false, cx);
             }
@@ -2333,6 +2285,7 @@ impl Player {
     fn picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self.video.clone();
         let place = self.space.clone();
+        let frame = self.crop.zip(self.crop_size()).filter(|_| self.cropping);
         div()
             .id("picture")
             .flex_1()
@@ -2421,22 +2374,25 @@ impl Player {
                     .size_full(),
                 )
             })
-            .children(self.crop_frame())
             .when(self.saving && self.video.is_none(), |space| {
                 space.child("Saving\u{2026}")
             })
             .when(self.deleting, |space| space.child("Deleting\u{2026}"))
             // The picture itself is a window of the engine's, laid over this space and
-            // sized to the picture's own shape. This only says where.
+            // sized to the picture's own shape, and the crop's frame a window over it.
+            // This only says where, and where the frame is.
             .child(
                 canvas(
                     move |bounds, window, _| {
                         if let Some(video) = &video
                             && let Some(size) = video.size()
                         {
-                            let (left, top, width, height) =
-                                fitted(bounds, size, window.scale_factor());
+                            let scale = window.scale_factor();
+                            let (left, top, width, height) = fitted(bounds, size, scale);
                             video.place(left, top, width, height);
+                            video.frame(
+                                frame.map(|(area, size)| crop::Frame::of(area, size, scale)),
+                            );
                         }
                     },
                     |_, _, _, _| {},
@@ -2444,149 +2400,6 @@ impl Player {
                 .absolute()
                 .size_full(),
             )
-    }
-
-    /// The crop's frame over the still of the picture, while the crop is open and the
-    /// still has come: the picture outside the frame dimmed, a line round the frame and
-    /// two each way across it, marking it in thirds, and marks on its corners and the
-    /// middles of its edges, which are what it is taken by. While it is dragged, the size
-    /// it leaves in its middle.
-    fn crop_frame(&self) -> Option<impl IntoElement + use<>> {
-        let still = self.still.clone().filter(|_| self.cropping)?;
-        let crop = self.crop?;
-        let (shown, size) = self.framed()?;
-        let space = self.space.get();
-        let (wide, high) = (size.0 as f32, size.1 as f32);
-        let left = relative(crop.left as f32 / wide);
-        let top = relative(crop.top as f32 / high);
-        let right = relative((crop.left + crop.width) as f32 / wide);
-        let bottom = relative((crop.top + crop.height) as f32 / high);
-        let across = relative(crop.width as f32 / wide);
-        let down = relative(crop.height as f32 / high);
-        let line = gpui::white().opacity(0.9);
-        let thirds = gpui::white().opacity(0.35);
-        let dimmed = || div().absolute().bg(gpui::black().opacity(CROP_DIM));
-        let (arm, thick) = CROP_CORNER;
-        // Each mark lies over the frame's line, reaching a little outside it.
-        let out = px(-(thick - 1.));
-        let mark = || div().absolute().rounded_full().bg(gpui::white());
-        let corner = |vertical: bool| {
-            if vertical {
-                mark().w(px(thick)).h(px(arm))
-            } else {
-                mark().w(px(arm)).h(px(thick))
-            }
-        };
-        let frame = div()
-            .absolute()
-            .left(left)
-            .top(top)
-            .w(across)
-            .h(down)
-            .border_1()
-            .border_color(line)
-            // Thirds, each way.
-            .children([1. / 3., 2. / 3.].map(|at| {
-                div()
-                    .absolute()
-                    .left(relative(at))
-                    .top_0()
-                    .w(px(1.))
-                    .h_full()
-                    .bg(thirds)
-            }))
-            .children([1. / 3., 2. / 3.].map(|at| {
-                div()
-                    .absolute()
-                    .top(relative(at))
-                    .left_0()
-                    .h(px(1.))
-                    .w_full()
-                    .bg(thirds)
-            }))
-            // The corners: two arms each.
-            .child(corner(false).top(out).left(out))
-            .child(corner(true).top(out).left(out))
-            .child(corner(false).top(out).right(out))
-            .child(corner(true).top(out).right(out))
-            .child(corner(false).bottom(out).left(out))
-            .child(corner(true).bottom(out).left(out))
-            .child(corner(false).bottom(out).right(out))
-            .child(corner(true).bottom(out).right(out))
-            // The edges' middles.
-            .child(
-                mark()
-                    .top(out)
-                    .left(relative(0.5))
-                    .ml(px(-CROP_EDGE / 2.))
-                    .w(px(CROP_EDGE))
-                    .h(px(thick)),
-            )
-            .child(
-                mark()
-                    .bottom(out)
-                    .left(relative(0.5))
-                    .ml(px(-CROP_EDGE / 2.))
-                    .w(px(CROP_EDGE))
-                    .h(px(thick)),
-            )
-            .child(
-                mark()
-                    .left(out)
-                    .top(relative(0.5))
-                    .mt(px(-CROP_EDGE / 2.))
-                    .h(px(CROP_EDGE))
-                    .w(px(thick)),
-            )
-            .child(
-                mark()
-                    .right(out)
-                    .top(relative(0.5))
-                    .mt(px(-CROP_EDGE / 2.))
-                    .h(px(CROP_EDGE))
-                    .w(px(thick)),
-            )
-            .when(self.crop_hold.is_some(), |frame| {
-                frame.child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(theme::badge())
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(format::picture_size(crop.width, crop.height)),
-                        ),
-                )
-            });
-        Some(
-            div()
-                .absolute()
-                .left(shown.origin.x - space.origin.x)
-                .top(shown.origin.y - space.origin.y)
-                .w(shown.size.width)
-                .h(shown.size.height)
-                .child(
-                    img(still)
-                        .absolute()
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
-                // What is cut off: above the frame, below it, and either side of it.
-                .child(dimmed().left_0().top_0().w_full().h(top))
-                .child(dimmed().left_0().top(bottom).w_full().bottom_0())
-                .child(dimmed().left_0().top(top).w(left).h(down))
-                .child(dimmed().left(right).top(top).right_0().h(down))
-                .child(frame),
-        )
     }
 
     /// The volume: an icon that mutes, and beside it, while the mouse is over either or

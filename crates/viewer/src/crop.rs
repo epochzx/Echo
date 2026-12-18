@@ -198,6 +198,140 @@ fn even_down(pixels: u32) -> u32 {
     pixels & !1
 }
 
+/// The picture outside the frame, 62% black, the frame's line, white at 90%, the lines
+/// marking it in thirds, white at 35%, and the marks it is taken by, white: each as a
+/// pixel blue first with its colour already multiplied by how solid it is.
+const DIMMED: u32 = 0x9E00_0000;
+const LINE: u32 = 0xE6E6_E6E6;
+const THIRDS: u32 = 0x5959_5959;
+const MARK: u32 = 0xFFFF_FFFF;
+/// A corner's marks: how long each arm is and how thick, in the window's pixels, and how
+/// long an edge's mark is. Each lies over the frame's line and reaches this far past it.
+const CORNER: (f32, f32) = (22., 3.);
+const EDGE: f32 = 26.;
+const MARK_OUT: f32 = CORNER.1 - 1.;
+
+/// The crop's frame as it is drawn over the picture: the part kept, as left, top, right
+/// and bottom from 0 to 1 of the picture, and how many of the screen's pixels make one of
+/// the window's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub kept: (f32, f32, f32, f32),
+    pub scale: f32,
+}
+
+impl Frame {
+    /// `area` of a picture `size` big, at `scale`.
+    pub fn of(area: Area, size: (u32, u32), scale: f32) -> Self {
+        let (wide, high) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        Self {
+            kept: (
+                area.left as f32 / wide,
+                area.top as f32 / high,
+                area.right() as f32 / wide,
+                area.bottom() as f32 / high,
+            ),
+            scale,
+        }
+    }
+
+    /// How far the drawing reaches past the picture on every side, in the screen's
+    /// pixels: a mark on a corner of the frame lies partly outside it, and the frame can
+    /// be on the picture's edge.
+    pub fn margin(self) -> i32 {
+        (MARK_OUT * self.scale).ceil() as i32
+    }
+}
+
+/// The crop's frame drawn over a picture `picture` big in the screen's pixels, with
+/// `frame.margin()` round it: the picture outside the frame dimmed, a line round the frame
+/// and two each way across it, marking it in thirds, and marks on its corners and the
+/// middles of its edges, which are what it is taken by. The rest is clear, and so is
+/// each of `holes` (left, top, right and bottom from the picture's own corner). Each
+/// pixel is as `DIMMED` is, row by row from the top.
+pub fn shade(picture: (i32, i32), frame: Frame, holes: &[(i32, i32, i32, i32)]) -> Vec<u32> {
+    let (wide, high) = (picture.0.max(0), picture.1.max(0));
+    let margin = frame.margin();
+    let (across, down) = (wide + 2 * margin, high + 2 * margin);
+    let mut pixels = vec![0; (across * down) as usize];
+    let mut fill = |(left, top, right, bottom): (i32, i32, i32, i32), colour: u32| {
+        let (left, right) = (
+            (left + margin).clamp(0, across),
+            (right + margin).clamp(0, across),
+        );
+        let (top, bottom) = (
+            (top + margin).clamp(0, down),
+            (bottom + margin).clamp(0, down),
+        );
+        if left >= right {
+            return;
+        }
+        for row in top..bottom {
+            let at = (row * across) as usize;
+            pixels[at + left as usize..at + right as usize].fill(colour);
+        }
+    };
+    let (l, t, r, b) = (
+        (frame.kept.0 * wide as f32).round() as i32,
+        (frame.kept.1 * high as f32).round() as i32,
+        (frame.kept.2 * wide as f32).round() as i32,
+        (frame.kept.3 * high as f32).round() as i32,
+    );
+    let scaled = |pixels: f32| (pixels * frame.scale).round().max(1.) as i32;
+    let line = scaled(1.);
+    fill((0, 0, wide, high), DIMMED);
+    fill((l, t, r, b), 0);
+    // The line round the frame, inside it.
+    fill((l, t, r, t + line), LINE);
+    fill((l, b - line, r, b), LINE);
+    fill((l, t, l + line, b), LINE);
+    fill((r - line, t, r, b), LINE);
+    // Thirds, each way.
+    for third in [1, 2] {
+        let x = l + (r - l) * third / 3;
+        let y = t + (b - t) * third / 3;
+        fill((x, t + line, x + line, b - line), THIRDS);
+        fill((l + line, y, r - line, y + line), THIRDS);
+    }
+    // The corners, two arms each, and the edges' middles.
+    let (arm, thick, edge, out) = (
+        scaled(CORNER.0),
+        scaled(CORNER.1),
+        scaled(EDGE),
+        scaled(MARK_OUT),
+    );
+    let (outer_l, outer_t, outer_r, outer_b) = (l - out, t - out, r + out, b + out);
+    for (x, y, sign_x, sign_y) in [
+        (outer_l, outer_t, 1, 1),
+        (outer_r, outer_t, -1, 1),
+        (outer_l, outer_b, 1, -1),
+        (outer_r, outer_b, -1, -1),
+    ] {
+        let span = |from: i32, sign: i32, length: i32| {
+            if sign > 0 {
+                (from, from + length)
+            } else {
+                (from - length, from)
+            }
+        };
+        let (x0, x1) = span(x, sign_x, arm);
+        let (y0, y1) = span(y, sign_y, thick);
+        fill((x0, y0, x1, y1), MARK);
+        let (x0, x1) = span(x, sign_x, thick);
+        let (y0, y1) = span(y, sign_y, arm);
+        fill((x0, y0, x1, y1), MARK);
+    }
+    let (middle_x, middle_y) = ((l + r) / 2 - edge / 2, (t + b) / 2 - edge / 2);
+    fill((middle_x, outer_t, middle_x + edge, outer_t + thick), MARK);
+    fill((middle_x, outer_b - thick, middle_x + edge, outer_b), MARK);
+    fill((outer_l, middle_y, outer_l + thick, middle_y + edge), MARK);
+    fill((outer_r - thick, middle_y, outer_r, middle_y + edge), MARK);
+    for &hole in holes {
+        fill(hole, 0);
+    }
+    pixels
+}
+
 /// What is asked of a save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Asked {
@@ -399,5 +533,92 @@ mod tests {
             cut_first(Path::new(r"D:\Clips\Game\a clip.mp4")),
             PathBuf::from(r"D:\Clips\Game\a clip.mp4.cut.partial")
         );
+    }
+
+    /// The pixel at `(x, y)` from the picture's own corner, in a drawing of it.
+    fn pixel(pixels: &[u32], picture: (i32, i32), frame: Frame, (x, y): (i32, i32)) -> u32 {
+        let margin = frame.margin();
+        pixels[((y + margin) * (picture.0 + 2 * margin) + x + margin) as usize]
+    }
+
+    #[test]
+    fn the_frame_dims_what_is_cut_off_and_leaves_the_rest_clear() {
+        // 300 by 150 of a 1200 by 600 picture, from 300, 150, drawn at 600 by 300.
+        let picture = (600, 300);
+        let frame = Frame::of(area(300, 150, 600, 300), (1200, 600), 1.);
+        assert_eq!(frame.kept, (0.25, 0.25, 0.75, 0.75));
+        let pixels = shade(picture, frame, &[]);
+        let at = |x, y| pixel(&pixels, picture, frame, (x, y));
+        assert_eq!(pixels.len(), (604 * 304) as usize);
+        // Outside the frame, dimmed; inside it, clear; past the picture, nothing.
+        assert_eq!(at(10, 10), DIMMED);
+        assert_eq!(at(590, 290), DIMMED);
+        assert_eq!(at(100, 150), DIMMED);
+        assert_eq!(at(260, 100), 0);
+        assert_eq!(at(-1, 10), 0);
+        assert_eq!(at(600, 290), 0);
+        // Its line, inside its edges, and its thirds.
+        assert_eq!(at(150, 100), LINE);
+        assert_eq!(at(449, 100), LINE);
+        assert_eq!(at(250, 75), LINE);
+        assert_eq!(at(250, 224), LINE);
+        assert_eq!(at(250, 225), DIMMED);
+        assert_eq!(at(250, 125), THIRDS);
+        assert_eq!(at(250, 175), THIRDS);
+        assert_eq!(at(200, 125), THIRDS);
+        assert_eq!(at(350, 120), THIRDS);
+        // The corners' marks reach 2 px out and 20 px in, 3 px thick.
+        assert_eq!(at(148, 73), MARK);
+        assert_eq!(at(169, 75), MARK);
+        assert_eq!(at(170, 75), LINE);
+        assert_eq!(at(150, 94), MARK);
+        assert_eq!(at(152, 90), 0);
+        assert_eq!(at(451, 226), MARK);
+        // The edges' middles: 26 long, about the middle.
+        assert_eq!(at(287, 73), MARK);
+        assert_eq!(at(312, 73), MARK);
+        assert_eq!(at(286, 73), DIMMED);
+        assert_eq!(at(148, 150), MARK);
+    }
+
+    #[test]
+    fn the_frame_round_the_whole_picture_has_its_marks_past_the_edges() {
+        let picture = (400, 200);
+        let frame = Frame::of(Area::whole((800, 400)), (800, 400), 1.);
+        let pixels = shade(picture, frame, &[]);
+        let at = |x, y| pixel(&pixels, picture, frame, (x, y));
+        assert_eq!(at(-2, -2), MARK);
+        assert_eq!(at(401, 201), MARK);
+        assert_eq!(at(-2, 30), 0);
+        assert_eq!(at(0, 30), LINE);
+        assert_eq!(at(10, 30), 0);
+        assert!(!pixels.contains(&DIMMED));
+    }
+
+    #[test]
+    fn the_frame_is_drawn_to_the_screens_scale() {
+        // At 150%, a line is 2 px (1.5 rounded) and a mark reaches 3 px out, 5 px thick.
+        let picture = (900, 450);
+        let frame = Frame::of(area(400, 200, 400, 200), (1200, 600), 1.5);
+        assert_eq!(frame.margin(), 3);
+        let pixels = shade(picture, frame, &[]);
+        let at = |x, y| pixel(&pixels, picture, frame, (x, y));
+        assert_eq!(at(300, 190), LINE);
+        assert_eq!(at(301, 190), LINE);
+        assert_eq!(at(302, 190), 0);
+        assert_eq!(at(297, 160), MARK);
+        assert_eq!(at(301, 160), MARK);
+        assert_eq!(at(302, 160), 0);
+    }
+
+    #[test]
+    fn a_hole_in_the_picture_is_left_clear() {
+        let picture = (600, 300);
+        let frame = Frame::of(area(300, 150, 600, 300), (1200, 600), 1.);
+        let pixels = shade(picture, frame, &[(0, 260, 600, 300)]);
+        let at = |x, y| pixel(&pixels, picture, frame, (x, y));
+        assert_eq!(at(10, 259), DIMMED);
+        assert_eq!(at(10, 260), 0);
+        assert_eq!(at(599, 299), 0);
     }
 }
