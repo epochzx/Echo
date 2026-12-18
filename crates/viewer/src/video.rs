@@ -35,7 +35,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, IsWindowVisible, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, IsIconic, RegisterClassW,
     SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
     ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCHITTEST,
     WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -591,20 +591,19 @@ unsafe extern "system" fn follow(
     shade: usize,
 ) -> LRESULT {
     unsafe {
-        if message == WM_WINDOWPOSCHANGED {
+        // Hidden or not, as Windows may show it again with the owner, wherever it was.
+        if message == WM_WINDOWPOSCHANGED && !IsIconic(window).as_bool() {
             let shade = &*(shade as *const Shade);
-            if IsWindowVisible(shade.window).as_bool() {
-                let at = shade.on_screen();
-                let _ = SetWindowPos(
-                    shade.window,
-                    None,
-                    at.x,
-                    at.y,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-                );
-            }
+            let at = shade.on_screen();
+            let _ = SetWindowPos(
+                shade.window,
+                None,
+                at.x,
+                at.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
         }
         DefSubclassProc(window, message, wparam, lparam)
     }
@@ -773,6 +772,7 @@ mod tests {
     #[test]
     fn the_crops_frame_is_painted_on_a_see_through_window() {
         use crate::crop::Area;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
         unsafe {
             let program = GetModuleHandleW(None).unwrap();
@@ -817,6 +817,25 @@ mod tests {
             let at = shade.on_screen();
             assert_eq!((at.x, at.y), (20 - margin, 30 - margin));
             paint_layered(shade.window, &pixels, size, at).unwrap();
+            // The owner moved, the frame's window moves with it.
+            let corner = |window| {
+                let mut placed = RECT::default();
+                windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut placed)
+                    .unwrap();
+                (placed.left, placed.top)
+            };
+            assert_eq!(corner(shade.window), (20 - margin, 30 - margin));
+            SetWindowPos(
+                parent,
+                None,
+                300,
+                200,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert_eq!(corner(shade.window), (320 - margin, 230 - margin));
             assert!(!IsWindowVisible(shade.window).as_bool());
             shade.close();
             let _ = DestroyWindow(picture);
