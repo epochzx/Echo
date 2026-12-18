@@ -75,9 +75,9 @@ pub struct Video {
     hole: Cell<Option<Hole>>,
     /// Whether the picture is on the parent window.
     shown: Cell<bool>,
-    /// The see-through window over the picture that the crop's frame is drawn in, and the
-    /// frame, while the crop is open.
-    shade: HWND,
+    /// The see-through window over the picture that the crop's frame is drawn in, unless
+    /// Windows refused it, and the frame, while the crop is open.
+    shade: Option<HWND>,
     frame: Cell<Option<Frame>>,
     closed: Cell<bool>,
 }
@@ -133,18 +133,12 @@ impl Video {
                     return Err(e);
                 }
             };
-            // Made after the picture's, so it lies over it.
-            let shade = match picture_window(
-                parent,
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            ) {
-                Ok(shade) => shade,
-                Err(e) => {
-                    let _ = DestroyWindow(window);
-                    let _ = MFShutdown();
-                    return Err(e);
-                }
-            };
+            // Made after the picture's, so it lies over it. Without it the clip plays and
+            // the crop has no frame.
+            let shade =
+                picture_window(parent, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+                    .inspect_err(|e| eprintln!("no window for the crop's frame: {e}"))
+                    .ok();
             let engine = (|| {
                 let mut attributes = None;
                 MFCreateAttributes(&mut attributes, 2)?;
@@ -183,7 +177,9 @@ impl Video {
                     closed: Cell::new(false),
                 }),
                 Err(e) => {
-                    let _ = DestroyWindow(shade);
+                    if let Some(shade) = shade {
+                        let _ = DestroyWindow(shade);
+                    }
                     let _ = DestroyWindow(window);
                     let _ = MFShutdown();
                     Err(e)
@@ -215,6 +211,13 @@ impl Video {
     /// leaving the picture's hole clear for what shows through it. With no frame, or the
     /// picture off the window, the frame's window is hidden.
     fn draw_frame(&self) {
+        let _ = self.try_draw_frame();
+    }
+
+    fn try_draw_frame(&self) -> Result<()> {
+        let Some(shade) = self.shade else {
+            return Ok(());
+        };
         let placed @ (left, top, width, height) = self.placed.get();
         let frame = self
             .frame
@@ -222,9 +225,9 @@ impl Video {
             .filter(|_| self.shown.get() && width > 0 && height > 0);
         let Some(frame) = frame else {
             unsafe {
-                let _ = ShowWindow(self.shade, SW_HIDE);
+                let _ = ShowWindow(shade, SW_HIDE);
             }
-            return;
+            return Ok(());
         };
         let holes = match self.hole.get() {
             Some((hole, corner)) if hole_in(placed, hole).is_some() => rounded(
@@ -237,19 +240,17 @@ impl Video {
         let margin = frame.margin();
         let size = (width + 2 * margin, height + 2 * margin);
         unsafe {
-            if let Err(e) = paint_layered(self.shade, &pixels, size) {
-                eprintln!("the crop's frame was not drawn: {e}");
-                return;
-            }
-            let _ = SetWindowPos(
-                self.shade,
+            paint_layered(shade, &pixels, size)
+                .inspect_err(|e| eprintln!("the crop's frame was not drawn: {e}"))?;
+            SetWindowPos(
+                shade,
                 Some(HWND_TOP),
                 left - margin,
                 top - margin,
                 size.0,
                 size.1,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
         }
     }
 
@@ -497,7 +498,9 @@ impl Video {
         if !self.closed.replace(true) {
             unsafe {
                 let _ = self.engine.Shutdown();
-                let _ = DestroyWindow(self.shade);
+                if let Some(shade) = self.shade {
+                    let _ = DestroyWindow(shade);
+                }
                 let _ = DestroyWindow(self.window);
                 let _ = MFShutdown();
             }
@@ -666,6 +669,55 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
 
     use super::*;
+
+    /// The crop's frame's window is made and painted, inside a window never shown.
+    #[test]
+    fn the_crops_frame_is_painted_on_a_see_through_window() {
+        use crate::crop::Area;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WS_POPUP};
+
+        unsafe {
+            let program = GetModuleHandleW(None).unwrap();
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                360,
+                None,
+                None,
+                Some(program.into()),
+                None,
+            )
+            .unwrap();
+            // As a clip is opened: the picture's window first.
+            let picture = picture_window(parent, WINDOW_EX_STYLE::default()).unwrap();
+            let shade =
+                picture_window(parent, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+                    .unwrap();
+            let frame = Frame::of(
+                Area {
+                    left: 100,
+                    top: 50,
+                    width: 400,
+                    height: 200,
+                },
+                (640, 360),
+                1.5,
+            );
+            let margin = frame.margin();
+            let size = (640 + 2 * margin, 360 + 2 * margin);
+            let pixels = crop::shade((640, 360), frame, &[(0, 320, 640, 360)]);
+            paint_layered(shade, &pixels, size).unwrap();
+            assert!(!IsWindowVisible(parent).as_bool());
+            let _ = DestroyWindow(shade);
+            let _ = DestroyWindow(picture);
+            let _ = DestroyWindow(parent);
+        }
+    }
 
     #[test]
     fn a_hole_with_square_corners_is_all_of_its_box() {
