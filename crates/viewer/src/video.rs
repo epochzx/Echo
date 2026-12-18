@@ -4,7 +4,9 @@
 //! itself; nothing of the picture passes through this program.
 //!
 //! Nothing the viewer draws can lie over that window, so the crop's frame is a see-through
-//! window of its own over it, drawn here, and the clip plays on under it.
+//! window of its own over it, drawn here, and the clip plays on under it. It is not inside
+//! the viewer's window but owned by it: the viewer's window is drawn by composition alone,
+//! which leaves a see-through window inside it unseen.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -12,9 +14,9 @@ use std::path::Path;
 use futures::channel::mpsc::UnboundedSender;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CombineRgn,
-    CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    RGN_DIFF, SelectObject, SetWindowRgn,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
+    CombineRgn, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, RGN_DIFF, SelectObject, SetWindowRgn,
 };
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
@@ -31,13 +33,15 @@ use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VT_CLSID;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, HWND_TOP, RegisterClassW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WM_NCHITTEST, WNDCLASSW, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, IsWindowVisible, RegisterClassW,
+    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCHITTEST,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BSTR, Interface, Result, implement, w};
+use windows::core::{BSTR, Error, Interface, Result, implement, w};
 
 use crate::crop::{self, Frame};
 use crate::sharing;
@@ -77,7 +81,7 @@ pub struct Video {
     shown: Cell<bool>,
     /// The see-through window over the picture that the crop's frame is drawn in, unless
     /// Windows refused it, and the frame, while the crop is open.
-    shade: Option<HWND>,
+    shade: Option<Box<Shade>>,
     frame: Cell<Option<Frame>>,
     closed: Cell<bool>,
 }
@@ -126,19 +130,21 @@ impl Video {
     ) -> Result<Self> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let window = match picture_window(parent, WINDOW_EX_STYLE::default()) {
+            let window = match picture_window(
+                parent,
+                WINDOW_EX_STYLE::default(),
+                WS_CHILD | WS_CLIPSIBLINGS,
+            ) {
                 Ok(window) => window,
                 Err(e) => {
                     let _ = MFShutdown();
                     return Err(e);
                 }
             };
-            // Made after the picture's, so it lies over it. Without it the clip plays and
-            // the crop has no frame.
-            let shade =
-                picture_window(parent, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
-                    .inspect_err(|e| eprintln!("no window for the crop's frame: {e}"))
-                    .ok();
+            // Without it the clip plays and the crop has no frame.
+            let shade = Shade::open(parent)
+                .inspect_err(|e| eprintln!("no window for the crop's frame: {e}"))
+                .ok();
             let engine = (|| {
                 let mut attributes = None;
                 MFCreateAttributes(&mut attributes, 2)?;
@@ -177,8 +183,8 @@ impl Video {
                     closed: Cell::new(false),
                 }),
                 Err(e) => {
-                    if let Some(shade) = shade {
-                        let _ = DestroyWindow(shade);
+                    if let Some(shade) = &shade {
+                        shade.close();
                     }
                     let _ = DestroyWindow(window);
                     let _ = MFShutdown();
@@ -215,7 +221,7 @@ impl Video {
     }
 
     fn try_draw_frame(&self) -> Result<()> {
-        let Some(shade) = self.shade else {
+        let Some(shade) = &self.shade else {
             return Ok(());
         };
         let placed @ (left, top, width, height) = self.placed.get();
@@ -225,7 +231,7 @@ impl Video {
             .filter(|_| self.shown.get() && width > 0 && height > 0);
         let Some(frame) = frame else {
             unsafe {
-                let _ = ShowWindow(shade, SW_HIDE);
+                let _ = ShowWindow(shade.window, SW_HIDE);
             }
             return Ok(());
         };
@@ -239,17 +245,20 @@ impl Video {
         let pixels = crop::shade((width, height), frame, &holes);
         let margin = frame.margin();
         let size = (width + 2 * margin, height + 2 * margin);
+        shade.at.set((left - margin, top - margin));
         unsafe {
-            paint_layered(shade, &pixels, size)
+            let at = shade.on_screen();
+            paint_layered(shade.window, &pixels, size, at)
                 .inspect_err(|e| eprintln!("the crop's frame was not drawn: {e}"))?;
+            // Owned, it lies over the viewer's window without being put there.
             SetWindowPos(
-                shade,
-                Some(HWND_TOP),
-                left - margin,
-                top - margin,
+                shade.window,
+                None,
+                at.x,
+                at.y,
                 size.0,
                 size.1,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             )
         }
     }
@@ -498,8 +507,8 @@ impl Video {
         if !self.closed.replace(true) {
             unsafe {
                 let _ = self.engine.Shutdown();
-                if let Some(shade) = self.shade {
-                    let _ = DestroyWindow(shade);
+                if let Some(shade) = &self.shade {
+                    shade.close();
                 }
                 let _ = DestroyWindow(self.window);
                 let _ = MFShutdown();
@@ -511,6 +520,93 @@ impl Video {
 impl Drop for Video {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// The crop's frame's window: see-through, passing the mouse to what is under it, and
+/// owned by the viewer's window, so it stays over it and goes with it when it is
+/// minimised. The viewer's window is heard moving (`follow`), and this one moves with it.
+struct Shade {
+    owner: HWND,
+    window: HWND,
+    /// Where its corner is in the owner's client area, in the screen's own pixels.
+    at: Cell<(i32, i32)>,
+}
+
+impl Shade {
+    /// Makes it, hidden, and listens to `owner` move. Boxed, as `follow` is given where it is.
+    unsafe fn open(owner: HWND) -> Result<Box<Self>> {
+        unsafe {
+            let window = picture_window(
+                owner,
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_POPUP,
+            )?;
+            let shade = Box::new(Self {
+                owner,
+                window,
+                at: Cell::new((0, 0)),
+            });
+            if !SetWindowSubclass(owner, Some(follow), shade.id(), shade.id()).as_bool() {
+                let e = Error::from_thread();
+                let _ = DestroyWindow(window);
+                return Err(e);
+            }
+            Ok(shade)
+        }
+    }
+
+    /// What `follow` is given, and knows it by: where it is.
+    fn id(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    /// Where its corner is on the screen.
+    fn on_screen(&self) -> POINT {
+        let (x, y) = self.at.get();
+        let mut at = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(self.owner, &mut at);
+        }
+        at
+    }
+
+    /// Stops listening to the owner and takes the window away.
+    fn close(&self) {
+        unsafe {
+            let _ = RemoveWindowSubclass(self.owner, Some(follow), self.id());
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+/// Hears every message to the viewer's window, and keeps the crop's frame's window over
+/// the picture as the viewer's moves. `shade` is the `Shade`, kept until it stops this.
+unsafe extern "system" fn follow(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    shade: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_WINDOWPOSCHANGED {
+            let shade = &*(shade as *const Shade);
+            if IsWindowVisible(shade.window).as_bool() {
+                let at = shade.on_screen();
+                let _ = SetWindowPos(
+                    shade.window,
+                    None,
+                    at.x,
+                    at.y,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
+        }
+        DefSubclassProc(window, message, wparam, lparam)
     }
 }
 
@@ -556,9 +652,9 @@ fn rounded(hole: (i32, i32, i32, i32), corner: i32) -> Vec<(i32, i32, i32, i32)>
 }
 
 /// Puts `pixels` (blue first, each colour already multiplied by how solid the pixel is,
-/// rows from the top) on a see-through window as all of it, `size` big, letting what is
-/// under it through as much as each pixel is clear.
-unsafe fn paint_layered(window: HWND, pixels: &[u32], size: (i32, i32)) -> Result<()> {
+/// rows from the top) on a see-through window as all of it, `size` big, at `at` on the
+/// screen, letting what is under it through as much as each pixel is clear.
+unsafe fn paint_layered(window: HWND, pixels: &[u32], size: (i32, i32), at: POINT) -> Result<()> {
     unsafe {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -596,7 +692,7 @@ unsafe fn paint_layered(window: HWND, pixels: &[u32], size: (i32, i32)) -> Resul
         let painted = UpdateLayeredWindow(
             window,
             None,
-            None,
+            Some(&raw const at),
             Some(&raw const whole),
             Some(drawn),
             Some(&raw const from),
@@ -611,12 +707,16 @@ unsafe fn paint_layered(window: HWND, pixels: &[u32], size: (i32, i32)) -> Resul
     }
 }
 
-/// A window inside `parent` with no size yet and not shown, that the mouse passes
-/// through and that paints nothing of its own: the one the engine paints in, which has
-/// nothing of the clip to show until the engine has the first picture
-/// (`Happened::FirstFrame`), and, `style` see-through, the crop's frame's over it. The
+/// A window of `parent`'s with no size yet and not shown, that the mouse passes through
+/// and that paints nothing of its own: the one inside it that the engine paints in, which
+/// has nothing of the clip to show until the engine has the first picture
+/// (`Happened::FirstFrame`), and the crop's frame's, see-through and owned by it. The
 /// viewer draws what is around and under them.
-unsafe fn picture_window(parent: HWND, style: WINDOW_EX_STYLE) -> Result<HWND> {
+unsafe fn picture_window(
+    parent: HWND,
+    extended: WINDOW_EX_STYLE,
+    style: WINDOW_STYLE,
+) -> Result<HWND> {
     unsafe extern "system" fn handle(
         window: HWND,
         message: u32,
@@ -640,13 +740,11 @@ unsafe fn picture_window(parent: HWND, style: WINDOW_EX_STYLE) -> Result<HWND> {
             lpszClassName: class,
             ..Default::default()
         });
-        // Not `WS_CLIPSIBLINGS`, which would clip the picture where the crop's frame's
-        // window lies over it.
         CreateWindowExW(
-            style,
+            extended,
             class,
             w!(""),
-            WS_CHILD,
+            style,
             0,
             0,
             0,
@@ -670,16 +768,17 @@ mod tests {
 
     use super::*;
 
-    /// The crop's frame's window is made and painted, inside a window never shown.
+    /// The crop's frame's window is made, listening to its owner, and painted, all of it
+    /// never shown.
     #[test]
     fn the_crops_frame_is_painted_on_a_see_through_window() {
         use crate::crop::Area;
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, WS_POPUP};
 
         unsafe {
             let program = GetModuleHandleW(None).unwrap();
+            // As GPUI's window is.
             let parent = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP,
                 w!("STATIC"),
                 w!(""),
                 WS_POPUP,
@@ -694,10 +793,13 @@ mod tests {
             )
             .unwrap();
             // As a clip is opened: the picture's window first.
-            let picture = picture_window(parent, WINDOW_EX_STYLE::default()).unwrap();
-            let shade =
-                picture_window(parent, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
-                    .unwrap();
+            let picture = picture_window(
+                parent,
+                WINDOW_EX_STYLE::default(),
+                WS_CHILD | WS_CLIPSIBLINGS,
+            )
+            .unwrap();
+            let shade = Shade::open(parent).unwrap();
             let frame = Frame::of(
                 Area {
                     left: 100,
@@ -711,9 +813,12 @@ mod tests {
             let margin = frame.margin();
             let size = (640 + 2 * margin, 360 + 2 * margin);
             let pixels = crop::shade((640, 360), frame, &[(0, 320, 640, 360)]);
-            paint_layered(shade, &pixels, size).unwrap();
-            assert!(!IsWindowVisible(parent).as_bool());
-            let _ = DestroyWindow(shade);
+            shade.at.set((20 - margin, 30 - margin));
+            let at = shade.on_screen();
+            assert_eq!((at.x, at.y), (20 - margin, 30 - margin));
+            paint_layered(shade.window, &pixels, size, at).unwrap();
+            assert!(!IsWindowVisible(shade.window).as_bool());
+            shade.close();
             let _ = DestroyWindow(picture);
             let _ = DestroyWindow(parent);
         }
