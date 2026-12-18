@@ -1011,7 +1011,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "echo-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "serde",
  "toml 1.2.3+spec-1.1.0",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "echo-recorder"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "echo-core",
  "windows 0.101.0",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "echo-viewer"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "echo-core",
  "futures",
