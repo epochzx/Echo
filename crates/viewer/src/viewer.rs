@@ -22,7 +22,7 @@ use crate::compress::Quality;
 use crate::compressing::{self, Compressing};
 use crate::gallery::{Compress, Doing, Gallery, Open, Recording, Restore, SaveAudio, SavingClip};
 use crate::player::Player;
-use crate::release_notes::{self, NotesBox, Release};
+use crate::release_notes::{self, NotesBox};
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{ReadNotes, Saved, Settings, UpdateAsked, Updates, hotkey_cap};
 use crate::widgets::{icon, icon_by_words, list_box, list_line, tip_box, toast};
@@ -127,9 +127,10 @@ pub struct Viewer {
     notes: Option<Entity<NotesBox>>,
     _notes: Option<Subscription>,
     _read_notes: Subscription,
-    /// The notes of the release Echo was updated to, waiting to be shown: they come a
-    /// moment after the window opens, and not over a clip or another box.
-    news: Option<Release>,
+    /// The notes of the release Echo was updated to and of those it passed over, waiting
+    /// to be shown: they come a moment after the window opens, and not over a clip or
+    /// another box.
+    news: Option<whats_new::News>,
     _news: Task<()>,
 }
 
@@ -286,9 +287,11 @@ impl Viewer {
             _notes: None,
             _read_notes: read_notes,
             // `ECHO_SHOW=whatsnew`: made-up notes in the box, for a look.
-            news: crate::shown("whatsnew")
-                .then(release_notes::made_up)
-                .and_then(|releases| releases.into_iter().next()),
+            // Two releases, as after an update that passed one over.
+            news: crate::shown("whatsnew").then(|| whats_new::News {
+                since: (9, 11, 0, true),
+                releases: release_notes::made_up().into_iter().take(2).collect(),
+            }),
             _news: if looked_at {
                 Task::ready(())
             } else {
@@ -980,10 +983,10 @@ impl Viewer {
         if !self.news_can_show() {
             return;
         }
-        let Some(release) = self.news.take() else {
+        let Some(news) = self.news.take() else {
             return;
         };
-        let notes = cx.new(|cx| NotesBox::whats_new(release, window, cx));
+        let notes = cx.new(|cx| NotesBox::whats_new(news, window, cx));
         self.show_notes(notes, cx);
         if std::env::var_os("ECHO_SHOW").is_none() {
             whats_new::mark_seen();

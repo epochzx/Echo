@@ -1,6 +1,6 @@
 //! The notes of Echo's releases, as GitHub has them: fetching and reading them, and the box
 //! over the window that shows them. Opened from the settings it holds every release's; once
-//! after an update, that release's alone.
+//! after an update, that release's and those of the ones it passed over.
 
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::update::{VersionKey, parse_version};
+use crate::whats_new::News;
 use crate::widgets::{
     Autoscroll, ScrollDrag, Scrollbar, autoscroll_ending, box_frame, box_title, button, icon,
     redrawn_when_moved,
@@ -48,6 +49,18 @@ enum Line {
     Heading(SharedString),
     Point(SharedString),
     Words(SharedString),
+}
+
+#[cfg(test)]
+impl Release {
+    /// A release of `version` with one line of notes.
+    pub fn for_test(version: VersionKey) -> Self {
+        Self {
+            version,
+            day: "January 1, 2026".into(),
+            lines: lines("* Something"),
+        }
+    }
 }
 
 /// A version as it is shown: `v0.9.2`.
@@ -154,8 +167,9 @@ pub fn made_up() -> Vec<Release> {
 /// Releases' notes, one under another, scrolling where they do not fit.
 struct NotesList {
     releases: Vec<Release>,
-    /// Every release, each under its version, filling what it is in. Otherwise the one
-    /// release the box's heading names, as tall as its notes up to [`SHARE`].
+    /// Every release, filling what it is in. Otherwise What's new's, as tall as their
+    /// notes up to [`SHARE`]. Each is under its version but for What's new's one alone,
+    /// which the box's heading names.
     every: bool,
     scroll: ScrollHandle,
     /// The scrollbar's handle being dragged.
@@ -230,6 +244,7 @@ impl Render for NotesList {
         let bar = self.scrollbar();
         let moved = redrawn_when_moved(&self.scroll);
         let every = self.every;
+        let versioned = every || self.releases.len() > 1;
         let most = window.viewport_size().height * SHARE;
         div()
             .relative()
@@ -267,7 +282,7 @@ impl Render for NotesList {
                         }),
                     )
                     .children(self.releases.iter().enumerate().map(|(place, release)| {
-                        let notes = if every {
+                        let notes = if versioned {
                             under_its_version(release, place == 0)
                         } else {
                             notes(&release.lines)
@@ -380,11 +395,15 @@ impl NotesBox {
         every
     }
 
-    /// What's new: the notes of the release Echo was updated to.
-    pub fn whats_new(release: Release, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let heading = format!("What's new in {}", named(release.version)).into();
-        let list = cx.new(|_| NotesList::new(vec![release], false));
-        Self::holding(heading, Holds::One(list), window, cx)
+    /// What's new: the notes of the release Echo was updated to, and of those it passed
+    /// over, each under its version where there are several.
+    pub fn whats_new(news: News, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let heading = match news.releases.as_slice() {
+            [release] => format!("What's new in {}", named(release.version)),
+            _ => format!("What's new since {}", named(news.since)),
+        };
+        let list = cx.new(|_| NotesList::new(news.releases, false));
+        Self::holding(heading.into(), Holds::One(list), window, cx)
     }
 
     fn holding(

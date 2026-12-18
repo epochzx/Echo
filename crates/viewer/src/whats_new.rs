@@ -1,6 +1,7 @@
-//! When What's new is due: the notes of the release Echo was just updated to, shown the
-//! first time the window opens after the update, and once only. Which version's notes were
-//! last seen is kept in a file of the viewer's own.
+//! When What's new is due: the notes of the release Echo was just updated to, and of every
+//! one it passed over since the version whose notes were last seen, shown the first time
+//! the window opens after the update, and once only. Which version's notes were last seen
+//! is kept in a file of the viewer's own.
 
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -52,34 +53,63 @@ fn note_update(file: &Path) {
     }
 }
 
-/// Whether the notes of `this` version are still to be shown, by what `file` says. A copy
-/// with no word of it is newly installed: nothing is new to it, and from here on it has.
-fn due(file: &Path, this: VersionKey) -> bool {
+/// The version whose notes were last seen, while those of `this` version are still to be
+/// shown, by what `file` says. A copy with no word of it is newly installed: nothing is
+/// new to it, and from here on it has.
+fn due(file: &Path, this: VersionKey) -> Option<VersionKey> {
     match seen(file) {
-        Some(seen) => seen < this,
+        Some(seen) => (seen < this).then_some(seen),
         None => {
             if let Err(e) = write(file, env!("CARGO_PKG_VERSION")) {
                 eprintln!("the version could not be noted: {e}");
             }
-            false
+            None
         }
     }
 }
 
-/// The notes to show as the window opens: this version's, the first time after an update
-/// to it. `None` too when they could not be fetched or are not written yet, and they are
-/// then looked for at the next opening. Goes online only when they are due, and blocks
-/// while it does. ⚠️ Never for a copy run from where it was built: it shares the file with
-/// the installed one.
-pub fn fetch_due() -> Option<Release> {
+/// What What's new shows.
+pub struct News {
+    /// The version whose notes were last seen.
+    pub since: VersionKey,
+    /// The releases after it, up to the one running, the newest first.
+    pub releases: Vec<Release>,
+}
+
+/// Of `releases` (the newest first), the ones new to a copy that last saw the notes of
+/// `since` and is now `this`: every one after `since` up to `this`. Nothing while `this`
+/// has no notes yet. `this` alone where which was seen is not known (`NONE_SEEN`).
+fn new_since(releases: Vec<Release>, since: VersionKey, this: VersionKey) -> Vec<Release> {
+    if !releases.iter().any(|release| release.version == this) {
+        return Vec::new();
+    }
+    let unknown = parse_version(NONE_SEEN) == Some(since);
+    releases
+        .into_iter()
+        .filter(|release| {
+            release.version <= this
+                && (release.version > since && !unknown || release.version == this)
+        })
+        .collect()
+}
+
+/// The notes to show as the window opens: this version's and those of the versions passed
+/// over since the notes were last seen, the first time after an update to it. `None` too
+/// when they could not be fetched or this version's are not written yet, and they are then
+/// looked for at the next opening. Goes online only when they are due, and blocks while it
+/// does. ⚠️ Never for a copy run from where it was built: it shares the file with the
+/// installed one.
+pub fn fetch_due() -> Option<News> {
     let this = this_version()?;
-    if !update::installed() || !due(&file(), this) {
+    if !update::installed() {
         return None;
     }
+    let since = due(&file(), this)?;
     let releases = release_notes::fetch()
         .inspect_err(|e| eprintln!("what's new could not be fetched: {e}"))
         .ok()?;
-    releases.into_iter().find(|release| release.version == this)
+    let releases = new_since(releases, since, this);
+    (!releases.is_empty()).then_some(News { since, releases })
 }
 
 /// The notes are on screen: never again for this version.
@@ -107,10 +137,10 @@ mod tests {
     #[test]
     fn a_new_install_is_shown_nothing() {
         let file = scratch("install");
-        assert!(!due(&file, THIS));
+        assert_eq!(due(&file, THIS), None);
         // It has word of its version from then on, so the next one's notes are due.
         assert_eq!(seen(&file), this_version());
-        assert!(due(&file, (99, 0, 0, true)));
+        assert_eq!(due(&file, (99, 0, 0, true)), this_version());
         let _ = fs::remove_file(&file);
     }
 
@@ -119,12 +149,12 @@ mod tests {
         let file = scratch("update");
         write(&file, "0.9.2").unwrap();
         // Asking does not use it up: notes not fetched are still due at the next opening.
-        assert!(due(&file, THIS));
-        assert!(due(&file, THIS));
+        assert_eq!(due(&file, THIS), Some((0, 9, 2, true)));
+        assert_eq!(due(&file, THIS), Some((0, 9, 2, true)));
         write(&file, "0.10.0").unwrap();
-        assert!(!due(&file, THIS));
+        assert_eq!(due(&file, THIS), None);
         // Back on an older version, which has nothing new in it.
-        assert!(!due(&file, (0, 9, 2, true)));
+        assert_eq!(due(&file, (0, 9, 2, true)), None);
         let _ = fs::remove_file(&file);
     }
 
@@ -133,12 +163,61 @@ mod tests {
         let file = scratch("first");
         // Applied at sign-in: noted then, and due when the window opens later.
         note_update(&file);
-        assert!(due(&file, THIS));
+        assert_eq!(due(&file, THIS), Some((0, 0, 0, true)));
         // Started by the updater with word already there: that stands.
         write(&file, "0.10.0").unwrap();
         note_update(&file);
-        assert!(!due(&file, THIS));
+        assert_eq!(due(&file, THIS), None);
         let _ = fs::remove_file(&file);
+    }
+
+    /// The versions of `releases`, as they are shown.
+    fn named(releases: &[Release]) -> Vec<String> {
+        releases
+            .iter()
+            .map(|release| release_notes::named(release.version))
+            .collect()
+    }
+
+    /// Releases with notes, the newest first, as GitHub's list is read.
+    fn published(versions: &[VersionKey]) -> Vec<Release> {
+        versions.iter().copied().map(Release::for_test).collect()
+    }
+
+    #[test]
+    fn every_release_passed_over_since_the_notes_last_seen_is_new() {
+        let releases = published(&[
+            (0, 14, 0, true),
+            (0, 13, 1, true),
+            (0, 13, 0, true),
+            (0, 12, 0, true),
+            (0, 11, 2, true),
+        ]);
+        let this = (0, 13, 1, true);
+        // On 0.12.0, then updated to 0.13.1: both of 0.13's, and not one newer than this.
+        assert_eq!(
+            named(&new_since(releases.clone(), (0, 12, 0, true), this)),
+            ["v0.13.1", "v0.13.0"]
+        );
+        // Already on 0.13.0: this one's alone.
+        assert_eq!(
+            named(&new_since(releases.clone(), (0, 13, 0, true), this)),
+            ["v0.13.1"]
+        );
+        // From a version that kept no word of the notes seen: this one's alone too.
+        assert_eq!(
+            named(&new_since(releases.clone(), (0, 0, 0, true), this)),
+            ["v0.13.1"]
+        );
+        // This one's notes not written yet: nothing, until they are.
+        let unwritten = published(&[(0, 13, 0, true), (0, 12, 0, true)]);
+        assert!(new_since(unwritten, (0, 12, 0, true), this).is_empty());
+        // One passed over with no notes is simply not there.
+        let gap = published(&[(0, 13, 1, true), (0, 12, 0, true)]);
+        assert_eq!(
+            named(&new_since(gap, (0, 11, 2, true), this)),
+            ["v0.13.1", "v0.12.0"]
+        );
     }
 
     #[test]
