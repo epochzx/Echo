@@ -1,20 +1,3 @@
-//! Echo's own updates, for a copy put in place by its installer (Velopack, in
-//! `%LOCALAPPDATA%\Echo`). A copy run from where it was built never updates: Velopack
-//! finds no installation around it, and every call here comes to nothing.
-//!
-//! Only the viewer goes online for one, and only to Echo's public repository, for its
-//! releases. An update is never applied with a session being recorded. On its
-//! own it is applied only at a cold start, with no recorder running: at sign-in and as the
-//! viewer is opened, before the recorder starts, the releases are looked at with no window
-//! open, and an update found is downloaded and applied there and then ([`fetch_cold`]),
-//! in a window that opens for it. Opened with the recorder running, the viewer only
-//! downloads one, and its top bar offers it. Asked for in the window, it goes ahead with a
-//! game open, and the replay buffer starts again empty.
-//!
-//! With Automatic Updates off (`System::auto_update`), none of that happens on its own:
-//! Echo looks only when Check for Updates is pressed in the settings, and applies only
-//! when Restart to Update is.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -35,69 +18,47 @@ use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 use crate::{link, system, work};
 
-/// Where releases are published: Echo's own repository. ⚠️ Read without a token, so an
-/// installed copy finds updates only while the repository is public.
+// unauthenticated, requires public repo
 const RELEASES: &str = "https://github.com/epochzx/Echo";
 const RELEASES_API: &str = "https://api.github.com/repos/epochzx/Echo/releases?per_page=10&page=1";
 
-/// How long a request for the releases' list or a release's feed may take. Short: both
-/// are small.
 const FEED_TIMEOUT_MS: u64 = 10_000;
 
-/// How long a package may take to download. Velopack holds the whole request to it, from
-/// its start to its last byte, so it is sized for the whole app, about 50 MB, on a slow
-/// connection. ⚠️ Never 0, which is no limit: [`fetch`] and [`check`] join the thread that
-/// downloads, and the viewer started at sign-in stays alive until it ends, so a stalled
-/// connection has to end too.
+// whole-transfer timeout for ~50 mb package, never 0 so stalled threads exit
 const DOWNLOAD_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
-/// Added to what the updater starts the new viewer with: a viewer started by it applies
-/// no update. Should the swap fail and the updater start the same version again, with the
-/// update still waiting, the viewer would otherwise apply it again, and again.
+// cli arg preventing update loop if swap fails and restarts same version
 pub const UPDATED: &str = "updated";
 
-/// Does what Velopack started the viewer for, before anything else. Its installer and
-/// updater start it with arguments of their own at install, update and uninstall, and it
-/// ends here then; it returns when the viewer was started for itself.
+// handles velopack lifecycle hooks and exits early when invoked by installer or updater
 pub fn take_part() {
     VelopackApp::build()
-        // Never on its own at a start: the viewer can be opened with a game open.
+        // never auto-apply at startup since game may be open
         .set_auto_apply_on_startup(false)
-        // As the installer puts this copy in place, never at an update.
+        // install only, not updates
         .on_after_install_fast_callback(|_| {
             let _ = system::start_with_windows_unless_set();
         })
         .on_before_uninstall_fast_callback(|_| {
-            // The recorder runs from the folder about to go, and Windows would go on
-            // starting a viewer that is not there. ⚠️ The recorder stopped is whichever
-            // runs, even another copy's.
+            // stop running recorder from uninstalling dir and remove startup entry
             link::stop_and_wait();
             let _ = system::forget_this_viewer();
         })
         .run();
 }
 
-/// Velopack's view of this copy, or `None` when it was not installed.
 fn manager() -> Option<UpdateManager> {
     UpdateManager::new(GithubReleases::new(), None, None).ok()
 }
 
-/// Whether this copy was put in place by its installer.
 pub fn installed() -> bool {
     manager().is_some()
 }
 
-/// Our own GitHub releases source for Velopack. Velopack's built-in `GithubSource`
-/// downloads `releases.<channel>.json` from all 10 latest releases sequentially with no
-/// connection pooling or timeouts, which can outlast [`ANSWER_PATIENCE`].
-///
-/// This checks `/releases/latest/download/releases.<channel>.json` first (one request,
-/// outside GitHub's 60/hr API limit). If the latest release is no newer than what is
-/// installed, the check ends there. Only when a newer release exists does it list recent
-/// releases from the GitHub API and fetch intermediate feeds in parallel for multi-step
-/// delta updates, caching asset download URLs so downloading makes no second API call.
+// checks latest release feed directly first to avoid github api rate limit
+// fetches api and intermediate feeds in parallel only when update exists for delta chaining
 struct GithubReleases {
-    /// Cached `asset filename (lowercase) -> browser_download_url`, newest release first.
+    // cached lowercase filename -> download url, newest release first
     assets: Mutex<HashMap<String, String>>,
 }
 
@@ -109,8 +70,7 @@ impl GithubReleases {
     }
 }
 
-/// Parsed semver key for comparing release tags and feed versions without an extra crate:
-/// `(major, minor, patch, stable)` where `stable` is true when there is no `-prerelease`.
+// (major, minor, patch, stable) where stable means no prerelease tag
 pub type VersionKey = (u64, u64, u64, bool);
 
 pub fn parse_version(text: &str) -> Option<VersionKey> {
@@ -153,9 +113,7 @@ fn latest_url(file: &str) -> String {
     format!("{RELEASES}/releases/latest/download/{file}")
 }
 
-/// What we extract from GitHub's `/releases` list: every asset's download URL (newest
-/// release first) and the feed URLs for intermediate releases between `installed` and
-/// `latest` that still need to be fetched for delta chaining.
+// extracts asset urls and intermediate release feed urls needed for delta chaining
 fn plan_intermediate_feeds(
     releases_json: &str,
     feed_file: &str,
@@ -192,8 +150,7 @@ fn plan_intermediate_feeds(
                 feed_url = Some(url.to_owned());
             }
         }
-        // Only fetch intermediate feeds for releases strictly newer than what is installed
-        // and not already covered by `/releases/latest/download`.
+        // skip installed, older, and already-fetched latest feed
         let needed = match tag_version {
             Some(version) => version > installed && Some(version) != latest,
             None => true,
@@ -231,10 +188,7 @@ impl UpdateSource for GithubReleases {
             return Ok(feed);
         }
 
-        // A newer release exists: ask the GitHub API for recent releases so multi-hop
-        // delta updates can chain across intermediate versions and downloads skip a second
-        // API call. If the API is unavailable or rate-limited, the latest feed alone still
-        // updates cleanly (falling back to a full package if more than one release behind).
+        // fetch api for delta chain and cached download urls, falling back to latest full package on error
         let api_options = http_options("application/vnd.github.v3+json", FEED_TIMEOUT_MS);
         let Ok(releases_json) =
             velopack::download::download_url_as_string(RELEASES_API, Some(&api_options))
@@ -295,31 +249,23 @@ impl UpdateSource for GithubReleases {
     }
 }
 
-/// Whether updates are looked for and applied on their own: Automatic Updates in the
-/// settings. A settings file that cannot be read counts as on, as a missing one does: an
-/// update may be what reads it again.
+// unreadable settings default to enabled so updates can still recover
 pub fn automatic(settings: &Result<Config, ConfigError>) -> bool {
     settings
         .as_ref()
         .map_or(true, |config| config.system.auto_update)
 }
 
-/// How long a cold start waits for the releases to answer before it opens without an
-/// update.
+// cold start timeout waiting for release check
 const ANSWER_PATIENCE: Duration = Duration::from_secs(5);
 
-/// How long a cold start then waits for an update the releases name to download: a delta
-/// is about 2 MB, the whole app about 50.
+// cold start timeout waiting for package download
 const DOWNLOAD_PATIENCE: Duration = Duration::from_secs(30);
 
-/// The cold start's look, when it was made: [`fetch`] takes its answer rather than asking
-/// again, and waits for it if it is still downloading. Two downloads at once would not do:
-/// Velopack lets one run, and the other fails as if nothing were waiting.
+// shared cold-start check thread so velopack never runs two concurrent downloads
 static COLD: Mutex<Option<JoinHandle<Option<String>>>> = Mutex::new(None);
 
-/// Looks for a newer release and downloads it, to be applied later. The version now
-/// waiting, if any: one downloaded before counts. `None` too when this copy was not
-/// installed or the releases cannot be reached. Blocks while it downloads.
+// blocks until check and download finish, reusing cold-start thread if active
 pub fn fetch() -> Option<String> {
     let cold = COLD.lock().ok().and_then(|mut cold| cold.take());
     match cold {
@@ -328,35 +274,24 @@ pub fn fetch() -> Option<String> {
     }
 }
 
-/// At a cold start, before the recorder starts and the window shows: looks for a newer
-/// release and downloads it, so that [`apply`] straight after finds it waiting. Waits up to
-/// [`ANSWER_PATIENCE`] for the releases to answer, then, for an update they name, up to
-/// [`DOWNLOAD_PATIENCE`] for it to download. Past either, it gives up waiting and the look
-/// goes on unseen, for [`fetch`] to finish: the window offers the update when it is down,
-/// and the next cold start applies it.
+// blocks up to answer/download timeouts; thread keeps running in background if exceeded
 pub fn fetch_cold() {
     wait_cold(&look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, |_| {});
 }
 
-/// What a cold start that opens the window finds when it asks the releases first, before
-/// GPUI creates its message loop: an update whose download has begun, one downloaded
-/// earlier that is waiting to be applied, or nothing.
 pub enum ColdStart {
     Downloading(String, ColdDownload),
     Installing(String),
     Nothing,
 }
 
-/// The rest of a cold start's download, after the first answer named its version.
 pub struct ColdDownload {
     heard: Receiver<Heard>,
     until: Instant,
 }
 
 impl ColdStart {
-    /// Asks the releases for a newer version before GPUI starts its message loop, waiting
-    /// up to [`ANSWER_PATIENCE`] for the first answer. Keeping the check before the
-    /// message loop keeps Windows' startup foreground right until the window opens.
+    // runs before gpui message loop so windows keeps startup foreground right
     pub fn look() -> Self {
         Self::from(look_cold(), ANSWER_PATIENCE, DOWNLOAD_PATIENCE, waiting)
     }
@@ -386,8 +321,6 @@ impl ColdStart {
 }
 
 impl ColdDownload {
-    /// Waits for the download to finish, telling `tell` each progress update heard.
-    /// Returns whether it finished before its deadline.
     pub fn wait(self, mut tell: impl FnMut(Heard)) -> bool {
         loop {
             let left = self.until.saturating_duration_since(Instant::now());
@@ -400,18 +333,14 @@ impl ColdDownload {
     }
 }
 
-/// What a cold start's look says as it goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {
-    /// The releases named this newer version, and its download begins.
     Named(String),
-    /// Nothing newer, or the releases could not be reached.
     Nothing,
-    /// How much of the download is down, from 0 to 100.
+    // download progress 0..=100
     Down(i16),
 }
 
-/// Starts a cold start's look on a thread of its own, kept for [`fetch`]: what it says.
 fn look_cold() -> Receiver<Heard> {
     let (said, heard) = mpsc::channel();
     let looking = std::thread::spawn(move || look(Some(said)));
@@ -421,8 +350,7 @@ fn look_cold() -> Receiver<Heard> {
     heard
 }
 
-/// [`fetch`]'s work, telling `said` what the releases named and how its download goes:
-/// its end, dropped, says the download is over.
+// channel close signals package verification and rename are complete
 fn look(said: Option<Sender<Heard>>) -> Option<String> {
     let manager = manager()?;
     match manager.check_for_updates() {
@@ -430,9 +358,7 @@ fn look(said: Option<Sender<Heard>>) -> Option<String> {
             let progress = said.as_ref().map(|said| {
                 let _ = said.send(Heard::Named(update.TargetFullRelease.Version.clone()));
                 let (down, heard) = mpsc::channel();
-                // Passed on until the download drops its end. ⚠️ A copy: Velopack drops
-                // its end before it checks and renames the package, and only `said`
-                // dropped as this look returns says the update is waiting.
+                // clone sender because velopack drops progress channel before verifying and renaming package
                 let said = said.clone();
                 std::thread::spawn(move || {
                     for share in heard {
@@ -441,7 +367,6 @@ fn look(said: Option<Sender<Heard>>) -> Option<String> {
                 });
                 down
             });
-            // A failed download leaves nothing waiting, and is tried again next time.
             let _ = manager.download_updates(&update, progress);
         }
         _ => {
@@ -455,8 +380,6 @@ fn look(said: Option<Sender<Heard>>) -> Option<String> {
         .map(|waiting| waiting.Version)
 }
 
-/// Waits on a look ([`look`]) as a cold start does: for its answer, then for a download it
-/// names, telling `tell` each thing heard. Whether the look ended in time.
 fn wait_cold(
     heard: &Receiver<Heard>,
     answer: Duration,
@@ -464,7 +387,6 @@ fn wait_cold(
     mut tell: impl FnMut(Heard),
 ) -> bool {
     match heard.recv_timeout(answer) {
-        // An update named: its download is over when the look ends.
         Ok(named @ Heard::Named(_)) => {
             tell(named);
             let until = Instant::now() + download;
@@ -477,22 +399,19 @@ fn wait_cold(
                 }
             }
         }
-        // Nothing newer, or the releases could not be reached: nothing to wait for.
         Ok(heard) => {
             tell(heard);
             true
         }
-        // Ended without a word: this copy was not installed.
+        // closed without message means not installed
         Err(RecvTimeoutError::Disconnected) => true,
         Err(RecvTimeoutError::Timeout) => false,
     }
 }
 
-/// As [`fetch`], for Check for Updates: why nothing was found, when it was not that there
-/// is nothing newer. Blocks while it downloads.
 pub fn check() -> Result<Option<String>, String> {
     let manager = manager().ok_or("this copy of Echo was not installed")?;
-    // A cold start's download still going would hold Velopack's lock: it ends first.
+    // wait for cold-start download to release velopack lock
     if let Some(looking) = COLD.lock().ok().and_then(|mut cold| cold.take()) {
         let _ = looking.join();
     }
@@ -509,27 +428,23 @@ pub fn check() -> Result<Option<String>, String> {
         .map(|waiting| waiting.Version))
 }
 
-/// The version downloaded and waiting to be applied, if any, without going online.
+// pending version already downloaded locally
 pub fn waiting() -> Option<String> {
     manager()?
         .get_update_pending_restart()
         .map(|waiting| waiting.Version)
 }
 
-/// Whether an update may be applied with the recorder in this state (`link::look`): none
-/// running, or one with no game open and no session being written to a file. One that has
-/// not said yet is not known to be idle.
+// safe for auto-apply: no game open, no active session, recorder status known
 pub fn may_apply(recorder: Option<Option<&Status>>) -> bool {
     match recorder {
         None => true,
         Some(None) => false,
-        Some(Some(status)) => status.game.is_none() && !status.session,
+        Some(Some(status)) => status.game.is_none() && status.games.is_empty() && !status.session,
     }
 }
 
-/// Whether an update the user asked for in the window may be applied with the recorder in
-/// this state: as [`may_apply`], but a game open does not hold it. A session being written
-/// still does, even one started on its own with the game.
+// safe for manual apply: allows open game but still blocks during session recording
 pub fn may_apply_asked(recorder: Option<Option<&Status>>) -> bool {
     match recorder {
         None => true,
@@ -538,12 +453,7 @@ pub fn may_apply_asked(recorder: Option<Option<&Status>>) -> bool {
     }
 }
 
-/// Applies the update that is waiting: `asked` when the user pressed for it in the window
-/// ([`may_apply_asked`]), otherwise only with the recorder idle ([`may_apply`]). The
-/// recorder is stopped first, since the updater replaces the folder it runs from; once the
-/// viewer has ended, the updater swaps the files in and starts the new viewer with `again`
-/// and [`UPDATED`]. On `Ok` the caller ends the viewer at once with [`end`], and the
-/// viewer is ended after [`END_PATIENCE`] if the caller has not.
+// stops recorder, spawns updater to restart with args + updated flag, schedules hard exit
 pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     let manager = manager().ok_or("this copy of Echo was not installed")?;
     let waiting = manager
@@ -560,7 +470,7 @@ pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     if !link::stop_and_wait() {
         return Err("the recorder did not stop, so the update waits".into());
     }
-    // Begun while the recorder was stopping: the viewer ends outright, and would cut it off.
+    // recheck after recorder stop since viewer exits hard
     if work::under_way() {
         return Err("a clip is being saved, so the update waits".into());
     }
@@ -571,30 +481,20 @@ pub fn apply(again: &[&str], asked: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// How long the viewer may go on once the updater has been started. The updater waits
-/// 60 s for the viewer to be gone, with the window still saying "Installing", then kills
-/// it: a viewer whose window's thread has not ended it by now is ended from here. Long
-/// enough for the window's place to be kept first.
+// fallback timeout before hard exit, well within updater 60s wait
 const END_PATIENCE: Duration = Duration::from_secs(2);
 
-/// Ends the viewer, for the updater that waits for it to be gone. The process is ended
-/// outright: not by quitting the window's message loop, and not by leaving as a program
-/// ordinarily does, which runs what every library has left to do as it is unloaded.
-/// Either can take longer than the updater waits. Nothing the viewer holds needs putting
-/// away: its files are written as they change.
+// hard exit skips message loop and dll teardown so updater never times out
 pub fn end() {
-    // The updater opens the new viewer, not the user: the right to put a window in front
-    // goes with it.
+    // grant foreground right so updater can raise new viewer
     link::hand_on_the_front();
     unsafe {
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
-    // Only if Windows refused that.
+    // fallback if terminate process fails
     std::process::exit(0)
 }
 
-/// Calls `end` once `limit` has passed, on a thread of its own, whatever the rest of the
-/// viewer is doing.
 fn end_within(limit: Duration, end: impl FnOnce() + Send + 'static) -> JoinHandle<()> {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
@@ -602,7 +502,6 @@ fn end_within(limit: Duration, end: impl FnOnce() + Send + 'static) -> JoinHandl
     })
 }
 
-/// What the updater starts the new viewer with.
 fn started_with(again: &[&str]) -> Vec<String> {
     again
         .iter()
@@ -633,37 +532,36 @@ mod tests {
 
     #[test]
     fn an_update_waits_for_the_game_and_the_session() {
-        // No recorder, or one keeping only the desktop for clips: the update goes ahead.
         assert!(may_apply(None));
         assert!(may_apply(Some(Some(&status(None, false)))));
-        // A game open, or a session being written, even of the desktop: it waits.
         assert!(!may_apply(Some(Some(&status(Some(7), false)))));
         assert!(!may_apply(Some(Some(&status(None, true)))));
-        // A recorder that has not said what it is doing yet is not known to be idle.
         assert!(!may_apply(Some(None)));
+        // A game still open while clipping Desktop in Hybrid mode also holds an update.
+        let mut desktop_with_game = status(None, false);
+        desktop_with_game.games.push(echo_core::control::OpenGame {
+            process: 7,
+            title: "Wardogs".into(),
+        });
+        assert!(!may_apply(Some(Some(&desktop_with_game))));
     }
 
     #[test]
     fn an_update_asked_for_goes_ahead_with_a_game_but_waits_for_the_session() {
         assert!(may_apply_asked(None));
         assert!(may_apply_asked(Some(Some(&status(None, false)))));
-        // A game open: the user asked, so it goes ahead.
         assert!(may_apply_asked(Some(Some(&status(Some(7), false)))));
-        // A session being written, of a game or the desktop: it waits.
         assert!(!may_apply_asked(Some(Some(&status(Some(7), true)))));
         assert!(!may_apply_asked(Some(Some(&status(None, true)))));
         assert!(!may_apply_asked(Some(None)));
     }
 
-    /// The new viewer is started as the old one was, and told it was started by an update.
     #[test]
     fn the_new_viewer_is_told_it_was_updated() {
         assert_eq!(started_with(&[]), [UPDATED]);
         assert_eq!(started_with(&["settings"]), ["settings", UPDATED]);
     }
 
-    /// A viewer that has started the updater is ended when its time is up, from a thread
-    /// that waits on nothing else of the viewer's.
     #[test]
     fn a_viewer_that_started_the_updater_is_ended_when_its_time_is_up() {
         let (said, heard) = mpsc::channel();
@@ -675,17 +573,15 @@ mod tests {
             .recv_timeout(LONG)
             .expect("the viewer was never ended");
         assert!(after >= SHORT);
-        // Well inside the updater's own 60 s wait.
+        // well inside updater 60s wait
         assert!(END_PATIENCE < Duration::from_secs(10));
     }
 
-    /// A package's limit covers its whole transfer, so it leaves the whole app room on a
-    /// slow connection, and is far longer than a feed's.
     #[test]
     fn a_package_has_time_to_download_on_a_slow_connection() {
         let package = Duration::from_millis(DOWNLOAD_TIMEOUT_MS);
         let feed = Duration::from_millis(FEED_TIMEOUT_MS);
-        // The whole app, about 50 MB, at 1 Mbps: 400 megabits, a second each.
+        // ~50 mb at 1 mbps = 400s
         let needed = Duration::from_secs(50 * 8);
         assert!(package >= 2 * needed);
         assert!(package >= 60 * feed);
@@ -694,8 +590,6 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
     const SHORT: Duration = Duration::from_millis(50);
 
-    /// A look as a cold start makes it, saying `first` after `answer`, then how the
-    /// download goes, and ending after `download` more.
     fn looking(first: Option<Heard>, answer: Duration, download: Duration) -> Receiver<Heard> {
         let (said, heard) = mpsc::channel();
         std::thread::spawn(move || {
@@ -717,7 +611,6 @@ mod tests {
         Some(Heard::Named("9.9.9".into()))
     }
 
-    /// Waits, and what was heard on the way.
     fn wait(heard: &Receiver<Heard>, answer: Duration, download: Duration) -> (bool, Vec<Heard>) {
         let mut told = Vec::new();
         let ended = wait_cold(heard, answer, download, |heard| told.push(heard));
@@ -728,7 +621,6 @@ mod tests {
     fn a_cold_start_waits_for_an_update_to_download() {
         let (ended, told) = wait(&looking(named(), SHORT, SHORT), LONG, LONG);
         assert!(ended);
-        // The screen hears the version, then the download's progress.
         assert_eq!(
             told,
             [
@@ -741,7 +633,7 @@ mod tests {
 
     #[test]
     fn a_cold_start_waits_for_nothing_when_nothing_is_newer() {
-        // Nothing newer: it goes on at once, not when the look ends.
+        // returns immediately without waiting for thread exit
         let (ended, told) = wait(
             &looking(Some(Heard::Nothing), Duration::ZERO, LONG),
             LONG,
@@ -749,7 +641,7 @@ mod tests {
         );
         assert!(ended);
         assert_eq!(told, [Heard::Nothing]);
-        // Not installed: the look ends without a word.
+        // channel closes empty when not installed
         let (ended, told) = wait(&looking(None, Duration::ZERO, Duration::ZERO), LONG, LONG);
         assert!(ended);
         assert!(told.is_empty());
@@ -757,15 +649,12 @@ mod tests {
 
     #[test]
     fn a_cold_start_gives_up_on_slow_releases() {
-        // The releases slow to answer.
         assert!(!wait(&looking(named(), LONG, Duration::ZERO), SHORT, LONG).0);
-        // An update slow to download, though its progress keeps coming.
         assert!(!wait(&looking(named(), Duration::ZERO, LONG), LONG, SHORT).0);
     }
 
     #[test]
     fn a_cold_start_decides_its_window_before_the_download_finishes() {
-        // A newer release opens straight away on Downloading and streams the rest.
         match ColdStart::from(looking(named(), SHORT, SHORT), LONG, LONG, || None) {
             ColdStart::Downloading(version, download) => {
                 assert_eq!(version, "9.9.9");
@@ -775,14 +664,12 @@ mod tests {
             }
             _ => panic!("expected Downloading"),
         }
-        // Nothing newer, with one downloaded earlier, opens straight away on Installing.
         assert!(matches!(
             ColdStart::from(looking(Some(Heard::Nothing), Duration::ZERO, LONG), LONG, LONG, || {
                 Some("9.9.9".into())
             }),
             ColdStart::Installing(version) if version == "9.9.9"
         ));
-        // Nothing newer and nothing waiting opens the viewer.
         assert!(matches!(
             ColdStart::from(
                 looking(Some(Heard::Nothing), Duration::ZERO, LONG),
@@ -792,7 +679,6 @@ mod tests {
             ),
             ColdStart::Nothing
         ));
-        // Releases slow to answer still open on Installing if one was downloaded earlier.
         assert!(matches!(
             ColdStart::from(looking(named(), LONG, Duration::ZERO), SHORT, LONG, || {
                 Some("9.9.9".into())
@@ -801,8 +687,6 @@ mod tests {
         ));
     }
 
-    /// Run from where it was built, the viewer is no installed copy: nothing is looked
-    /// for, nothing waits and nothing is applied, and nothing goes online.
     #[test]
     fn a_copy_that_was_not_installed_never_updates() {
         assert!(manager().is_none());
@@ -810,7 +694,6 @@ mod tests {
         assert_eq!(fetch(), None);
         assert_eq!(fetch(), None);
         assert_eq!(waiting(), None);
-        // Asked for, it says why rather than that Echo is up to date.
         assert!(check().is_err());
         assert!(apply(&[], false).is_err());
         assert!(apply(&[], true).is_err());
@@ -822,7 +705,6 @@ mod tests {
         let mut off = Config::default();
         off.system.auto_update = false;
         assert!(!automatic(&Ok(off)));
-        // A file that cannot be read does not keep the update that may fix it away.
         assert!(automatic(&Err(ConfigError::Read {
             path: Default::default(),
             source: std::io::Error::other("locked"),
@@ -904,7 +786,6 @@ mod tests {
                 ]
             }
         ]"#;
-        // One release behind (0.9.0 -> 0.9.1): no intermediate feeds needed, latest is already fetched.
         let (assets, feeds) = plan_intermediate_feeds(
             json,
             "releases.win.json",
@@ -918,7 +799,6 @@ mod tests {
             Some("https://example/0.9.1/delta")
         );
 
-        // Two releases behind (0.8.0 -> 0.9.1): only 0.9.0 is fetched as an intermediate feed.
         let (_, feeds) = plan_intermediate_feeds(
             json,
             "releases.win.json",

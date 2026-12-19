@@ -1,5 +1,3 @@
-//! The background process that runs while a game is open.
-
 mod aac;
 mod audio;
 mod buffer;
@@ -40,7 +38,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use echo_core::config::{ClipTarget, Config, Hotkeys, PcAudio};
-use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, Status};
+use echo_core::control::{GAMES_LISTED, OpenGame, PICTURE_PATH, RELOAD, SWITCH_DESKTOP, Status};
 use echo_core::displays::{self, Shown};
 use echo_core::games;
 use echo_core::library::{ClipTime, Library, Tidied, claim, free_name};
@@ -75,16 +73,16 @@ const USAGE: &str = "usage: echo-recorder          watch for games and record un
        echo-recorder stop     stop the running recorder
        echo-recorder replace  stop the running recorder and take its place as it goes";
 
-/// Triggers closer together than this make one clip.
+// debounce interval between clips
 const CLIP_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// How often the recorder looks at which app is in front.
+// foreground poll interval
 const LOOK: Duration = Duration::from_secs(1);
 
-/// How long nothing must have written to an unfinished file for it to have been left behind.
+// idle age before unfinished file counts as abandoned
 const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
 
-/// The stop event, for the console handler, which Windows calls on a thread of its own.
+// stop event handle for console ctrl handler
 static STOP: AtomicIsize = AtomicIsize::new(0);
 
 fn main() -> ExitCode {
@@ -123,14 +121,10 @@ fn signal(event: &str) -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Watches for games and records until stopped. `replace` takes the running recorder's
-/// place instead of refusing to start beside it.
 fn record(replace: bool) -> Result<(), Box<dyn Error>> {
-    // Read first, so a settings file this one cannot use leaves the running one running
-    // rather than stopping it for none.
+    // validate config before stopping existing recorder
     Config::load(&Config::path())?;
     let mut control = if replace {
-        // Its log is the one before's, written on: what follows is this one's.
         let Some(control) = Control::replace()? else {
             println!("--- called off before the recorder before had gone ---");
             return Ok(());
@@ -143,7 +137,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         };
         control
     };
-    // Read once the place is taken: the one before may have changed it as it went.
+    // reload after claim in case prior recorder updated config
     let mut config = Config::load(&Config::path())?;
     com::enter_apartment();
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
@@ -151,7 +145,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     let mut library = Library::new(&config.library_dir);
     make_folders(&library);
     room::keep(&library, &config.storage);
-    // What a recorder that was killed may have left of a buffer on the drive.
+    // clean leftover spill files from crash
     spill::sweep(&config.library_dir);
     tidy(&library);
     let [clip_key, record_key] = hotkeys(&config);
@@ -164,6 +158,12 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     announce(&config, &library);
     let mut watch = Watch::new();
     watch.hold(!config.recording.switch);
+    watch.allow_desktop(
+        effective_target(
+            config.capture.target,
+            platform::supports_borderless_capture(),
+        ) == ClipTarget::Hybrid,
+    );
     watch.exclude(&config.games.excluded);
     watch.look();
     let mut session = Session::default();
@@ -176,8 +176,6 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
     let mut last_clip: Option<Instant> = None;
     let mut last_look = Instant::now();
     loop {
-        // A session's file starting or ending is heard, whatever started or ended it. One
-        // that started by itself has a switch of its own in the settings.
         if let Some((cue, alone)) = cue_for(session.heard, session.recording(), session.whole.keyed)
         {
             if alone {
@@ -187,7 +185,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             }
             session.heard = !session.heard;
         }
-        // The events waited on, each known below by its place here. Stop is the second.
+        // indices match events vec; stop is index 1
         const CLIP: usize = 0;
         const RELOAD: usize = 2;
         const SWITCH: usize = 3;
@@ -204,8 +202,6 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         let woken = wait(&events, LOOK.saturating_sub(last_look.elapsed()));
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(CLIP)) {
             last_look = Instant::now();
-            // The note lists the open games too, so it is written again whenever they
-            // change, whether or not what is recorded did.
             let locked = locked();
             if watch.look()
                 || session.display_moved(&watch, &config, locked)
@@ -235,14 +231,9 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 match recorder.clip() {
                     Ok(clip) if clip.frames.is_empty() => println!("nothing recorded yet"),
                     Ok(clip) => {
-                        // Heard as soon as the clip is taken: writing it to a hard drive
-                        // takes most of a second. Its sound ends within a sound frame
-                        // (21 ms) of its last picture, before the key, so little if any of
-                        // the sound played now is in it.
+                        // play cue immediately; audio already ended before key press
                         cues::play(Cue::ClipSaved);
-                        // In a session being recorded whole, the clip is marked too.
                         recorder.bookmark(&clip);
-                        // The viewer has a card for it from now until it is saved.
                         let length = u64::try_from(clip.length() / (SECOND / 1000)).unwrap_or(0);
                         let id = session.saved.asked(&target.title, length);
                         let path = library.clip_path(&target.title, &local_time());
@@ -254,7 +245,6 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                     Err(e) => eprintln!("clip not saved: {e}"),
                 }
             }
-            // The record key: the whole session to a file from now on, or no longer.
             Wake::Event(RECORD) => {
                 session.record_or_stop(&library);
                 control.publish(&session.status(&watch, &config));
@@ -268,8 +258,7 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                 };
-                // A buffer kept on the drive, in part or whole, moves to the new capture
-                // folder's.
+                // restart if on-disk buffer root moved
                 let moved =
                     changed.library_dir != config.library_dir && changed.capture.buffers_on_drive();
                 let anew =
@@ -277,39 +266,48 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 let old = std::mem::replace(&mut config, changed);
                 library = Library::new(&config.library_dir);
                 make_folders(&library);
-                // A lower limit deletes nothing now: only once the next file is saved.
+                // enforced on next save
                 room::keep(&library, &config.storage);
                 watch.hold(!config.recording.switch);
-                // A game excluded is let go of at once, and one no longer excluded is seen
-                // now if it is the one in front.
+                watch.allow_desktop(
+                    effective_target(
+                        config.capture.target,
+                        platform::supports_borderless_capture(),
+                    ) == ClipTarget::Hybrid,
+                );
                 watch.exclude(&config.games.excluded);
                 watch.look();
-                // A recording under way stops before starting over with the new settings
-                // (DXGI Desktop Duplication refuses a second session on the same monitor
-                // in one process); if the new settings cannot start, the old ones resume.
+                // stop before restart since desktop duplication rejects two sessions on one monitor
                 if let Err(e) = session.follow(&watch, &config, &library, anew.then_some(&old)) {
                     eprintln!("settings not applied: {e}");
                     config.capture = old.capture;
                     config.audio = old.audio;
+                    watch.allow_desktop(
+                        effective_target(
+                            config.capture.target,
+                            platform::supports_borderless_capture(),
+                        ) == ClipTarget::Hybrid,
+                    );
                 }
                 keys::rebind(&hotkeys(&config));
                 announce(&config, &library);
-                // A change of how loud the sounds are is heard as it is made.
                 if cues::set(&config.sounds) {
                     cues::sample();
                 }
                 control.publish(&session.status(&watch, &config));
             }
-            // Another of the open games was picked in the viewer.
             Wake::Event(SWITCH) => {
-                if watch.play(control.wanted()) {
+                let switched = match control.wanted() {
+                    SWITCH_DESKTOP => watch.play_desktop(),
+                    process => watch.play(process),
+                };
+                if switched {
                     if let Err(e) = session.follow(&watch, &config, &library, None) {
                         eprintln!("cannot record: {e}");
                     }
                     control.publish(&session.status(&watch, &config));
                 }
             }
-            // A clip's save started or ended.
             Wake::Event(SAVED) => control.publish(&session.status(&watch, &config)),
             Wake::Event(_) | Wake::Failed => break,
             Wake::Messages => pump_messages(),
@@ -317,44 +315,37 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Mark stopping before hiding the tray icon so a viewer opened straight after Exit
-    // waits for teardown to finish instead of taking this process for a running recorder.
+    // mark stopping before hiding tray so viewer waits for teardown
     control.mark_stopping();
-    // The icon goes at once, whatever stopped the recorder. Its thread is let go of only
-    // at the end: Windows signing out waits on it until every file is whole.
+    // hide icon immediately, drop tray after finalize so sign-out waits
     if let Some(tray) = &tray {
         tray.hide();
     }
-    // Windows waits only so long for that: a session's file is made whole first.
+    // finalize session file first during windows shutdown
     if ENDING.load(Ordering::Acquire) {
         session.stop();
         session::finish();
     }
-    // Clips already asked for are written before leaving.
     drop(clips);
     let _ = saver.join();
     session.stop();
-    // A session being recorded whole has ended with it, and its file is made whole.
     session::finish();
-    // Windows may end the process from here.
+    // unblock windows shutdown wait
     FINISHED.tell();
     drop(tray);
     unsafe { MFShutdown()? };
     Ok(())
 }
 
-/// Whether the recorder is stopping because Windows is signing out or shutting down.
+// true during windows sign-out or shutdown
 static ENDING: AtomicBool = AtomicBool::new(false);
 
-/// Told once every file is whole, for a thread holding Windows back from ending the process.
+// signaled once all files finalize
 static FINISHED: Finished = Finished::new();
 
-/// How long Windows is held back from ending the process while files are made whole.
-/// Windows offers to end it anyway after a few seconds; this only bounds the wait if the
-/// run loop never gets there.
+// max shutdown wait for finalization
 const END_PATIENCE: Duration = Duration::from_secs(20);
 
-/// Whether the recorder has finished: every clip and file whole.
 struct Finished {
     done: Mutex<bool>,
     told: Condvar,
@@ -373,7 +364,6 @@ impl Finished {
         self.told.notify_all();
     }
 
-    /// Waits until told, or `at_most`. True if told.
     fn wait(&self, at_most: Duration) -> bool {
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
         let (done, _) = self
@@ -384,10 +374,7 @@ impl Finished {
     }
 }
 
-/// Windows is signing out or shutting down, and ends the process once this returns: has
-/// the run loop stop, and waits until it has made every file whole. A session's file not
-/// finalised is a `.mp4.partial` no player opens. Called on the tray's thread
-/// (`WM_ENDSESSION`) or the console's (closed, signed out, shut down).
+// signals stop and blocks shutdown handler until files finalize
 pub fn end_for_windows() {
     ENDING.store(true, Ordering::Release);
     let _ = unsafe { SetEvent(HANDLE(STOP.load(Ordering::Acquire) as _)) };
@@ -396,11 +383,7 @@ pub fn end_for_windows() {
     }
 }
 
-/// The sound for a session's file having started or ended since it was last looked at:
-/// `was` then, `is` now. None for a file that ended with another started in its place, as
-/// when the recording starts over. With the sound, whether the file started by itself
-/// (not `keyed`): that one is switched apart from one the record key starts, as a game
-/// opening is not something the user did to the recorder.
+// returns (cue, started automatically) on session state edge
 fn cue_for(was: bool, is: bool, keyed: bool) -> Option<(Cue, bool)> {
     match (was, is) {
         (false, true) => Some((Cue::RecordingStarted, !keyed)),
@@ -409,10 +392,7 @@ fn cue_for(was: bool, is: bool, keyed: bool) -> Option<(Cue, bool)> {
     }
 }
 
-/// The keys listened for: the clip key, then the record key. The record key is not
-/// listened for while it is the clip key too, which then only clips. Where the two are
-/// the same keys, one pressed and one held, both are, and the one pressed acts only as
-/// its key comes up (`Hotkey::waits_for`): until then it could be either.
+// [clip, record]; drops record if identical to clip
 fn hotkeys(config: &Config) -> [Option<keys::Heard>; 2] {
     let Hotkeys { clip, record } = config.hotkeys;
     [
@@ -421,8 +401,6 @@ fn hotkeys(config: &Config) -> [Option<keys::Heard>; 2] {
     ]
 }
 
-/// Makes the clip folder's `Clips` and `Recordings`. One that cannot be made (a drive
-/// unplugged) is made by the first file saved there, or says why that failed.
 fn make_folders(library: &Library) {
     if let Err(e) = library.make_folders() {
         eprintln!(
@@ -432,9 +410,7 @@ fn make_folders(library: &Library) {
     }
 }
 
-/// Names or deletes the files among the clips that a recorder or a viewer ended part of the
-/// way left there (`Library::tidy`). On a thread of its own: a large library on a slow
-/// drive must not hold the first recording up.
+// background cleanup so large libraries do not delay first capture
 fn tidy(library: &Library) {
     let library = library.clone();
     let work = move || {
@@ -503,8 +479,7 @@ fn announce(config: &Config, library: &Library) {
     );
 }
 
-/// The capture target this copy of Windows can record: Windows 10 captures via Desktop
-/// Duplication (whole display only), so Game only and Hybrid fall back to Entire screen.
+// falls back to desktop without borderless capture
 fn effective_target(target: ClipTarget, borderless_capture: bool) -> ClipTarget {
     if borderless_capture {
         target
@@ -513,39 +488,28 @@ fn effective_target(target: ClipTarget, borderless_capture: bool) -> ClipTarget 
     }
 }
 
-/// What a recording is of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
-    /// What its clips are filed under: the game's title, or "Desktop".
     title: String,
-    /// The one window recorded, and its size then. `None` for the whole display.
+    // none for full display
     window: Option<isize>,
     size: (i32, i32),
-    /// The display recorded whole, where there is no window.
     display: Option<Shown>,
-    /// The monitor the game's window is on, tracked only under Desktop Duplication so
-    /// moving a game to another monitor follows it.
+    // tracked under desktop duplication to follow monitor moves
     monitor: Option<isize>,
-    /// The game's process, for recording its sound alone.
     process: Option<u32>,
 }
 
-/// The game played, as far as what is recorded goes. In Hybrid a game with no window to
-/// record is no game: the whole display is recorded, as with none open, so there is
-/// always something to clip, and a session's file that was the game's ends as it does
-/// when the game closes. Its process may go on for good after its window has gone.
+// in hybrid mode, windowless game falls back to desktop
 fn recorded(game: Option<&Game>, target: ClipTarget) -> Option<&Game> {
     game.filter(|game| target != ClipTarget::Hybrid || game.window.is_some())
 }
 
-/// Whether the PC is on its lock screen. A display's capture begun there shows only the
-/// pointer, black behind it, and goes on so after the PC is unlocked. Unlocked where
-/// Windows will not say.
+// false if windows refuses query
 fn locked() -> bool {
     lock_state() == Some(true)
 }
 
-/// Whether this session is locked, as Windows says.
 fn lock_state() -> Option<bool> {
     let mut data = windows::core::PWSTR::null();
     let mut bytes = 0;
@@ -574,15 +538,11 @@ fn lock_state() -> Option<bool> {
     }
 }
 
-/// Whether a recording of the whole display begun on the lock screen is to start over,
-/// now that the PC is unlocked.
+// lock screen capture stays black after unlock
 fn begun_locked_ends(begun_locked: bool, whole_display: bool, locked: bool) -> bool {
     begun_locked && whole_display && !locked
 }
 
-/// Whether what is recorded no longer fits the display there is `now`: the one recorded
-/// whole has gone or changed, or one is there again and nothing is recorded. One that has
-/// `refused` to start is left to the tries made for it.
 fn display_differs(running: Option<&Target>, refused: Option<&Target>, now: Option<Shown>) -> bool {
     if now.is_some() && refused.is_some_and(|target| target.display == now) {
         return false;
@@ -594,8 +554,6 @@ fn display_differs(running: Option<&Target>, refused: Option<&Target>, now: Opti
 }
 
 impl Target {
-    /// What to record now, with this game, or no game, being played: nothing where that
-    /// is a whole display and none is connected.
     fn now(game: Option<&Game>, config: &Config) -> Option<Self> {
         let target = effective_target(
             config.capture.target,
@@ -604,7 +562,6 @@ impl Target {
         Self::wanted(game, target)?.on(displays::current(config.capture.monitor))
     }
 
-    /// The same, of `display` where it is of a whole one.
     fn on(self, display: Option<Shown>) -> Option<Self> {
         if self.window.is_some() {
             return Some(self);
@@ -615,7 +572,6 @@ impl Target {
         })
     }
 
-    /// What the settings say to record with this game, or no game, being played.
     fn wanted(game: Option<&Game>, target: ClipTarget) -> Option<Self> {
         let game = recorded(game, target);
         let whole_display =
@@ -637,7 +593,6 @@ impl Target {
         });
         Some(Self {
             title: game.title.clone(),
-            // A game whose window has gone is not recorded until it shows another.
             window: Some(window),
             size: game.size,
             display: None,
@@ -646,7 +601,6 @@ impl Target {
         })
     }
 
-    /// Whether a recording of `self` has to start over to become one of `other`.
     fn differs_in_kind(&self, other: &Self, config: &Config) -> bool {
         self.differs_in_kind_for(other, config, platform::supports_process_loopback())
     }
@@ -659,34 +613,24 @@ impl Target {
             || (process_loopback
                 && match config.audio.pc {
                     PcAudio::Off => false,
-                    // A game's own track is a recording's from its start, so a game that
-                    // opens has it start over. One whose game has gone runs on, that track
-                    // silent from there: the buffer holds the game's last moments.
+                    // restart when game opens for dedicated audio track; keep running when game closes
                     PcAudio::All => other.process.is_some() && self.process != other.process,
-                    // With or without a game is another sound altogether.
                     PcAudio::Game => self.process != other.process,
                 })
     }
 }
 
-/// Whether the session is to be written to a file whole, and which game that was decided
-/// for. A file holds one game's session.
+// desired whole-session recording state per game
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Whole {
     wanted: bool,
-    /// It is wanted because the record key was pressed, not because every game is
-    /// recorded: a file the key starts is heard starting.
+    // started by hotkey rather than auto-record
     keyed: bool,
     game: Option<u32>,
 }
 
 impl Whole {
-    /// Told which game is being played now. True if that is another game than before, or
-    /// no game where there was one: a file under way was that one's, and ends. A game that
-    /// starts being played is recorded whole when `auto` says every game is, and when it
-    /// takes over from a game that was being and is still open (`left_open`): the
-    /// recording switches games with the recorder, into a file of the new game's own. A
-    /// game that closed took its recording with it.
+    // true on game change; carries active recording if previous game stays open
     fn played(&mut self, game: Option<u32>, auto: bool, left_open: bool) -> bool {
         if game == self.game {
             return false;
@@ -694,35 +638,27 @@ impl Whole {
         let carried = self.wanted && self.game.is_some() && left_open;
         self.game = game;
         self.wanted = game.is_some() && (auto || carried);
-        // One that goes over to this game is still the key's, if it was.
         self.keyed = self.wanted && carried && self.keyed;
         true
     }
 
-    /// The record key was pressed, with a file being written or not: it starts one, or
-    /// ends the one there is.
     fn pressed(&mut self, recording: bool) {
         self.wanted = !recording;
         self.keyed = self.wanted;
     }
 }
 
-/// How many times a recording whose picture stopped is started again within
-/// `RESTART_WINDOW` before it is left stopped: a restart empties the replay buffer and ends
-/// a session's file, so one that breaks again and again must not go on doing that.
+// max stall restarts within window
 const RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// The least time between two tries at starting such a recording again: a graphics driver
-/// that has reset takes a few seconds to come back, and a try too soon fails.
+// min delay between restart attempts
 const RESTART_GAP: Duration = Duration::from_secs(5);
 
-/// When recordings whose picture stopped were tried again, the recent ones.
 #[derive(Default)]
 struct Restarts(VecDeque<Instant>);
 
 impl Restarts {
-    /// Whether another try may be made at `now`, which is then counted.
     fn allow(&mut self, now: Instant) -> bool {
         while self
             .0
@@ -743,34 +679,25 @@ impl Restarts {
     }
 }
 
-/// The recording under way, if there is one.
 #[derive(Default)]
 struct Session {
     running: Option<(Recorder, Target)>,
-    /// What last refused to start, so it is not tried again every second.
+    // last target that failed to start, skips retrying each poll
     refused: Option<Target>,
-    /// Whether the recording was stopped for its picture having stopped, and is to be
-    /// started again when `restarts` allows.
+    // awaiting restart after stall
     mending: bool,
     restarts: Restarts,
-    /// Whether the recording under way was started with the PC locked, and so is started
-    /// over once it is unlocked where it is of the whole display.
+    // restarts full-display capture after unlock
     begun_locked: bool,
     whole: Whole,
-    /// Whether a file was being written when the sound for one starting or ending was
-    /// last played. A file that starts while it was follows another, as when the
-    /// recording starts over, and is not heard starting.
+    // suppresses duplicate start cue across restarts
     heard: bool,
-    /// The clips asked for and not yet saved, shared with the saver's thread.
+    // in-flight clip saves shared with saver thread
     saved: Arc<Saved>,
 }
 
 impl Session {
-    /// Starts, stops or re-aims the recording to match the game being played and the
-    /// settings, and the file the session is written to whole with it. `fallback` (`Some`
-    /// on a settings reload) forces a recording under way to start over and names the old
-    /// settings to fall back to if the new ones cannot start. True if what is recorded
-    /// changed.
+    // fallback forces restart on config reload and restores old config on failure
     fn follow(
         &mut self,
         watch: &Watch,
@@ -788,33 +715,27 @@ impl Session {
         if self.whole.played(game, config.recording.auto, left_open)
             && let Some((recorder, _)) = &mut self.running
         {
-            // The recording may be the same one, with another game or none in it now
-            // (the whole display): the file was the last game's.
+            // end prior game file even if capture continues on same display
             recorder.end_recording();
         }
         self.keep_file(library);
         aimed
     }
 
-    /// Has the session written to a file exactly while that is wanted and something is
-    /// being recorded. A recording that started over has no file yet, and gets a new one.
     fn keep_file(&mut self, library: &Library) {
         let Some((recorder, target)) = &mut self.running else {
             return;
         };
         match (self.whole.wanted, recorder.recording().is_some()) {
             (true, false) => {
-                // The name is held from now: the file itself is made at the first keyframe,
-                // and another begun meanwhile in the same second must not be given it.
+                // claim filename before first keyframe to prevent same-second collision
                 let wanted = library.recording_path(&target.title, &local_time());
                 let path = claim(&wanted).unwrap_or_else(|e| {
-                    // The file's own writer then fails to make it, and says so.
                     eprintln!("no name could be held for {}: {e}", wanted.display());
                     free_name(&wanted)
                 });
                 println!("recording the session to {}", path.display());
-                // One that is about to be heard starting holds off until that sound is
-                // over, so the sound is not in it.
+                // delay start past cue so cue is excluded from audio
                 let hold = if self.heard {
                     None
                 } else {
@@ -829,7 +750,6 @@ impl Session {
         }
     }
 
-    /// The record key: starts writing the session to a file, or ends the file.
     fn record_or_stop(&mut self, library: &Library) {
         let Some((recorder, _)) = &self.running else {
             println!("no recording: no game is open, and only games are recorded");
@@ -839,15 +759,12 @@ impl Session {
         self.keep_file(library);
     }
 
-    /// Whether the session is being written to a file.
     fn recording(&self) -> bool {
         self.running
             .as_ref()
             .is_some_and(|(recorder, _)| recorder.recording().is_some())
     }
 
-    /// Whether the session's file has stopped being written by itself, which its thread
-    /// has said why. It is not started again until asked for.
     fn file_gave_out(&mut self) -> bool {
         let Some((recorder, _)) = &mut self.running else {
             return false;
@@ -860,11 +777,7 @@ impl Session {
         true
     }
 
-    /// Whether the display recorded whole, or to be, is another than it was, for `follow`
-    /// to go over to: one switched off leaves the recording on its last picture for good.
-    /// With no display connected nothing is recorded until one is. Asked once a look; a
-    /// change while the PC is `locked` waits for it to be unlocked, as monitors coming on
-    /// do while the lock screen is up.
+    // ignores monitor changes while locked until unlock
     fn display_moved(&self, watch: &Watch, config: &Config, locked: bool) -> bool {
         if locked {
             return false;
@@ -892,9 +805,7 @@ impl Session {
         moved
     }
 
-    /// Stops a recording of the whole display that was begun on the lock screen, now that
-    /// the PC is no longer `locked`, for `follow` to start it again: its picture would stay
-    /// black. Asked once a look; true if it was stopped.
+    // stops lock-screen display capture after unlock so follow restarts it
     fn unlocked(&mut self, locked: bool) -> bool {
         let whole_display = self
             .running
@@ -910,16 +821,7 @@ impl Session {
         self.stop()
     }
 
-    /// Starts the recording over when its picture has stopped coming (`Recorder::stalled`:
-    /// a graphics driver that reset, an encoder that failed), as a window that changes
-    /// size does: the replay buffer starts empty and a session's file ends and begins
-    /// again. The broken one is stopped first, and tried again at once and on later looks
-    /// as `Restarts` allows: at least `RESTART_GAP` apart, at most `RESTARTS` in
-    /// `RESTART_WINDOW`. Meanwhile nothing is recorded, and the note the viewer reads says
-    /// so. Another game or window wanted is started as ever. A display whose resolution
-    /// changed, or that was turned (`Recorder::display_changed`, on Windows 10), is no
-    /// fault: its recording starts over at once and is not counted as a try. Asked once a
-    /// look; true if what is recorded changed.
+    // restarts stalled pipeline within budget; display mode changes bypass budget
     fn mend(&mut self, watch: &Watch, config: &Config, library: &Library) -> bool {
         let mut changed = false;
         let mut display_changed = false;
@@ -934,7 +836,7 @@ impl Session {
             } else {
                 eprintln!("the recording of {} stopped making pictures", target.title);
             }
-            // Not started again by the look but by the tries below.
+            // hold refused so poll loop defers restart to retry budget
             let target = target.clone();
             self.stop();
             self.refused = Some(target);
@@ -944,8 +846,6 @@ impl Session {
         if !self.mending {
             return changed;
         }
-        // Nothing to record any longer (the game closed, the display went): nothing to
-        // start again, and nothing refused once there is.
         if Target::now(watch.game(), config).is_none() {
             self.mending = false;
             self.refused = None;
@@ -963,7 +863,6 @@ impl Session {
         true
     }
 
-    /// Starts, stops or re-aims the recording itself.
     fn aim(
         &mut self,
         watch: &Watch,
@@ -1009,15 +908,13 @@ impl Session {
         if started {
             self.begun_locked = locked();
         }
-        // A display just switched on may not be ready to be recorded: it is tried again as
-        // a recording whose picture stopped is.
+        // retry newly enabled display via stall budget
         if aimed.is_err() && whole_display && self.running.is_none() {
             self.mending = true;
         }
         aimed
     }
 
-    /// Stops the recording. True if there was one.
     fn stop(&mut self) -> bool {
         let Some((recorder, target)) = self.running.take() else {
             return false;
@@ -1026,9 +923,6 @@ impl Session {
         true
     }
 
-    /// The note the viewer reads. With nothing being recorded, `app` and `recording` are
-    /// empty. The games open are listed whether or not one is being recorded, the ones
-    /// last in front if there are more than fit.
     fn status(&self, watch: &Watch, config: &Config) -> Status {
         let (app, recording, whole_display, session) =
             self.running
@@ -1041,8 +935,6 @@ impl Session {
                         recorder.recording().is_some(),
                     )
                 });
-        // The game as the recording sees it, so the note never names a game beside a
-        // display recorded in place of one that has no window.
         let target = effective_target(
             config.capture.target,
             platform::supports_borderless_capture(),
@@ -1080,7 +972,6 @@ impl Session {
     }
 }
 
-/// Logs the finished recording's frame counts and stops it.
 fn stop_recording(recorder: Recorder, target: &Target) {
     let stats = recorder.stats();
     println!(
@@ -1095,14 +986,7 @@ fn stop_recording(recorder: Recorder, target: &Target) {
     recorder.stop();
 }
 
-/// Has `wanted` recorded in place of whatever is (`replace_recording`), unless it is what
-/// last `refused` to start and the settings have not been read `anew` since (a `fallback`
-/// is given). True if a recording of it began.
-///
-/// What will not start is remembered whether or not the last recording was begun again in
-/// its place: wanted on every look, it would otherwise stop that one, and empty its
-/// buffer, every second. A change of settings that fails has gone back to the settings
-/// before, under which what is wanted is what is recorded, and refuses nothing.
+// skips retrying refused target until settings reload or target changes
 fn replace_unless_refused<R, E>(
     running: &mut Option<(R, Target)>,
     refused: &mut Option<Target>,
@@ -1130,11 +1014,7 @@ fn replace_unless_refused<R, E>(
     }
 }
 
-/// Replaces any running recording with a fresh one for `wanted` under `config`. Always
-/// stops the running recording first (DXGI Desktop Duplication refuses two sessions on
-/// the same monitor in one process, and stopping first avoids holding two encoders at
-/// once); if starting the new one fails, restarts the previous target under `fallback`
-/// (or `config` when none is given).
+// stops old capture before starting new; restores fallback config on failure
 fn replace_recording<R, E>(
     running: &mut Option<(R, Target)>,
     wanted: Target,
@@ -1164,11 +1044,8 @@ fn replace_recording<R, E>(
 }
 
 enum Wake {
-    /// The event at this index was set.
     Event(usize),
-    /// The thread's message queue has something in it.
     Messages,
-    /// The time ran out.
     Nothing,
     Failed,
 }
@@ -1196,9 +1073,7 @@ fn pump_messages() {
     }
 }
 
-/// Ctrl+C, or the console window closing. Windows ends the process once this returns from
-/// the console closing, or the user signing out or shutting down, so for those it waits
-/// until every file is whole.
+// ctrl-c signals stop; close/shutdown blocks until files finalize
 unsafe extern "system" fn on_console_signal(kind: u32) -> BOOL {
     if kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT {
         let _ = unsafe { SetEvent(HANDLE(STOP.load(Ordering::Acquire) as _)) };
@@ -1208,8 +1083,6 @@ unsafe extern "system" fn on_console_signal(kind: u32) -> BOOL {
     true.into()
 }
 
-/// Starts recording `target` as the settings say. A display that has gone since is not
-/// recorded, nor another in its place.
 fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
     if target.display.is_some() && target.display != displays::current(config.capture.monitor) {
         return Err(windows::core::Error::new(
@@ -1226,9 +1099,7 @@ fn start(config: &Config, target: &Target) -> windows::core::Result<Recorder> {
     )
 }
 
-/// Saves each clip sent, one after another, with the number `saved` lists it by, and
-/// takes it off that list once its save has ended, however it ended. Writing a clip takes
-/// a moment, so it happens off the thread that hears the hotkey.
+// writes clips sequentially off main thread
 fn start_saver(saved: Arc<Saved>) -> (Sender<(PathBuf, Clip, u64)>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel::<(PathBuf, Clip, u64)>();
     let thread = std::thread::Builder::new()
@@ -1239,8 +1110,6 @@ fn start_saver(saved: Arc<Saved>) -> (Sender<(PathBuf, Clip, u64)>, JoinHandle<(
                 match save(&path, &clip, |file| saved.started(id, file)) {
                     Ok((line, written)) => {
                         println!("{line}");
-                        // It has its name by now, so the viewer's look at the folders as the
-                        // card goes finds it.
                         saved.ended(id);
                         room::make_room(&written);
                     }
@@ -1255,9 +1124,7 @@ fn start_saver(saved: Arc<Saved>) -> (Sender<(PathBuf, Clip, u64)>, JoinHandle<(
     (sender, thread)
 }
 
-/// The name is held here (`claim`), when the clip before it is already written, so two
-/// clips saved in the same second, or a clip and a recording begun in it, do not take the
-/// same one; `started` is told it. Gives what to print, and where the clip was put.
+// claims filename sequentially to avoid same-second collisions
 fn save(
     path: &Path,
     clip: &Clip,
@@ -1309,12 +1176,8 @@ mod tests {
             cue_for(true, false, true),
             Some((Cue::RecordingEnded, false))
         );
-        // Nothing while none is written, and nothing while one goes on being written,
-        // which is also how one ending with another started in its place looks.
         assert_eq!(cue_for(false, false, true), None);
         assert_eq!(cue_for(true, true, true), None);
-        // One that started by itself says so, for the switch of its own, and ends as
-        // any does.
         assert_eq!(
             cue_for(false, true, false),
             Some((Cue::RecordingStarted, true))
@@ -1327,7 +1190,6 @@ mod tests {
 
     #[test]
     fn windows_is_held_back_until_the_recorder_has_finished_and_no_longer() {
-        // Told from another thread, as the run loop tells the tray's: the wait ends then.
         let finished = std::sync::Arc::new(Finished::new());
         let began = Instant::now();
         let teller = std::sync::Arc::clone(&finished);
@@ -1338,7 +1200,6 @@ mod tests {
         assert!(finished.wait(END_PATIENCE));
         assert!(began.elapsed() < END_PATIENCE);
         thread.join().unwrap();
-        // Told already, it does not wait; never told, it gives up.
         assert!(finished.wait(Duration::ZERO));
         assert!(!Finished::new().wait(Duration::from_millis(50)));
     }
@@ -1349,7 +1210,6 @@ mod tests {
         let mut restarts = Restarts::default();
         let minute = Duration::from_secs(60);
         assert!(restarts.allow(start));
-        // A try that failed is tried again, but not at once: the driver needs a moment.
         assert!(!restarts.allow(start + Duration::from_secs(1)));
         assert!(!restarts.allow(start + RESTART_GAP - Duration::from_millis(1)));
         assert!(restarts.allow(start + minute));
@@ -1359,7 +1219,6 @@ mod tests {
             "a fourth within ten minutes"
         );
         assert!(!restarts.allow(start + minute * 9));
-        // Ten minutes after the first, there is room for one again.
         assert!(restarts.allow(start + RESTART_WINDOW));
         assert!(!restarts.allow(start + RESTART_WINDOW));
     }
@@ -1367,16 +1226,12 @@ mod tests {
     #[test]
     fn only_the_record_key_makes_a_file_the_keys() {
         let mut whole = Whole::default();
-        // Every game recorded: the game's file is the setting's.
         whole.played(Some(7), true, false);
         assert!(whole.wanted && !whole.keyed);
-        // Ended with the key and started again with it, it is the key's.
         whole.pressed(true);
         assert!(!whole.wanted && !whole.keyed);
         whole.pressed(false);
         assert!(whole.wanted && whole.keyed);
-        // It stays the key's when it goes over to a game that takes over, and the next
-        // game's, started by the setting once this one has closed, is not.
         whole.played(Some(8), true, true);
         assert!(whole.wanted && whole.keyed);
         whole.played(Some(9), true, false);
@@ -1394,13 +1249,10 @@ mod tests {
         let window = Some(("Wardogs".to_owned(), Some(99)));
         let display = |title: &str| Some((title.to_owned(), None));
 
-        // Game only: the game's window, and nothing without a game.
         assert_eq!(of(Some(&game), ClipTarget::Game), window);
         assert_eq!(of(None, ClipTarget::Game), None);
-        // Hybrid: the game's window, and the whole display without a game.
         assert_eq!(of(Some(&game), ClipTarget::Hybrid), window);
         assert_eq!(of(None, ClipTarget::Hybrid), display("Desktop"));
-        // Desktop: the whole display always, filed under the game while one is open.
         assert_eq!(of(Some(&game), ClipTarget::Desktop), display("Wardogs"));
         assert_eq!(of(None, ClipTarget::Desktop), display("Desktop"));
     }
@@ -1408,17 +1260,13 @@ mod tests {
     #[test]
     fn every_game_is_recorded_whole_only_when_the_settings_say_so() {
         let mut whole = Whole::default();
-        // No game yet, then one: recorded from when it starts being played.
         assert!(!whole.played(None, true, false));
         assert!(whole.played(Some(7), true, false));
         assert!(whole.wanted);
-        // The same game a second later changes nothing, whatever the setting is now.
         assert!(!whole.played(Some(7), false, true));
         assert!(whole.wanted);
-        // It closes: its file ends, and nothing is recorded with no game.
         assert!(whole.played(None, true, false));
         assert!(!whole.wanted);
-        // With the setting off a game is not recorded until the key is pressed.
         assert!(whole.played(Some(8), false, false));
         assert!(!whole.wanted);
     }
@@ -1431,7 +1279,6 @@ mod tests {
         assert!(whole.wanted);
         whole.pressed(true);
         assert!(!whole.wanted);
-        // A game recorded by the setting is stopped by the key, and stays stopped.
         whole.played(Some(8), true, true);
         whole.pressed(true);
         assert!(!whole.wanted);
@@ -1444,23 +1291,15 @@ mod tests {
         let mut whole = Whole::default();
         whole.played(Some(7), false, false);
         whole.pressed(false);
-        // Another game takes over from the one recorded, which is still open: it is
-        // another session, in a file of its own, and the recording goes over to it.
         assert!(whole.played(Some(8), false, true));
         assert!(whole.wanted);
-        // The game recorded closes with another still open, which is then the game
-        // played: the recording has ended with its game.
         assert!(whole.played(Some(9), false, false));
         assert!(!whole.wanted);
-        // Unless every game is recorded, as any that starts being played is.
         whole.pressed(false);
         assert!(whole.played(Some(10), true, false));
         assert!(whole.wanted);
-        // It ends when no game is played, whatever is still open.
         assert!(whole.played(None, true, true));
         assert!(!whole.wanted);
-        // A game that was not being recorded leaves the next unrecorded too, and a
-        // recording of no game (the whole display, by the key) is not taken into a game.
         assert!(whole.played(Some(11), false, false));
         assert!(whole.played(Some(12), false, true));
         assert!(!whole.wanted);
@@ -1485,8 +1324,6 @@ mod tests {
             record: clip.held(),
         };
         assert_eq!(hotkeys(&config), [Some((clip.held(), false)), None]);
-        // The same keys pressed for one and held for the other are both heard, and
-        // the one pressed waits for its key to come up.
         config.hotkeys = Hotkeys {
             clip,
             record: clip.held(),
@@ -1508,23 +1345,18 @@ mod tests {
     #[test]
     fn a_game_with_no_window_is_not_recorded() {
         let game = Game::for_test(7, "Wardogs", None);
-        // Game only: nothing, until it shows another window.
         assert_eq!(Target::wanted(Some(&game), ClipTarget::Game), None);
         assert_eq!(recorded(Some(&game), ClipTarget::Game), Some(&game));
-        // Hybrid: the whole display, exactly as with no game open, and it is no game for a
-        // session's file either.
         assert_eq!(
             Target::wanted(Some(&game), ClipTarget::Hybrid),
             Target::wanted(None, ClipTarget::Hybrid)
         );
         assert_eq!(recorded(Some(&game), ClipTarget::Hybrid), None);
-        // Entire screen: the display under the game's name, as with a window.
         let screen = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
         assert_eq!(
             (screen.title.as_str(), screen.process),
             ("Wardogs", Some(7))
         );
-        // With a window it is the game in Hybrid too.
         let shown = Game::for_test(7, "Wardogs", Some(99));
         assert_eq!(recorded(Some(&shown), ClipTarget::Hybrid), Some(&shown));
     }
@@ -1563,22 +1395,16 @@ mod tests {
         whole.played(process(&shown, ClipTarget::Hybrid), false, false);
         whole.pressed(false);
         assert!(whole.wanted);
-        // Its window goes while its process stays: the display recorded in its place is
-        // not written to the game's file, or to one of its own.
         assert!(whole.played(process(&gone, ClipTarget::Hybrid), false, true));
         assert!(!whole.wanted);
-        // The record key then records the display, as with no game open.
         whole.pressed(false);
         assert!(whole.wanted && whole.game.is_none());
         whole.pressed(true);
-        // Its next window is a game starting to be played: recorded when every game is,
-        // and not otherwise, though the key had started the file that ended.
         assert!(whole.played(process(&shown, ClipTarget::Hybrid), false, false));
         assert!(!whole.wanted);
         whole.played(process(&gone, ClipTarget::Hybrid), false, true);
         assert!(whole.played(process(&shown, ClipTarget::Hybrid), true, false));
         assert!(whole.wanted && !whole.keyed);
-        // Game only keeps the game through it: its file starts again with its next window.
         let mut whole = Whole::default();
         whole.played(process(&shown, ClipTarget::Game), false, false);
         whole.pressed(false);
@@ -1606,26 +1432,19 @@ mod tests {
         let alone = Target::wanted(None, ClipTarget::Desktop).unwrap();
         let game = Game::for_test(7, "Wardogs", Some(99));
         let with_game = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
-        // With PC audio on (All or Game Only) and per-process loopback available, a game
-        // opening starts the recording over so its isolated game track is recorded; with
-        // PC audio off, or without per-process loopback (Windows 10), the whole display goes on.
         assert!(alone.differs_in_kind_for(&with_game, &config, true));
         assert!(alone.differs_in_kind_for(&with_game, &game_sound, true));
         assert!(!alone.differs_in_kind_for(&with_game, &no_pc_sound, true));
         assert!(!alone.differs_in_kind_for(&with_game, &config, false));
         assert!(!alone.differs_in_kind_for(&with_game, &game_sound, false));
-        // The game closing leaves a recording of everything running, and what it has
-        // kept: only the game's sound alone has to start over, for the PC's.
         assert!(!with_game.differs_in_kind_for(&alone, &config, true));
         assert!(with_game.differs_in_kind_for(&alone, &game_sound, true));
         assert!(!with_game.differs_in_kind_for(&alone, &no_pc_sound, true));
         assert!(!with_game.differs_in_kind_for(&alone, &config, false));
-        // Another game taking over has a track of its own to be given.
         let other = Game::for_test(8, "Another", Some(98));
         let with_other = Target::wanted(Some(&other), ClipTarget::Desktop).unwrap();
         assert!(with_game.differs_in_kind_for(&with_other, &config, true));
         assert!(!with_game.differs_in_kind_for(&with_other, &config, false));
-        // From the whole display to one window is a different picture.
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(alone.differs_in_kind_for(&window, &config, true));
         assert!(alone.differs_in_kind_for(&window, &config, false));
@@ -1633,10 +1452,8 @@ mod tests {
 
     #[test]
     fn a_display_begun_on_the_lock_screen_starts_over_once_unlocked() {
-        // Begun locked: kept while locked, started over once unlocked.
         assert!(!begun_locked_ends(true, true, true));
         assert!(begun_locked_ends(true, true, false));
-        // Begun unlocked, or of a game's window: left alone.
         assert!(!begun_locked_ends(false, true, false));
         assert!(!begun_locked_ends(true, false, false));
     }
@@ -1644,7 +1461,6 @@ mod tests {
     #[test]
     #[ignore = "needs a signed-in, unlocked desktop session"]
     fn whether_the_pc_is_locked_is_read() {
-        // The tests run with someone signed in and the PC unlocked.
         assert_eq!(lock_state(), Some(false));
     }
 
@@ -1665,40 +1481,30 @@ mod tests {
         let (first, second) = (whole(shown(1)).unwrap(), whole(shown(2)).unwrap());
         let config = Config::default();
 
-        // Still there: the recording runs on.
         assert!(!display_differs(Some(&first), None, shown(1)));
-        // Switched off with another on, that one is recorded, and the first again once it
-        // is the one the settings mean.
         assert!(display_differs(Some(&first), None, shown(2)));
         assert!(first.differs_in_kind_for(&second, &config, true));
         assert!(display_differs(Some(&second), None, shown(1)));
-        // With none on there is nothing to record, and nothing to do until one is back.
         assert!(display_differs(Some(&first), None, None));
         assert_eq!(whole(None), None);
         assert!(!display_differs(None, None, None));
         assert!(display_differs(None, None, shown(1)));
-        // At another resolution it is another picture.
         let smaller = Some(Shown {
             handle: 1,
             width: 1920,
             height: 1080,
         });
         assert!(display_differs(Some(&first), None, smaller));
-        // One that would not start is not asked for on every look, and one that replaces
-        // it is.
         assert!(!display_differs(None, Some(&first), shown(1)));
         assert!(!display_differs(Some(&second), Some(&first), shown(1)));
         assert!(display_differs(None, Some(&first), shown(2)));
 
-        // A game's window is recorded wherever the displays are.
         let game = Game::for_test(7, "Wardogs", Some(99));
         let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
         assert!(!display_differs(Some(&window), None, shown(1)));
         assert_eq!(window.clone().on(None), Some(window));
     }
 
-    /// A window that will not be recorded is asked for once, not on every look: each try
-    /// stops the recording in its place and empties its buffer.
     #[test]
     fn what_will_not_start_is_not_tried_again_over_the_recording_in_its_place() {
         use std::cell::Cell;
@@ -1735,7 +1541,6 @@ mod tests {
             )
         };
 
-        // The first look tries it, and the display's recording is begun again.
         assert_eq!(
             look(&mut running, &mut refused, &game, None),
             Err("no such window")
@@ -1743,25 +1548,21 @@ mod tests {
         assert_eq!(running, Some(("again", desktop.clone())));
         assert_eq!(refused, Some(game.clone()));
         assert_eq!(stops.get(), 1);
-        // Every look after leaves that recording, and what it has kept, alone.
         for _ in 0..5 {
             assert_eq!(look(&mut running, &mut refused, &game, None), Ok(false));
         }
         assert_eq!(stops.get(), 1);
-        // The window at another size is another thing to try.
         let resized = Target {
             size: (1280, 720),
             ..game.clone()
         };
         assert!(look(&mut running, &mut refused, &resized, None).is_err());
         assert_eq!(stops.get(), 2);
-        // With nothing recorded it is remembered too, and settings read anew try it again.
         let mut nothing = None;
         assert!(look(&mut nothing, &mut refused, &game, None).is_err());
         assert_eq!(refused, Some(game.clone()));
         assert_eq!(look(&mut nothing, &mut refused, &game, None), Ok(false));
         assert!(look(&mut nothing, &mut refused, &game, Some(&config)).is_err());
-        // What starts is refused no longer.
         assert_eq!(look(&mut nothing, &mut refused, &desktop, None), Ok(true));
         assert_eq!(refused, None);
     }
@@ -1777,8 +1578,6 @@ mod tests {
         let mut new = Config::default();
         new.capture.codec = Codec::H264;
 
-        // Mirrors DXGI Desktop Duplication: starting a second recording while one is still
-        // active in the same process fails.
         let active = Cell::new(true);
         let events = RefCell::new(Vec::new());
         let mut running = Some((Codec::H265, desktop.clone()));
@@ -1809,8 +1608,6 @@ mod tests {
         assert_eq!(*events.borrow(), ["stop H.265", "start H.264"]);
         assert_eq!(running.as_ref().map(|(codec, _)| *codec), Some(Codec::H264));
 
-        // If the new settings fail to start, the previous recording resumes with the old
-        // settings (still never overlapping).
         let mut broken = new.clone();
         broken.capture.fps = 240;
         events.borrow_mut().clear();

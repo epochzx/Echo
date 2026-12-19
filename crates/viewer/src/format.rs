@@ -1,14 +1,12 @@
-//! How sizes, lengths and dates are worded on screen.
-
 use std::time::{Duration, SystemTime};
 
 use echo_core::config::{Buffer, Capture, ClipTarget, Hotkeys, PcAudio};
-use echo_core::control::{OpenGame, Saving, Status};
+use echo_core::control::{OpenGame, SWITCH_DESKTOP, Saving, Status};
 use echo_core::hotkey::Hotkey;
+use echo_core::{games, platform};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-/// A file size: `640 KB`, `129.2 MB`, `1.25 GB`, and a drive's `1.82 TB`.
 pub fn size(bytes: u64) -> String {
     const KB: f64 = 1000.;
     let bytes = bytes as f64;
@@ -23,7 +21,6 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
-/// A storage limit as its list names it: `No limit`, `250 GB`, `1 TB`, `1.5 TB`.
 pub fn storage_limit(gb: Option<u32>) -> String {
     match gb {
         None => "No limit".to_owned(),
@@ -39,8 +36,6 @@ pub fn storage_limit(gb: Option<u32>) -> String {
     }
 }
 
-/// How much the clips take, over the storage bar: `182.40 GB of 500 GB`, or the size
-/// alone with no limit.
 pub fn storage_used(clips: u64, limit_gb: Option<u32>) -> String {
     match limit_gb {
         Some(_) => format!("{} of {}", size(clips), storage_limit(limit_gb)),
@@ -48,8 +43,6 @@ pub fn storage_used(clips: u64, limit_gb: Option<u32>) -> String {
     }
 }
 
-/// What is left on the clip folder's drive, under the storage bar: `400.12 GB free of
-/// 2.00 TB on D:`. The drive is named by its letter where the folder has one.
 pub fn drive_free(free: u64, total: u64, folder: &std::path::Path) -> String {
     let on = match folder.components().next() {
         Some(std::path::Component::Prefix(prefix)) => {
@@ -60,7 +53,6 @@ pub fn drive_free(free: u64, total: u64, folder: &std::path::Path) -> String {
     format!("{} free of {}{on}", size(free), size(total))
 }
 
-/// How long a clip runs, to the nearest second: `0:30`, `2:05`, `1:02:03`.
 pub fn length(length: Duration) -> String {
     let seconds = length.as_secs_f64().round() as u64;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -71,8 +63,6 @@ pub fn length(length: Duration) -> String {
     }
 }
 
-/// A moment in a clip, to the tenth of a second: `0:03.2`, `1:02.0`, and `1:02:03.0` in
-/// a recording that runs for hours.
 pub fn moment(seconds: f64) -> String {
     let tenths = (seconds.max(0.) * 10.).round() as u64;
     let (hours, minutes) = (tenths / 36_000, tenths / 600 % 60);
@@ -84,12 +74,10 @@ pub fn moment(seconds: f64) -> String {
     }
 }
 
-/// A picture's size, as a crop would leave it: `1280 × 720`.
 pub fn picture_size(width: u32, height: u32) -> String {
     format!("{width} \u{d7} {height}")
 }
 
-/// How far in the player's picture is zoomed: `1x`, `2.4x`, to a tenth at most.
 pub fn zoom_level(scale: f32) -> String {
     let tenths = (scale * 10.).round() as u32;
     if tenths.is_multiple_of(10) {
@@ -99,7 +87,6 @@ pub fn zoom_level(scale: f32) -> String {
     }
 }
 
-/// How long ago something happened: `just now`, `20 minutes ago`, `3 days ago`.
 pub fn age(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (count, unit) = match seconds {
@@ -115,7 +102,6 @@ pub fn age(elapsed: Duration) -> String {
     format!("{count} {unit}{plural} ago")
 }
 
-/// The clip length setting as the top bar and the settings say it: `30s`, `2m`.
 pub fn clip_length(seconds: u32) -> String {
     if seconds >= 60 && seconds.is_multiple_of(60) {
         format!("{}m", seconds / 60)
@@ -124,12 +110,10 @@ pub fn clip_length(seconds: u32) -> String {
     }
 }
 
-/// The picture settings as the top bar says them: `1440p 60 fps`, `Source 60 fps`.
 pub fn video(capture: &Capture) -> String {
     format!("{} {} fps", capture.height, capture.fps)
 }
 
-/// Where the replay buffer is kept, as the settings name the choice.
 pub fn buffer(buffer: Buffer) -> &'static str {
     match buffer {
         Buffer::Memory => "Memory",
@@ -137,7 +121,6 @@ pub fn buffer(buffer: Buffer) -> &'static str {
     }
 }
 
-/// What is recorded, as the settings name the choice.
 pub fn clip_target(target: ClipTarget) -> &'static str {
     match target {
         ClipTarget::Game => "Game only",
@@ -146,9 +129,7 @@ pub fn clip_target(target: ClipTarget) -> &'static str {
     }
 }
 
-/// What the top bar says a press of the hotkey would clip, from what the recorder says
-/// about itself: the words, and the game's name to follow them when it is a game's window.
-/// While the session is being written to a file whole, it says that is recorded instead.
+// top bar status text and game name
 pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
     let whole = status.is_some_and(|status| status.session);
     match (shown(status), whole) {
@@ -162,14 +143,10 @@ pub fn clipping(status: Option<&Status>) -> (&'static str, Option<&str>) {
     }
 }
 
-/// What the recorder is recording, as its note says it. The note's own way of saying each
-/// is read here and nowhere else in the viewer.
 enum Shown<'a> {
-    /// No recorder, or one with nothing to record: its note names no app.
     Nothing,
-    /// A game's window, by the game's name.
     Game(&'a str),
-    /// A whole display: `always`, by the settings, or only while no game is open.
+    // true when always capturing desktop
     Display { always: bool },
 }
 
@@ -184,10 +161,7 @@ fn shown(status: Option<&Status>) -> Shown<'_> {
     }
 }
 
-/// The session being recorded whole, as its card among the clips says it: what its file
-/// is filed under, which is the game's title or "Desktop", and the key that ends it. No
-/// key does while the record key is the clip key too. The clip key's own keys, one
-/// pressed and the other held, are two keys.
+// active session game name and stop key, none if stop key matches clip key
 pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
     let status = status.filter(|status| status.session)?;
     if matches!(shown(Some(status)), Shown::Nothing) {
@@ -197,13 +171,10 @@ pub fn recorded(status: Option<&Status>) -> Option<(&str, Option<Hotkey>)> {
     Some((&status.app, (record != clip).then_some(record)))
 }
 
-/// The clips the recorder is saving, the oldest asked for first. None with no recorder,
-/// and none from one too old to say.
 pub fn saving(status: Option<&Status>) -> &[Saving] {
     status.map_or(&[], |status| &status.saving)
 }
 
-/// What the card of a session being recorded says ends it: its key, pressed or held.
 pub fn how_to_stop(key: Option<Hotkey>) -> String {
     match key {
         Some(key) if key.hold => format!("Hold {} to stop recording", key.keys()),
@@ -212,9 +183,7 @@ pub fn how_to_stop(key: Option<Hotkey>) -> String {
     }
 }
 
-/// The files the game's logo is taken from, the best first. None unless the top bar
-/// names a game or the session is being recorded whole, which the card for it shows the
-/// logo on; and none then with no game open.
+// candidate logo files, best first
 pub fn logo(status: Option<&Status>) -> &[String] {
     match status {
         Some(status)
@@ -227,9 +196,7 @@ pub fn logo(status: Option<&Status>) -> &[String] {
     }
 }
 
-/// What art goes behind the game's name: the game, and the file holding Steam's picture
-/// of it, which is empty for a game Steam has none of. `None` unless the top bar names a
-/// game.
+// game name and steam art path when clipping game
 pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
     let status = status?;
     match shown(Some(status)) {
@@ -238,28 +205,66 @@ pub fn art(status: Option<&Status>) -> Option<(&str, &str)> {
     }
 }
 
-/// Whether a red glow goes behind what the top bar says is clipped, where a game's art
-/// would be: while a whole display is clipped or recorded, which has no game's art.
+// red glow replaces game art during whole-display capture
 pub fn glows(status: Option<&Status>) -> bool {
     matches!(shown(status), Shown::Display { .. })
 }
 
-/// The open games the top bar offers to switch between, in order of title. None unless
-/// more than one is open, and none while the whole screen is clipped at all times: a clip
-/// is then of the screen whichever game is played.
-pub fn switchable(status: Option<&Status>) -> Vec<&OpenGame> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchChoice<'a> {
+    // process id, or desktop switch sentinel
+    pub target: u32,
+    pub title: &'a str,
+    pub active: bool,
+}
+
+// sorted switch choices, empty when desktop mode or no alternative
+pub fn switchable(status: Option<&Status>) -> Vec<SwitchChoice<'_>> {
+    switchable_for(status, platform::supports_borderless_capture())
+}
+
+fn switchable_for(status: Option<&Status>, borderless_capture: bool) -> Vec<SwitchChoice<'_>> {
     let Some(status) = status else {
         return Vec::new();
     };
-    if status.games.len() < 2 || status.config.capture.target == ClipTarget::Desktop {
+    if !borderless_capture {
         return Vec::new();
     }
+    let hybrid = match status.config.capture.target {
+        ClipTarget::Desktop => return Vec::new(),
+        ClipTarget::Game => {
+            if status.games.len() < 2 {
+                return Vec::new();
+            }
+            false
+        }
+        ClipTarget::Hybrid => {
+            if status.games.is_empty() {
+                return Vec::new();
+            }
+            true
+        }
+    };
     let mut games: Vec<&OpenGame> = status.games.iter().collect();
     games.sort_by_cached_key(|game| (game.title.to_lowercase(), game.process));
-    games
+    let mut choices: Vec<SwitchChoice<'_>> = games
+        .into_iter()
+        .map(|game| SwitchChoice {
+            target: game.process,
+            title: &game.title,
+            active: !status.whole_display && status.game == Some(game.process),
+        })
+        .collect();
+    if hybrid {
+        choices.push(SwitchChoice {
+            target: SWITCH_DESKTOP,
+            title: games::DESKTOP,
+            active: status.whole_display && !status.app.is_empty(),
+        });
+    }
+    choices
 }
 
-/// Which of the PC's sound is recorded, as the settings name the choice.
 pub fn pc_audio(pc: PcAudio) -> &'static str {
     match pc {
         PcAudio::All => "All",
@@ -268,7 +273,6 @@ pub fn pc_audio(pc: PcAudio) -> &'static str {
     }
 }
 
-/// The same, as the top bar says it.
 pub fn pc_audio_short(pc: PcAudio) -> &'static str {
     match pc {
         PcAudio::Game => "Game only",
@@ -276,12 +280,10 @@ pub fn pc_audio_short(pc: PcAudio) -> &'static str {
     }
 }
 
-/// Whether the microphone is recorded, as the top bar says it.
 pub fn mic(on: bool) -> &'static str {
     if on { "Mic on" } else { "Mic off" }
 }
 
-/// The local calendar day a moment falls on.
 pub fn day_of(moment: SystemTime) -> Date {
     jiff::Timestamp::try_from(moment)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
@@ -289,8 +291,6 @@ pub fn day_of(moment: SystemTime) -> Date {
         .date()
 }
 
-/// The heading over a day's clips: `Today`, `Yesterday`, `Thursday, December 10`, and the
-/// year too once it is not this one.
 pub fn day(day: Date, today: Date) -> String {
     if day == today {
         "Today".to_owned()
@@ -303,7 +303,6 @@ pub fn day(day: Date, today: Date) -> String {
     }
 }
 
-/// The day a release was published, from GitHub's time for it: `December 14, 2026`.
 pub fn published(when: &str) -> Option<String> {
     let day = day_of(when.parse::<jiff::Timestamp>().ok()?.into());
     Some(day.strftime("%B %-d, %Y").to_string())
@@ -377,7 +376,6 @@ mod tests {
     fn a_zoom_level_has_one_decimal_at_most() {
         assert_eq!(zoom_level(1.), "1x");
         assert_eq!(zoom_level(1.5625), "1.6x");
-        // A hair under a whole number is that number.
         assert_eq!(zoom_level(1.953_125), "2x");
         assert_eq!(zoom_level(7.450_58), "7.5x");
         assert_eq!(zoom_level(8.), "8x");
@@ -438,13 +436,10 @@ mod tests {
         assert_eq!(clipping(Some(&desktop)), ("Clipping desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
-        // A logo and art go with a game's name, and no name is shown for these.
         for nameless in [&idle, &desktop, &screen] {
             assert!(logo(Some(nameless)).is_empty());
             assert!(art(Some(nameless)).is_none());
         }
-        // A red glow stands in for the art while a whole display is clipped, and only
-        // then: not while nothing is, nor behind a game, which may yet have art.
         assert!(glows(Some(&desktop)) && glows(Some(&screen)));
         assert!(!glows(None) && !glows(Some(&idle)) && !glows(Some(&game)));
         assert!(!glows(Some(&status("", true, ClipTarget::Hybrid))));
@@ -473,31 +468,25 @@ mod tests {
         };
         let game = status("Battlefield 6", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&game)), ("Recording", Some("Battlefield 6")));
-        // The game's logo still goes before its name.
         assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Recording desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Recording entire screen", None));
         assert!(glows(Some(&desktop)) && glows(Some(&screen)) && !glows(Some(&game)));
-        // Nothing is recorded with nothing to record, whatever an old note says.
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
 
-        // The card among the clips names what the file is filed under and the key that
-        // ends it, and has the game's logo even where the top bar names no game.
         let key = Some(game.config.hotkeys.record);
         assert_eq!(recorded(Some(&game)), Some(("Battlefield 6", key)));
         assert_eq!(recorded(Some(&screen)), Some(("Battlefield 6", key)));
         assert_eq!(logo(Some(&screen)), ["C:\\Games\\bf6.exe"]);
         assert_eq!(recorded(Some(&desktop)), Some(("Desktop", key)));
-        // With no game open the recorder names no logo, and the card has none.
         let no_game = Status {
             logo: Vec::new(),
             ..desktop.clone()
         };
         assert!(logo(Some(&no_game)).is_empty());
-        // No card with nothing recorded whole, and no key that is the clip key too.
         assert_eq!(recorded(None), None);
         assert_eq!(recorded(Some(&idle)), None);
         let clipped = Status {
@@ -508,7 +497,6 @@ mod tests {
         let mut one_key = game.clone();
         one_key.config.hotkeys.record = one_key.config.hotkeys.clip;
         assert_eq!(recorded(Some(&one_key)), Some(("Battlefield 6", None)));
-        // The clip key held is a key of its own, and ends the recording.
         let held = one_key.config.hotkeys.clip.held();
         one_key.config.hotkeys.record = held;
         assert_eq!(
@@ -516,7 +504,6 @@ mod tests {
             Some(("Battlefield 6", Some(held)))
         );
         assert_eq!(how_to_stop(Some(held)), "Hold F7 to stop recording");
-        // The card says how its key is used.
         let record = game.config.hotkeys.record;
         assert_eq!(how_to_stop(Some(record)), "Press Alt+F7 to stop recording");
         assert_eq!(
@@ -553,24 +540,52 @@ mod tests {
                 saving: Vec::new(),
             }
         };
-        let offered = |status: &Status| -> Vec<String> {
-            switchable(Some(status))
+        let offered = |status: &Status| -> Vec<(u32, String, bool)> {
+            switchable_for(Some(status), true)
                 .into_iter()
-                .map(|game| game.title.clone())
+                .map(|choice| (choice.target, choice.title.to_owned(), choice.active))
                 .collect()
         };
-        assert!(switchable(None).is_empty());
+        assert!(switchable_for(None, true).is_empty());
         assert!(offered(&status(&[], ClipTarget::Game)).is_empty());
         assert!(offered(&status(&["Mini Metro"], ClipTarget::Game)).is_empty());
-        // By title, whichever was in front last.
+        assert!(offered(&status(&[], ClipTarget::Hybrid)).is_empty());
+        assert_eq!(
+            offered(&status(&["Mini Metro"], ClipTarget::Hybrid)),
+            [
+                (1, "Mini Metro".to_owned(), true),
+                (SWITCH_DESKTOP, "Desktop".to_owned(), false),
+            ]
+        );
+        let mut on_desktop = status(&["Mini Metro"], ClipTarget::Hybrid);
+        on_desktop.app = "Desktop".to_owned();
+        on_desktop.whole_display = true;
+        on_desktop.game = None;
+        assert_eq!(
+            offered(&on_desktop),
+            [
+                (1, "Mini Metro".to_owned(), false),
+                (SWITCH_DESKTOP, "Desktop".to_owned(), true),
+            ]
+        );
         let two = ["Mini Metro", "Battlefield 6"];
         assert_eq!(
             offered(&status(&two, ClipTarget::Game)),
-            ["Battlefield 6", "Mini Metro"]
+            [
+                (2, "Battlefield 6".to_owned(), false),
+                (1, "Mini Metro".to_owned(), true),
+            ]
         );
-        assert_eq!(offered(&status(&two, ClipTarget::Hybrid)).len(), 2);
-        // The whole screen is clipped whichever game is played.
+        assert_eq!(
+            offered(&status(&two, ClipTarget::Hybrid)),
+            [
+                (2, "Battlefield 6".to_owned(), false),
+                (1, "Mini Metro".to_owned(), true),
+                (SWITCH_DESKTOP, "Desktop".to_owned(), false),
+            ]
+        );
         assert!(offered(&status(&two, ClipTarget::Desktop)).is_empty());
+        assert!(switchable_for(Some(&status(&two, ClipTarget::Hybrid)), false).is_empty());
     }
 
     #[test]
