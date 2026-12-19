@@ -205,7 +205,8 @@ impl Open {
     fn listed(&self, most: usize) -> Vec<&Game> {
         let mut listed: Vec<&Game> = Vec::new();
         for game in self.game().into_iter().chain(self.games.iter().rev()) {
-            let offered = game.window.is_some() || Some(game.process) == self.playing;
+            let offered = game.window.is_some()
+                || (!self.allow_desktop && Some(game.process) == self.playing);
             if listed.len() < most
                 && offered
                 && listed.iter().all(|known| known.title != game.title)
@@ -269,7 +270,11 @@ impl Open {
     }
 
     fn play(&mut self, process: u32) -> bool {
-        if !self.games.iter().any(|game| game.process == process) {
+        if !self
+            .games
+            .iter()
+            .any(|game| game.process == process && (!self.allow_desktop || game.window.is_some()))
+        {
             return false;
         }
         // pin even if already active to block focus switching
@@ -617,8 +622,8 @@ mod tests {
         assert!(open.play_desktop());
         open.tidy(|_| true, |_, _| false);
         assert_eq!(open.picked, None);
-        // still listed without a window, so an update waits for it
-        assert_eq!(open.listed(8).len(), 1);
+        assert!(open.listed(8).is_empty());
+        assert!(!open.play(1));
         assert!(!open.play_desktop());
     }
 }
