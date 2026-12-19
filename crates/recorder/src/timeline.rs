@@ -1,53 +1,43 @@
-//! Lays one audio source's samples on the recorder's clock with no gaps.
-//!
-//! A device delivers packets when it has sound and nothing when it does not: a loopback of
-//! the speakers goes quiet whenever nothing is playing, and a microphone can be unplugged.
-//! A sound file cannot have holes, and three tracks can only be mixed and cut together if
-//! sample N means the same instant in each. So every source gets a timeline that starts at
-//! the clock's origin and is filled, by the device or with silence, all the way along.
-
 use std::collections::VecDeque;
 
 use crate::clock::SECOND;
 
-/// Sample frames a second. Every source is delivered at this rate.
+// hz
 pub const RATE: i64 = 48_000;
-/// Stereo. Samples are interleaved, left then right.
+// interleaved stereo
 pub const CHANNELS: usize = 2;
 
-/// A packet this close to where the last one ended is simply appended (5 ms).
+// append-without-nudge drift window (5 ms)
 const SOFT: i64 = RATE / 200;
-/// A packet further out than this is not drifting, it is out of place (40 ms).
+// discontinuity threshold (40 ms)
 const HARD: i64 = RATE / 25;
-/// A source that has delivered nothing for this long is treated as silent (200 ms).
+// silence timeout (200 ms)
 const STALL: i64 = RATE / 5;
-/// Silence is filled to this far short of now, leaving room for packets on their way (100 ms).
+// silence fill headroom behind now (100 ms)
 pub const LAG: i64 = RATE / 10;
-/// A timestamp this far ahead is not believed (2 s).
+// max plausible forward timestamp jump (2 s)
 pub const JUMP: i64 = RATE * 2;
 
-/// The sample frame a time on the clock falls in. Times are 100 ns units from the origin.
+// time in 100 ns ticks from origin
 pub fn frame_at(time: i64) -> i64 {
     (time * RATE_PER_TICK.0).div_euclid(RATE_PER_TICK.1)
 }
 
-/// The time a sample frame starts at, rounded up so that `frame_at` gives the frame back.
+// rounded up so frame_at round-trips
 pub fn time_of(frame: i64) -> i64 {
     -(-frame * RATE_PER_TICK.1).div_euclid(RATE_PER_TICK.0)
 }
 
-/// `RATE / SECOND` in lowest terms, which keeps the arithmetic far from overflow.
+// reduced rate/second ratio to avoid i64 overflow
 const RATE_PER_TICK: (i64, i64) = (3, 625);
 const _: () = assert!(RATE * RATE_PER_TICK.1 == SECOND * RATE_PER_TICK.0);
 
 #[derive(Debug)]
 pub struct Timeline {
     samples: VecDeque<i16>,
-    /// The frame, counted from the origin, one past the last sample held.
+    // next expected sample frame from origin
     end: i64,
-    /// Whether the next packet goes exactly where its timestamp says. True until the first
-    /// packet and after any stretch of filled silence; otherwise packets are appended and
-    /// only nudged, because consecutive packets belong together whatever their stamps say.
+    // snap next packet to timestamp, true initially and after filled silence
     exact: bool,
 }
 
@@ -60,53 +50,48 @@ impl Timeline {
         }
     }
 
-    /// Whole frames waiting to be taken.
     pub fn available(&self) -> usize {
         self.samples.len() / CHANNELS
     }
 
-    /// Forgets what is held and continues from `frame`. For when the clock leaps, as it does
-    /// when the PC wakes from sleep.
+    // drop buffered samples and jump to frame after sleep
     pub fn restart(&mut self, frame: i64) {
         self.samples.clear();
         self.end = frame;
         self.exact = true;
     }
 
-    /// The next packet is placed by its timestamp. For a device that was just opened.
+    // snap next packet to its timestamp
     pub fn resync(&mut self) {
         self.exact = true;
     }
 
-    /// Adds a packet that the device stamped with `time`, or `None` if it could not say.
     pub fn push(&mut self, time: Option<i64>, mut packet: &[i16]) {
         let gap = time.map(|time| frame_at(time) - self.end);
         if let Some(gap) = gap.filter(|gap| *gap <= JUMP) {
             let limit = if self.exact { 0 } else { HARD };
             if gap > limit {
-                // A hole: the source was quiet, or we were not listening yet.
+                // fill gap with silence
                 self.silence(gap);
             } else if gap < -limit {
-                // Sound for a stretch that is already filled; the overlap has to go.
+                // trim overlapping prefix
                 let overlap = (-gap as usize).min(packet.len() / CHANNELS);
                 packet = &packet[overlap * CHANNELS..];
             } else if gap > SOFT {
-                // The device's clock runs slower than ours. Repeating one frame per packet
-                // lets it catch up without a sound.
+                // slow clock, duplicate one frame per packet to catch up
                 self.samples.extend(packet.iter().take(CHANNELS));
                 self.end += 1;
             } else if gap < -SOFT {
                 packet = packet.get(CHANNELS..).unwrap_or(&[]);
             }
-            // A packet that was all overlap placed nothing, so the next still needs placing.
+            // keep exact mode if packet was completely trimmed
             self.exact = self.exact && packet.is_empty();
         }
         self.samples.extend(packet);
         self.end += (packet.len() / CHANNELS) as i64;
     }
 
-    /// Called regularly with the frame that is now. A source that has gone quiet is given
-    /// silence, so its timeline keeps up with the others.
+    // pad stalled source with silence up to now minus lag
     pub fn tick(&mut self, now: i64) {
         if now - self.end > STALL {
             self.silence(now - LAG - self.end);
@@ -114,7 +99,6 @@ impl Timeline {
         }
     }
 
-    /// Takes the oldest samples into `block`, if there are enough to fill it.
     pub fn pop(&mut self, block: &mut [i16]) -> bool {
         if self.samples.len() < block.len() {
             return false;
@@ -126,21 +110,18 @@ impl Timeline {
         true
     }
 
-    /// Takes what is held into `block`, with silence after it if that does not fill it.
-    /// For a source that will deliver no more.
+    // drain remaining samples zero-padded
     pub fn pop_rest(&mut self, block: &mut [i16]) {
         for slot in block {
             *slot = self.samples.pop_front().unwrap_or(0);
         }
     }
 
-    /// The frame, counted from the origin, that what is held ends at.
     pub fn end(&self) -> i64 {
         self.end
     }
 
-    /// Holds silence up to `frame`, if what is held does not reach it, and places the next
-    /// packet by its stamp: sound from before `frame` is left out.
+    // pad silence to frame and resync so earlier audio is discarded
     pub fn silent_until(&mut self, frame: i64) {
         if frame > self.end {
             self.silence(frame - self.end);
@@ -155,7 +136,7 @@ impl Timeline {
     }
 }
 
-/// Sources added together, each at its level, clipped where the sum is too loud.
+// weighted sum with saturating clamp
 pub fn mix(sources: &[(&[i16], f32)], out: &mut [i16]) {
     for (at, out) in out.iter_mut().enumerate() {
         let sum: f32 = sources
@@ -170,12 +151,11 @@ pub fn mix(sources: &[(&[i16], f32)], out: &mut [i16]) {
 mod tests {
     use super::*;
 
-    /// A packet of `frames` frames, every sample `value`.
     fn packet(frames: usize, value: i16) -> Vec<i16> {
         vec![value; frames * CHANNELS]
     }
 
-    /// Everything the timeline holds, one value per frame (the left channel).
+    // left channel per frame
     fn drain(timeline: &mut Timeline) -> Vec<i16> {
         let mut block = vec![0; timeline.available() * CHANNELS];
         assert!(timeline.pop(&mut block));
@@ -214,7 +194,6 @@ mod tests {
         let mut timeline = Timeline::new();
         timeline.push(Some(time_of(-30)), &packet(20, 7));
         assert_eq!(timeline.available(), 0);
-        // Still before the start in part: only the last 5 frames belong.
         timeline.push(Some(time_of(-10)), &packet(15, 8));
         assert_eq!(drain(&mut timeline), vec![8; 5]);
     }
@@ -242,7 +221,6 @@ mod tests {
     fn a_slow_device_is_caught_up_one_frame_at_a_time() {
         let mut timeline = Timeline::new();
         timeline.push(Some(0), &packet(480, 1));
-        // 10 ms later than it should be: past the wobble, short of a hole.
         timeline.push(Some(time_of(480 + 480)), &packet(480, 2));
         assert_eq!(timeline.available(), 480 + 481);
     }
@@ -273,7 +251,6 @@ mod tests {
     fn a_quiet_source_is_filled_with_silence() {
         let mut timeline = Timeline::new();
         timeline.push(Some(0), &packet(480, 1));
-        // Not quiet for long enough yet.
         timeline.tick(480 + STALL);
         assert_eq!(timeline.available(), 480);
         timeline.tick(RATE);
@@ -284,7 +261,6 @@ mod tests {
     fn sound_after_silence_lands_where_its_stamp_says() {
         let mut timeline = Timeline::new();
         timeline.tick(RATE);
-        // 10 ms past the end of the silence: placed there, not nudged towards it.
         timeline.push(Some(time_of(RATE - LAG + 480)), &packet(10, 5));
         let held = drain(&mut timeline);
         assert_eq!(held.len() as i64, RATE - LAG + 490);

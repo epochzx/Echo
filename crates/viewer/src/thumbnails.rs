@@ -1,7 +1,3 @@
-//! Makes the still picture shown for a clip: its first frame, decoded by Windows and saved
-//! small as a JPEG in the `Thumbnails` folder beside the settings file. One thread does it,
-//! one clip at a time, the clip asked for last going first because it is the one on screen.
-
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -25,18 +21,17 @@ use windows::core::Interface;
 
 use crate::{sharing, trim};
 
-/// A thumbnail fits inside this, keeping the clip's shape.
+// max thumbnail bounds preserving aspect ratio
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 270;
 const JPEG_QUALITY: u8 = 85;
-/// Samples read before giving up on a clip that never yields a picture.
+// max reads before giving up on video sample
 const PATIENCE: usize = 240;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 pub struct Job {
     pub clip: PathBuf,
-    /// Where the picture goes.
     pub picture: PathBuf,
 }
 
@@ -52,14 +47,12 @@ struct Queue {
     wake: Condvar,
 }
 
-/// The handle the gallery asks through.
 pub struct Thumbnails {
     queue: Arc<Queue>,
 }
 
 impl Thumbnails {
-    /// Starts the thread. Each finished job is reported on `done`; the thread ends when
-    /// nobody is listening there any more.
+    // lifo worker thread, exits when channel closes
     pub fn start(done: UnboundedSender<Done>) -> Self {
         let queue = Arc::new(Queue::default());
         let work = queue.clone();
@@ -111,9 +104,8 @@ fn run(queue: &Queue, done: &UnboundedSender<Done>) {
     }
 }
 
-/// Writes the picture for one clip. The file appears whole or not at all.
+// atomic write via partial file and rename
 pub fn make(clip: &Path, picture: &Path) -> Result<(), Box<dyn Error>> {
-    // A clip starts on a keyframe, so this is one frame's work however long the clip is.
     let (_, frame) = Stills::open(clip, (WIDTH, HEIGHT))?.read()?;
     let (width, height) = fit((frame.width(), frame.height()), (WIDTH, HEIGHT));
     let small = if (width, height) == frame.dimensions() {
@@ -138,8 +130,7 @@ pub fn make(clip: &Path, picture: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The largest size inside `within` with the same shape as a picture of `size`, never
-/// larger than the picture.
+// aspect-preserving scale down, never upscales
 fn fit(size: (u32, u32), within: (u32, u32)) -> (u32, u32) {
     let (width, height) = size;
     if width == 0 || height == 0 {
@@ -156,8 +147,7 @@ fn fit(size: (u32, u32), within: (u32, u32)) -> (u32, u32) {
     )
 }
 
-/// A clip opened to take still pictures from. Windows' media library must be running on
-/// the thread that uses it.
+// requires com and media foundation initialized on calling thread
 pub struct Stills {
     reader: IMFSourceReader,
     width: u32,
@@ -166,20 +156,17 @@ pub struct Stills {
 }
 
 impl Stills {
-    /// Opens `clip` for pictures that fit inside `within`: scaled by the reader if it
-    /// will, left at the clip's own size if it will not.
+    // lets reader scale to within, falls back to native size
     pub fn open(clip: &Path, within: (u32, u32)) -> Result<Self, Box<dyn Error>> {
         unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 2)?;
             let attributes = attributes.ok_or("no attributes")?;
-            // Lets the reader turn the decoder's output into plain pixels, and scale it.
+            // enable rgb conversion and scaling in reader
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-            // ⚠️ Has the decoder hand each picture over as soon as it has it. Without
-            // this the first picture after a seek is slow to come.
+            // flush decoded frame immediately after seek
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
-            // Not by its path, which would shut a mute out of the clip until the last
-            // picture along the player's bar was made.
+            // shared byte stream so file stays writable while open
             let reader: IMFSourceReader =
                 MFCreateSourceReaderFromByteStream(&sharing::stream(clip)?, &attributes)?;
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -207,7 +194,6 @@ impl Stills {
         }
     }
 
-    /// The next picture in the clip and its time: the first, on a clip just opened.
     pub fn read(&self) -> Result<(Duration, RgbImage), Box<dyn Error>> {
         for _ in 0..PATIENCE {
             let (mut flags, mut at) = (0, 0);
@@ -233,15 +219,14 @@ impl Stills {
         Err("the clip has no picture".into())
     }
 
-    /// The picture the clip can show soonest for `time`: the keyframe a seek there lands
-    /// on, at or just before it. One frame's work, wherever in the clip it is.
+    // seeks to nearest keyframe at or before time
     pub fn at(&self, time: Duration) -> Result<(Duration, RgbImage), Box<dyn Error>> {
         unsafe { trim::seek(&self.reader, trim::ticks(time))? };
         self.read()
     }
 }
 
-/// Plain 32-bit pixels, blue first, at `size` if one is given.
+// bgra media type, optional target dimensions
 unsafe fn pixels(size: Option<(u32, u32)>) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let kind = MFCreateMediaType()?;
@@ -257,13 +242,9 @@ unsafe fn pixels(size: Option<(u32, u32)>) -> windows::core::Result<IMFMediaType
     }
 }
 
-/// The width and height of the part of its frames a clip shows, where its picture says.
-/// ⚠️ An encoder makes up a picture to whole blocks (1080 rows to 1088, a 1098 by 618
-/// crop to 1120 by 640) and says which part is shown. Windows' reader honours that, but
-/// asked for pictures of the made-up frame's size it letterboxes the part shown into
-/// them: the reader is asked for the part's own shape.
+// visible aperture excluding macroblock padding to prevent reader letterboxing
 unsafe fn shown_size(kind: &IMFMediaType) -> Option<(u32, u32)> {
-    // An `MFVideoArea`: where the part starts across and down, then its width and height.
+    // mf video area layout: offset x/y then width/height
     let mut area = [0u8; 16];
     unsafe {
         kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None)
@@ -284,7 +265,7 @@ unsafe fn size_of_frames(kind: &IMFMediaType) -> Result<(u32, u32), Box<dyn Erro
     Ok((width, height))
 }
 
-/// Copies a decoded frame out as red, green, blue, top row first.
+// converts bgra sample to top-down rgb
 unsafe fn picture(
     sample: &IMFSample,
     width: u32,
@@ -304,8 +285,7 @@ unsafe fn picture(
             }
         };
 
-        // The buffer says for itself which row is first and how far apart rows are, where
-        // it can. Otherwise the media type's stride does; a negative one is bottom row first.
+        // prefer 2d buffer pitch, fall back to media type stride (negative = bottom-up)
         if let Ok(planar) = buffer.cast::<IMF2DBuffer>() {
             let mut first_row = std::ptr::null_mut();
             let mut pitch = 0;
@@ -351,8 +331,6 @@ mod tests {
         assert_eq!(fit((0, 0), (WIDTH, HEIGHT)), (WIDTH, HEIGHT));
     }
 
-    /// Makes the picture for a real clip with no window open, for checking by numbers:
-    /// `ECHO_TEST_CLIP` names the clip and `ECHO_TEST_PICTURE` where the JPEG goes.
     #[test]
     #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_gives_a_picture() {

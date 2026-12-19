@@ -1,7 +1,3 @@
-//! Which graphics card video encoders and Windows video decoders are installed: the
-//! recorder starts an encoder (falling back to H.264 when H.265 cannot be encoded or
-//! decoded), and the settings grey out a codec this PC cannot record and play.
-
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
@@ -20,7 +16,6 @@ use windows::core::{GUID, Result};
 
 use crate::config::Codec;
 
-/// The media subtype a codec's compressed frames are.
 pub fn subtype(codec: Codec) -> GUID {
     match codec {
         Codec::H264 => MFVideoFormat_H264,
@@ -28,9 +23,7 @@ pub fn subtype(codec: Codec) -> GUID {
     }
 }
 
-/// The hardware encoders on the graphics card `adapter` that turn NV12 into the codec,
-/// best first. Another card's encoder cannot take this card's textures, and on a PC with
-/// two cards Windows lists both cards' encoders.
+// nv12 hardware encoders pinned to adapter luid so multi-gpu systems match textures
 pub fn hardware(codec: Codec, adapter: LUID) -> Result<Vec<IMFActivate>> {
     unsafe {
         let mut on = None;
@@ -74,8 +67,6 @@ pub fn hardware(codec: Codec, adapter: LUID) -> Result<Vec<IMFActivate>> {
     }
 }
 
-/// The card a device is made on when none is named, as the recorder makes its own: the
-/// first Windows lists.
 pub fn default_adapter() -> Result<LUID> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -83,8 +74,6 @@ pub fn default_adapter() -> Result<LUID> {
     }
 }
 
-/// The video decoders installed in Windows (built-in, hardware, or Store extensions such
-/// as Microsoft's HEVC Video Extensions) that accept `format`.
 fn decoders_for(format: GUID) -> Result<Vec<IMFActivate>> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
@@ -117,9 +106,7 @@ fn decoders_for(format: GUID) -> Result<Vec<IMFActivate>> {
     }
 }
 
-/// Whether Windows has a Media Foundation decoder installed for `codec` (for H.265,
-/// Microsoft's HEVC Video Extensions or a vendor decoder). Yes where that cannot be told,
-/// so a codec is never taken away on a guess.
+// defaults true on query failure
 pub fn can_decode(codec: Codec) -> bool {
     unsafe {
         let entered = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -135,8 +122,7 @@ pub fn can_decode(codec: Codec) -> bool {
     }
 }
 
-/// Whether the first card Windows lists is only its own software one, which stands in for
-/// the real card while that card's driver is away.
+// true when adapter 0 is software fallback
 fn stands_in() -> Result<bool> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -145,12 +131,10 @@ fn stands_in() -> Result<bool> {
     }
 }
 
-/// Whether the recorder's card can make the codec. Yes where that cannot be told, so a
-/// codec is never taken away on a guess.
+// defaults true on query failure or software adapter
 pub fn can_make(codec: Codec) -> bool {
     unsafe {
-        // The calling thread may have no COM yet (a background thread) or its own kind
-        // already (a window's thread, which is refused here and needs nothing).
+        // com may already be initialized with another apartment model
         let entered = CoInitializeEx(None, COINIT_MULTITHREADED);
         let found = stands_in().unwrap_or(true)
             || default_adapter()
@@ -186,8 +170,6 @@ mod tests {
         }
     }
 
-    /// A card that encodes both codecs is found to, and a card that is not there is
-    /// refused, not given the default one's encoders.
     #[test]
     #[ignore = "asks the graphics card's driver for its encoders"]
     fn the_card_here_makes_both_codecs() {
@@ -203,8 +185,6 @@ mod tests {
         assert!(hardware(Codec::H264, none).is_err());
     }
 
-    /// Windows with both decoders installed decodes H.264 and H.265, and reports no decoder
-    /// for an unknown format.
     #[test]
     #[ignore = "asks Windows for its installed video decoders"]
     fn windows_here_decodes_both_codecs() {

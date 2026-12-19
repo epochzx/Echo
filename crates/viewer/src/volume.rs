@@ -1,32 +1,25 @@
-//! How loud the player plays clips. It is the viewer's own and no part of a clip: nothing
-//! of it is written into a clip's file, and a clip sounds the same anywhere else. It is
-//! kept from one clip to the next, and in a file of its own from one opening of the
-//! window to the next.
-
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use echo_core::config::Config;
 
-/// Width of the slider, and of the knob on it.
 pub const SLIDER: f32 = 84.;
 pub const KNOB: f32 = 12.;
-/// Where the slider goes when sound is asked back with the slider at nothing.
+// fallback level when unmuting from zero
 const BACK_TO: f32 = 0.5;
 
-/// Windows' icons for a speaker with one, two and three waves, and one crossed out.
+// segoe icon glyphs for volume states
 const QUIET: &str = "\u{e993}";
 const MIDDLING: &str = "\u{e994}";
 const LOUD: &str = "\u{e995}";
 const OFF: &str = "\u{e74f}";
 
-/// How loud clips play here.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Volume {
-    /// Where the slider is, from 0 to 1.
+    // slider position 0..=1
     pub level: f32,
-    /// Muted with the icon. The slider's place is kept, to come back to.
+    // preserves level while muted
     pub silent: bool,
 }
 
@@ -40,14 +33,11 @@ impl Default for Volume {
 }
 
 impl Volume {
-    /// Whether anything is heard.
     pub fn sounds(self) -> bool {
         !self.silent && self.level > 0.
     }
 
-    /// What the engine is given, from 0 to 1. The slider's place squared: an engine's
-    /// level is how far the sound's waves swing, and half of that sounds far louder than
-    /// half as loud, so a slider given straight to it does all its work near the bottom.
+    // quadratic curve for perceptual loudness
     pub fn heard(self) -> f64 {
         if self.sounds() {
             f64::from(self.level).powi(2)
@@ -56,8 +46,7 @@ impl Volume {
         }
     }
 
-    /// After a click on the icon: muted if there was sound, and with sound again if
-    /// not. A slider left at nothing has no place to come back to, and goes half way.
+    // toggle mute, unmuting from zero restores default level
     pub fn clicked(self) -> Self {
         if self.sounds() {
             Self {
@@ -72,7 +61,6 @@ impl Volume {
         }
     }
 
-    /// After the slider is taken `along` its way, from 0 to 1. Moving it ends a mute.
     pub fn slid(self, along: f32) -> Self {
         Self {
             level: along.clamp(0., 1.),
@@ -80,12 +68,10 @@ impl Volume {
         }
     }
 
-    /// How far along the slider the knob shows, from 0 to 1: at nothing while muted.
     pub fn along(self) -> f32 {
         if self.silent { 0. } else { self.level }
     }
 
-    /// The icon: a speaker with more waves the louder it is, crossed out with no sound.
     pub fn glyph(self) -> &'static str {
         match self.level {
             _ if !self.sounds() => OFF,
@@ -95,7 +81,7 @@ impl Volume {
         }
     }
 
-    /// As it is written in its file: the slider's place in hundredths, and whether muted.
+    // persisted format: "0..100" with optional " muted"
     fn written(self) -> String {
         let level = (self.level.clamp(0., 1.) * 100.).round() as u32;
         if self.silent {
@@ -105,7 +91,6 @@ impl Volume {
         }
     }
 
-    /// What a file's text says, if it is one of ours.
     fn parse(text: &str) -> Option<Self> {
         let mut words = text.split_whitespace();
         let level: u32 = words.next()?.parse().ok()?;
@@ -121,25 +106,21 @@ impl Volume {
     }
 }
 
-/// How far along the slider, from 0 to 1, a mouse this many pixels from its left edge is.
-/// The knob's middle follows the mouse, so the ends are half a knob in from the slider's.
+// maps x offset to 0..=1 centered on knob
 pub fn fraction_at(along: f32) -> f32 {
     ((along - KNOB / 2.) / (SLIDER - KNOB)).clamp(0., 1.)
 }
 
 thread_local! {
-    /// The volume in use, once it has been read or set. Only the window's thread asks.
+    // ui-thread cache
     static NOW: Cell<Option<Volume>> = const { Cell::new(None) };
 }
 
-/// The file the volume is kept in, beside the settings file. Not in it: the recorder has
-/// no use for this, and reads that file strictly.
+// separate from config file so recorder strict parsing ignores it
 pub fn file() -> PathBuf {
     Config::folder().join("volume.txt")
 }
 
-/// The volume clips play at: as it was last set in this window, or before that as the
-/// file has it, or full where there is no file to say.
 pub fn now() -> Volume {
     NOW.get().unwrap_or_else(|| {
         let volume = read(&file());
@@ -148,12 +129,10 @@ pub fn now() -> Volume {
     })
 }
 
-/// Has every clip opened from here on play at `volume`. `keep` writes it down.
 pub fn set(volume: Volume) {
     NOW.set(Some(volume));
 }
 
-/// What `file` says the volume is: full if it is not there or is not one of ours.
 fn read(file: &Path) -> Volume {
     fs::read_to_string(file)
         .ok()
@@ -161,7 +140,6 @@ fn read(file: &Path) -> Volume {
         .unwrap_or_default()
 }
 
-/// Writes `volume` into `file`, making its folder if need be.
 pub fn keep(volume: Volume, file: &Path) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
@@ -183,7 +161,6 @@ mod tests {
         assert_eq!(muted, volume(0.4, true));
         assert_eq!(muted.heard(), 0.);
         assert_eq!(muted.clicked(), volume(0.4, false));
-        // With the slider at nothing a click still brings sound back.
         assert_eq!(volume(0., false).clicked(), volume(BACK_TO, false));
         assert_eq!(volume(0., true).clicked(), volume(BACK_TO, false));
     }
@@ -237,7 +214,6 @@ mod tests {
         }
         assert_eq!(volume(0.65, true).written(), "65 muted");
         assert_eq!(Volume::parse(" 40\r\n"), Some(volume(0.4, false)));
-        // Not ours: full volume, not whatever could be made of it.
         for text in ["", "loud", "140", "-3", "40 muted twice", "40 quiet", "0.4"] {
             assert_eq!(Volume::parse(text), None, "{text:?}");
         }
@@ -245,12 +221,9 @@ mod tests {
 
     #[test]
     fn a_volume_kept_in_a_file_is_read_from_it() {
-        // A folder of this run's own: two runs of the tests at once would otherwise
-        // write and delete each other's file.
         let folder = std::env::temp_dir().join(format!("echo-volume-test-{}", std::process::id()));
         let file = folder.join("volume.txt");
         let _ = fs::remove_dir_all(&folder);
-        // No file yet: full volume.
         assert_eq!(read(&file), Volume::default());
         keep(volume(0.3, true), &file).unwrap();
         assert_eq!(read(&file), volume(0.3, true));

@@ -1,10 +1,3 @@
-//! Explorer's tabs. Asked to show a file whose folder is open in a tab behind another,
-//! Windows selects the file there and leaves the tab where it is, so nothing is seen to
-//! happen. This brings such a tab to the front and selects the file in it itself.
-//!
-//! Explorer has no call that switches tabs. The tab is picked the way a screen reader
-//! picks it, through UI Automation, and only ever inside Explorer's own window.
-
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -29,35 +22,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
-/// How long a tab is given to come to the front once it has been picked.
+// tab switch wait timeout
 const SWITCH: Duration = Duration::from_millis(500);
 
-/// How the file is selected: alone, scrolled into sight, and the one the keys start from.
 const SELECT: u32 =
     (SVSI_SELECT.0 | SVSI_DESELECTOTHERS.0 | SVSI_ENSUREVISIBLE.0 | SVSI_FOCUSED.0) as u32;
 
-/// A tab of an Explorer window that has the folder open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tab {
-    /// The window the tab is in.
     window: HWND,
-    /// The tab's own window, inside that one.
+    // tab child hwnd inside window
     tab: HWND,
-    /// Whether it is the tab its window is showing.
     shown: bool,
 }
 
-/// Shows the file in the tab its folder is open in, where every tab it is open in sits
-/// behind another: the tab comes to the front, the file is selected in it and its window
-/// comes forward. Says whether it did. Where the folder is not open, or is on show
-/// already, it does nothing and says so: Windows deals with those itself, as it does
-/// with whatever fails here. To be called with COM set up on this thread.
-///
-/// The file is selected here and not left to Windows, which does not find every tab that
-/// is open (one Explorer was started on by its path) and opens a second window on those.
-///
-/// # Safety
-/// `file` is a whole item list, as `ILCreateFromPathW` gives one.
+// bring hidden explorer tab to front and select file, needs com initialized
+// safety: file must be full item id list from ilcreatefrompathw
 pub unsafe fn show_behind(file: *const ITEMIDLIST) -> bool {
     unsafe {
         let folder = ILClone(file);
@@ -77,19 +57,18 @@ pub unsafe fn show_behind(file: *const ITEMIDLIST) -> bool {
         if !show(*tab).unwrap_or(false) {
             return false;
         }
-        // The file as its folder knows it: the last part of its list.
+        // relative child item id
         let selected = view.SelectItem(ILFindLastID(file), SELECT).is_ok();
         if IsIconic(tab.window).as_bool() {
             let _ = ShowWindow(tab.window, SW_RESTORE);
         }
-        // Allowed: the click that asked for this was in our window.
+        // permitted because click originated in our window
         let _ = SetForegroundWindow(tab.window);
         selected
     }
 }
 
-/// The tab to bring to the front, by its place among those with the folder open: the
-/// first, unless one of them is on show already.
+// first tab only when none already visible
 fn behind(tabs: &[Tab]) -> Option<usize> {
     if tabs.is_empty() || tabs.iter().any(|tab| tab.shown) {
         return None;
@@ -97,7 +76,6 @@ fn behind(tabs: &[Tab]) -> Option<usize> {
     Some(0)
 }
 
-/// Every open Explorer tab that has the folder open, with its view of the folder.
 unsafe fn open_on(folder: *const ITEMIDLIST) -> Vec<(Tab, IShellView)> {
     unsafe {
         let Ok(windows) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
@@ -110,9 +88,7 @@ unsafe fn open_on(folder: *const ITEMIDLIST) -> Vec<(Tab, IShellView)> {
     }
 }
 
-/// The tab at a place in Windows' list of them, if it has the folder open. Every tab is
-/// listed on its own, and all those of a window give that window's handle: the tab's own
-/// is its browser's.
+// each tab appears separately in shell windows, browser hwnd identifies tab
 unsafe fn tab_at(
     windows: &IShellWindows,
     index: i32,
@@ -138,15 +114,14 @@ unsafe fn tab_at(
         let tab = Tab {
             window,
             tab,
-            // An Explorer without tabs has the one browser, which is on show.
+            // single-tab explorer uses main window as browser
             shown: tab == window || shown(window) == Some(tab),
         };
         Ok(Some((tab, view)))
     }
 }
 
-/// The tab a window is showing: the topmost of its tabs' windows. They all count as
-/// visible to Windows and are the same size, so nothing else tells them apart.
+// topmost shell tab child is active tab
 unsafe fn shown(window: HWND) -> Option<HWND> {
     unsafe {
         FindWindowExW(
@@ -159,11 +134,7 @@ unsafe fn shown(window: HWND) -> Option<HWND> {
     }
 }
 
-/// Has the tab's window show it, and says whether it does now.
-///
-/// The row of tabs names each by its folder, which is all that ties one to its tab, and
-/// two folders can share a name (a game's clips and its recordings). So a tab of the
-/// right name is picked, and the next of that name tried where another came up.
+// select tab via ui automation by folder title, retry duplicates if wrong tab activates
 unsafe fn show(tab: Tab) -> Result<bool> {
     unsafe {
         let mut name = [0u16; 512];
@@ -172,8 +143,7 @@ unsafe fn show(tab: Tab) -> Result<bool> {
         if name.is_empty() {
             return Ok(false);
         }
-        // The row of tabs is a child of the window itself. Looking only under it keeps
-        // the folder's own items, thousands in a clip folder, out of the search.
+        // scope search to tab bar bridge so file list items are skipped
         let row = FindWindowExW(
             Some(tab.window),
             None,
@@ -199,7 +169,7 @@ unsafe fn show(tab: Tab) -> Result<bool> {
             ) else {
                 continue;
             };
-            // The one on show is not ours: ours is behind it.
+            // skip active tab since target is behind
             if pick.CurrentIsSelected()?.as_bool() {
                 continue;
             }
@@ -213,8 +183,7 @@ unsafe fn show(tab: Tab) -> Result<bool> {
     }
 }
 
-/// Waits for the window to show another tab than `before`, and says whether it is ours.
-/// Picking a tab returns before the window has changed.
+// poll until active tab changes since select returns asynchronously
 unsafe fn came_up(tab: Tab, before: Option<HWND>) -> bool {
     let asked = Instant::now();
     loop {
@@ -257,8 +226,6 @@ mod tests {
         assert_eq!(behind(&[tab(1, 10, false), tab(2, 20, true)]), None);
     }
 
-    /// Reads Explorer's open tabs, whatever they are, and changes nothing: the looking
-    /// must not fail, and a tab found is inside a window.
     #[test]
     fn the_open_tabs_are_read_without_touching_them() {
         use std::os::windows::ffi::OsStrExt;
@@ -278,7 +245,7 @@ mod tests {
             let tabs = open_on(item);
             ILFree(Some(item));
             let inside = tabs.iter().all(|(tab, _)| !tab.window.is_invalid());
-            // The views are Explorer's: let go before COM is.
+            // release com views before couninitialize
             drop(tabs);
             if ours {
                 CoUninitialize();

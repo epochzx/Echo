@@ -1,22 +1,14 @@
-"""Makes the app icon from the logo, logo.png, as it is: icon.png and icon.ico.
-
-logo.png is the grey play triangle trimmed to its edges, on nothing. It is centred on a
-clear square with a thin margin and made at each size straight from the full picture.
-Run from this folder with `py icon.py` (Pillow), then remake icon.res.
-"""
-
 import io
 import struct
 
 from PIL import Image
 
-MARGIN = 0.06  # of the square's side, on each side of the logo
+MARGIN = 0.06  # fraction of square side per edge
 
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 
 
 def square():
-    """The logo centred on a clear square, its longer side filling all but the margin."""
     logo = Image.open("logo.png").convert("RGBA")
     side = int(max(logo.size) / (1 - 2 * MARGIN))
     whole = Image.new("RGBA", (side, side), (0, 0, 0, 0))
@@ -28,8 +20,8 @@ def draw(size, whole=None):
     return (whole or square()).resize((size, size), Image.LANCZOS)
 
 
+# bottom-up bgra dib plus empty mask
 def bitmap(picture):
-    """An icon file's picture as Windows' own bitmap: BGRA rows bottom up, then a mask."""
     size = picture.width
     header = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0)
     rows = b"".join(

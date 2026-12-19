@@ -1,14 +1,3 @@
-//! Has a clip with sounds muted play without them everywhere, not only here. Other
-//! players, and the sites clips are sent to, play a file's first sound track, so that is
-//! made the one holding exactly what is left (`echo_core::tracks::lead`), in place and in
-//! a moment. A clip with no such track (one sound muted of three) is written again with
-//! one more: the sounds left, mixed from the tracks that hold each alone, or silence. Its
-//! picture and its other tracks are copied as they are, and nothing takes the clip's place
-//! until what was written has been checked.
-//!
-//! ⚠️ What is muted stays in the file, on a track of its own, so that it can be heard
-//! again here. A player that lets its user pick the sound track can still play it.
-
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -25,36 +14,28 @@ use crate::sharing::{self, SHARING_VIOLATION};
 use crate::trim::Problem;
 use crate::work;
 
-/// Room left on the drive after a clip is written again: the recorder may be writing too.
+// minimum free disk space left after rewrite
 const ROOM_LEFT: u64 = 2 * 1024 * 1024 * 1024;
-/// The largest clip written again as the window closes, which waits for it, or while it
-/// plays, off the same drive. A larger one is left for once the player has let go of it,
-/// or for the next time the viewer opens.
+// max clip size rewritten inline while playing or closing
 const PROMPT_LIMIT: u64 = 1024 * 1024 * 1024;
-/// How long after a mute a clip being played is written again for it, so that a sound
-/// muted straight after another is written with it.
+// debounce delay before rewriting played clip after mute
 const SETTLES: Duration = Duration::from_millis(400);
-/// How many times a file just written is tried while something has it open, and how far
-/// apart.
+// retry count and delay for newly written files held briefly
 const TRIES: u32 = 10;
 const WAIT: Duration = Duration::from_millis(50);
 
-/// What came of it, when nothing went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
-    /// Other players play what is heard here.
     Done,
-    /// Something has the clip open, or changed it meanwhile: it is as it was, to be tried
-    /// again.
+    // file open elsewhere or modified concurrently
     Held,
-    /// It cannot be: the clip does not say what its sound tracks hold.
+    // clip lacks sound track metadata
     Never,
-    /// Not while it plays: it is for once the player has let go of it.
+    // deferred until player releases clip
     Later,
 }
 
-/// A clip open in the player, kept from being deleted, moved or replaced by anything but
-/// a mute of its own. Let go of when dropped, and by [`Kept::let_go`].
+// open clip handle blocking external deletion while allowing mute writes
 #[derive(Clone)]
 pub struct Kept(Arc<Mutex<Option<File>>>);
 
@@ -63,14 +44,12 @@ impl Kept {
         Ok(Self(Arc::new(Mutex::new(Some(sharing::keep(clip)?)))))
     }
 
-    /// Lets go of the file, once a change being made to it at this moment is.
     pub fn let_go(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
-/// Leave to write what is muted into a clip while it plays, until it is taken back:
-/// something else is to read or write the clip, or another sound was muted.
+// cancellable token allowing background mute writes while clip plays
 #[derive(Clone)]
 pub struct Leave {
     kept: Kept,
@@ -85,8 +64,7 @@ impl Leave {
         }
     }
 
-    /// Nothing is changed in the clip under this from here on. Waits out a change being
-    /// made at this moment, which is a few milliseconds' work.
+    // cancels future writes and waits for any active in-place edit
     pub fn take_back(&self) {
         self.stop.stop();
         drop(self.kept.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -96,7 +74,6 @@ impl Leave {
         self.stop.asked()
     }
 
-    /// Makes one change to the clip, or none if leave was taken back.
     fn change<T>(&self, change: impl FnOnce(&mut Option<File>) -> T) -> Option<T> {
         let _work = work::begin();
         let mut kept = self.kept.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,9 +81,7 @@ impl Leave {
     }
 }
 
-/// Writes into a clip being played which of its sounds are muted, and has other players
-/// play it without them, as [`settle`] does. The player goes on playing it as it opened
-/// it, whatever its tracks' places in the file are from here on. Off the window's thread.
+// updates mute metadata and reorders or remuxes first audio track while clip plays
 pub fn settle_played(clip: &Path, muted: Muted, leave: &Leave) -> Result<Settled, Problem> {
     let led = leave.change(|_| {
         mp4::mark_muted(clip, muted)?;
@@ -133,15 +108,12 @@ pub fn settle_played(clip: &Path, muted: Muted, leave: &Leave) -> Result<Settled
     }
 }
 
-/// Has the first sound track of `clip` hold what is heard of it with its mutes. Off the
-/// window's thread: a clip that needs a track it has not got is read and written whole.
+// reorders or remuxes first audio track to match mutes
 pub fn settle(clip: &Path) -> Result<Settled, Problem> {
     if held_open(clip) {
         return Ok(Settled::Held);
     }
-    // Only what is changed in the clip itself is not to be cut off. Writing it again leaves
-    // the clip as it is until what was written takes its place, in one step, and is begun
-    // anew if it never did.
+    // guard only in-place track reorder, remux writes to temp file first
     let led = {
         let _work = work::begin();
         tracks::lead(clip)
@@ -155,13 +127,12 @@ pub fn settle(clip: &Path) -> Result<Settled, Problem> {
     }
 }
 
-/// As [`settle`], of a file just written that nothing else knows of yet. It is whole and
-/// plays either way, so a failure is said and is not a failure of whatever wrote it.
+// settles newly written clip, logging errors without failing caller
 pub fn settle_made(made: &Path) {
     if !mp4::about(made).out_of_place {
         return;
     }
-    // A virus scanner, say, may have a file just written open for a moment.
+    // antivirus may briefly hold newly created file
     for _ in 0..TRIES {
         match settle(made) {
             Ok(Settled::Held) => std::thread::sleep(WAIT),
@@ -175,18 +146,16 @@ pub fn settle_made(made: &Path) {
     eprintln!("other players play what is muted in the clip: something has it open");
 }
 
-/// As [`settle_made`], of a clip let go of as the window closes, unless it is so large
-/// that the window's going would wait on it.
+// settles clip on window close if under size limit
 pub fn settle_on_closing(clip: &Path) {
     if fs::metadata(clip).is_ok_and(|file| file.len() <= PROMPT_LIMIT) {
         settle_made(clip);
     }
 }
 
-/// Whether something has the file open.
 fn held_open(file: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
-    // Opened sharing nothing, which Windows refuses while any other has it open.
+    // share mode 0 fails if any handle is open
     fs::File::options()
         .read(true)
         .share_mode(0)
@@ -194,8 +163,7 @@ fn held_open(file: &Path) -> bool {
         .is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
-/// What of a clip must be as it was for what was made of it to take its place: its
-/// length, its date, what is muted in it and what its tracks hold.
+// file size, mtime, muted byte, and track layout snapshot
 type State = (u64, std::time::SystemTime, u8, Option<Vec<u8>>);
 
 fn state(clip: &Path) -> Option<State> {
@@ -204,8 +172,7 @@ fn state(clip: &Path) -> Option<State> {
     Some((file.len(), file.modified().ok()?, muted, mp4::sounds(clip)))
 }
 
-/// Writes `clip` again with one more sound track before its others: `sounds` of them
-/// together, or silence for none. `played` is the leave to, of a clip the player has open.
+// remuxes clip with mixed or silent first audio track
 fn add_first(clip: &Path, sounds: &[usize], played: Option<&Leave>) -> Result<Settled, Problem> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let program = compress::program().ok_or("ffmpeg, which mixes the sounds, was not found")?;
@@ -235,8 +202,7 @@ fn add_first(clip: &Path, sounds: &[usize], played: Option<&Leave>) -> Result<Se
         if let Some(leave) = played {
             return swap_played(clip, &partial, &before, leave);
         }
-        // Opened, muted otherwise or written over while this was made: it is not of the
-        // clip as it now is.
+        // abort if file was opened or changed during remux
         if held_open(clip) || state(clip).as_ref() != Some(&before) {
             return Ok(Settled::Held);
         }
@@ -246,7 +212,6 @@ fn add_first(clip: &Path, sounds: &[usize], played: Option<&Leave>) -> Result<Se
             .set_modified(before.1)?;
         match fs::rename(&partial, clip) {
             Ok(()) => Ok(Settled::Done),
-            // Opened in the last moment.
             Err(_) if held_open(clip) => Ok(Settled::Held),
             Err(e) => Err(e.into()),
         }
@@ -257,10 +222,7 @@ fn add_first(clip: &Path, sounds: &[usize], played: Option<&Leave>) -> Result<Se
     made
 }
 
-/// Puts what was written in the place of a clip being played, which the player goes on
-/// reading as it was, and keeps the new file as it kept the old. Not if the clip is no
-/// longer as it was `before`, or something else has it open in a way that does not allow
-/// it: that is then for once the player has let go.
+// swaps remuxed file under active player while preserving mtime and keep handle
 fn swap_played(
     clip: &Path,
     made: &Path,
@@ -287,8 +249,7 @@ fn swap_played(
     })
 }
 
-/// Checks what was written is the clip with one more sound track, and gives it what the
-/// clip's file says of it.
+// validates remuxed clip and copies metadata marks
 fn finish(
     clip: &Path,
     made: &Path,
@@ -303,7 +264,7 @@ fn finish(
     };
     compress::whole(made, more, length).map_err(|e| e.to_string())?;
     let written = mp4::streams(made).ok_or("what was written is not a clip")?;
-    // Every frame was copied, so they come to the same to the byte.
+    // video is stream-copied so byte count must match exactly
     if written.picture_bytes != holds.picture_bytes || written.sound_bytes <= holds.sound_bytes {
         return Err("what was written does not hold all of the clip".into());
     }
@@ -318,7 +279,6 @@ fn finish(
     Ok(())
 }
 
-/// What ffmpeg is told.
 fn arguments(
     clip: &Path,
     into: &Path,
@@ -336,8 +296,7 @@ fn arguments(
             .iter()
             .map(|sound| format!("[0:a:{sound}]"))
             .collect();
-        // `normalize=0`: summed as they are, not each turned down by how many there are,
-        // which is how the player plays them together.
+        // normalize=0 sums tracks at full gain to match player
         format!(
             "{inputs}amix=inputs={}:normalize=0:duration=longest[first]",
             sounds.len()
@@ -352,9 +311,7 @@ fn arguments(
         "-nostats",
         "-progress",
         "pipe:1",
-        // A clip's sound starts a few milliseconds in, which Windows' writer says in a way
-        // ffmpeg drops when it copies a track, each coming out that early. Going by when
-        // a frame is shown alone keeps it; no frame of a clip's is decoded out of turn.
+        // ignore dts so ffmpeg preserves initial audio offset on stream copy
         "-fflags",
         "+igndts",
         "-i",
@@ -383,7 +340,7 @@ fn arguments(
             "48000",
             "-ac:a:0",
             "2",
-            // Counted finely enough to say to the sample where each track starts.
+            // sample-accurate timescale for track start offsets
             "-movie_timescale",
             "48000",
         ]
@@ -391,7 +348,7 @@ fn arguments(
         .map(OsString::from),
     );
     if holds.picture == Some(*b"hvc1") {
-        // ffmpeg's own name for H.265 is one Windows' and Apple's players do not know.
+        // hvc1 tag needed for windows and apple h265 playback
         all.extend(["-tag:v", "hvc1"].iter().map(OsString::from));
     }
     all.extend(["-f", "mp4"].iter().map(OsString::from));
@@ -419,8 +376,7 @@ mod tests {
         program
     }
 
-    /// A clip of 4 s whose sounds are a tone each (PC 400 Hz, the game 600, the microphone
-    /// 800, Discord 1000) in the tracks `held`, marked as the recorder marks one.
+    // generates 4s test clip with distinct sine tone per audio track
     fn pattern(into: &Path, held: &[u8], codec: &[&str]) {
         let tone = |sound: u8| match sound {
             PC => 400,
@@ -456,7 +412,7 @@ mod tests {
         mp4::mark_sounds(into, held).unwrap();
     }
 
-    /// Which sounds are in the sound track ffmpeg calls `track`, by their tones' heights.
+    // detects present audio channels via goertzel tone amplitudes
     fn tones(file: &Path, track: &str) -> u8 {
         let made = ffmpeg()
             .arg("-i")
@@ -486,14 +442,12 @@ mod tests {
             .into_iter()
             .filter(|(_, tone)| {
                 let height = height(*tone);
-                // Each in at its own height, or out.
                 assert!(!(0.005..0.09).contains(&height), "{tone} Hz at {height}");
                 height > 0.05
             })
             .fold(0, |all, (sound, _)| all | sound)
     }
 
-    /// The picture's frames, by their times and checksums.
     fn frames(file: &Path) -> Vec<u8> {
         ffmpeg()
             .arg("-i")
@@ -504,10 +458,6 @@ mod tests {
             .stdout
     }
 
-    /// The first sound track of a clip muted every way there is holds the sounds left and
-    /// no other, for ffmpeg's pick of a track as for its first, and the clip is otherwise
-    /// as it was: `cargo test -p echo-viewer plays_without -- --ignored --nocapture`.
-    /// Silent: nothing is played. `ECHO_TEST_FOLDER=<empty folder>` keeps the clips.
     #[test]
     #[ignore = "needs ffmpeg"]
     fn a_muted_clip_plays_without_what_is_muted_everywhere() {
@@ -553,7 +503,6 @@ mod tests {
                 .and_then(|file| file.set_modified(then))
                 .unwrap();
             let (picture, holds) = (frames(&clip), mp4::streams(&clip).unwrap());
-            // Every way of muting it, then nothing muted again.
             for byte in (0..16u8).filter(|byte| byte & !sounds == 0).chain([0]) {
                 let muted = Muted::from_byte(byte);
                 mp4::mark_muted(&clip, muted).unwrap();
@@ -563,7 +512,6 @@ mod tests {
                 println!("{name}, muted {byte:04b}: left {wanted:04b}, tracks {now:?}");
                 assert_eq!(now[0], wanted);
                 assert_eq!(tones(&clip, "0:a:0"), wanted);
-                // The other tracks hold what the clip says they do.
                 for (track, holds) in now.iter().enumerate() {
                     assert_eq!(tones(&clip, &format!("0:a:{track}")), *holds);
                 }
@@ -590,10 +538,6 @@ mod tests {
         }
     }
 
-    /// Mutes a real clip, for its first sound track to be measured:
-    /// `ECHO_TEST_CLIP=<a copy of a clip> ECHO_TEST_MUTED=<the bits, 6 for the microphone
-    /// and Discord> cargo test -p echo-viewer mutes_a_real -- --ignored --nocapture`.
-    /// ⚠️ The file is written to: give it a copy.
     #[test]
     #[ignore = "writes into the clip named by ECHO_TEST_CLIP"]
     fn mutes_a_real_clip_everywhere() {
@@ -610,9 +554,6 @@ mod tests {
         assert!(!mp4::about(&clip).out_of_place);
     }
 
-    /// A clip playing in Windows' engine, with the pictures along its bar being made, is
-    /// written each mute as it is made, and plays on. Nothing shows and nothing is heard:
-    /// `cargo test -p echo-viewer written_as_it_plays -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs ffmpeg"]
     fn a_mute_is_written_as_it_plays() {
@@ -672,7 +613,6 @@ mod tests {
             assert_eq!(about.muted.byte(), muted);
             assert!(!about.out_of_place);
             assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), date);
-            // Still kept, and still playing as it was opened.
             assert!(fs::remove_file(&clip).is_err());
             if video.position() > 2.5 {
                 video.seek(0.);
@@ -687,7 +627,6 @@ mod tests {
             stills.at(Duration::from_secs(2)).unwrap();
         }
 
-        // One taken back changes nothing more, though it was under way.
         let fresh = folder.join("fresh.mp4");
         pattern(&fresh, &tracks::layout(PC | MIC | DISCORD), &h264);
         let kept_fresh = Kept::new(&fresh).unwrap();
@@ -707,7 +646,6 @@ mod tests {
         );
         assert_eq!(fs::read(&fresh).unwrap(), then);
 
-        // Read by a program that shuts writers out, it waits.
         use std::os::windows::fs::OpenOptionsExt;
         let reading = File::options().read(true).share_mode(1).open(&fresh);
         let again = Leave::new(&kept_fresh);
@@ -719,7 +657,6 @@ mod tests {
         drop(reading);
         kept_fresh.let_go();
 
-        // Let go of, nothing has either open.
         drop(stills);
         video.close();
         kept.let_go();
@@ -732,10 +669,6 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// Has the clip named by `ECHO_TEST_CLIP`, a copy of one the recorder wrote, play in
-    /// Windows' engine and be muted each way there is meanwhile, with no window and no
-    /// sound: `cargo test -p echo-viewer real_clip_is_muted_as -- --ignored --nocapture`.
-    /// Prints only times and what the file says of itself. ⚠️ It writes into the clip.
     #[test]
     #[ignore = "writes into the clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_is_muted_as_it_plays() {
@@ -788,7 +721,6 @@ mod tests {
         assert!(!held_open(&clip));
     }
 
-    /// A clip held open to play is left as it was, and done once it is let go of.
     #[test]
     #[ignore = "needs ffmpeg"]
     fn a_clip_held_open_is_left_for_later() {
@@ -802,7 +734,6 @@ mod tests {
         assert_eq!(fs::read(&clip).unwrap(), before);
         drop(open);
         assert_eq!(settle(&clip).unwrap(), Settled::Done);
-        // A cut of it, as Windows' reader and writer make one, keeps the order.
         let cut = std::env::temp_dir().join("echo-mutes-held-cut.mp4");
         crate::trim::trim(
             &clip,

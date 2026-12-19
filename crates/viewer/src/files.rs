@@ -1,6 +1,3 @@
-//! What is done with a clip's file: show it in Explorer, send it to the Recycle Bin, or
-//! let the mouse carry it to another program.
-
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -17,15 +14,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-/// A path as Windows takes it: UTF-16 with a zero at the end.
 fn wide(file: &Path) -> Vec<u16> {
     file.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// Opens the file's folder in Explorer with the file selected. Where that folder is open
-/// already, its window comes forward and the file is selected there, in a tab behind
-/// another too (`explorer::show_behind`). To be called off the main thread: it sets COM
-/// up for the thread it is on, and Explorer may take a moment.
+// initializes com on current thread, call off ui thread
 pub fn show_in_folder(file: &Path) -> io::Result<()> {
     let path = wide(file);
     unsafe {
@@ -34,11 +27,11 @@ pub fn show_in_folder(file: &Path) -> io::Result<()> {
         let shown = if item.is_null() {
             Err(io::Error::new(io::ErrorKind::NotFound, "no such file"))
         } else {
-            // Windows selects the file in a tab behind another and leaves the tab there.
+            // windows leaves hidden tabs unselected behind active tab
             let shown = if crate::explorer::show_behind(item) {
                 Ok(())
             } else {
-                // With nothing listed to select, the item itself is selected in its folder.
+                // empty child list selects item itself in parent folder
                 SHOpenFolderAndSelectItems(item, None, 0).map_err(io::Error::other)
             };
             ILFree(Some(item));
@@ -51,11 +44,9 @@ pub fn show_in_folder(file: &Path) -> io::Result<()> {
     }
 }
 
-/// Sends a file to the Recycle Bin, where it can be put back from. It is never deleted
-/// outright here: where Windows could only do that (a drive with no bin, a file too big
-/// for it), Windows asks the user itself, and a "no" is reported as not deleted.
+// moves to recycle bin, prompts if permanent delete required
 pub fn recycle(file: &Path) -> io::Result<()> {
-    // A path that is not whole is deleted outright by Windows, not recycled.
+    // relative paths bypass recycle bin in shfileoperationw
     if !file.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -72,8 +63,7 @@ pub fn recycle(file: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Sends several files to the Recycle Bin as one deletion, so Windows asks once at most.
-/// A file already gone is passed over. An error says how many are still there.
+// single shell delete batch so windows prompts at most once
 pub fn recycle_all(files: &[PathBuf]) -> io::Result<()> {
     let mut from = Vec::new();
     for file in files {
@@ -102,29 +92,17 @@ pub fn recycle_all(files: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 
-/// Lets the mouse, its button already held, carry the files to another program: a chat,
-/// a browser, a folder. It is the drag Explorer starts, so whatever takes a file from
-/// Explorer takes these, and it only ever offers a copy: no program can move a clip out
-/// of the library. It comes back when the mouse is let go or Escape is pressed.
-///
-/// ⚠️ Windows runs the window's messages itself until then. It is for the window's own
-/// thread, where GPUI has set Windows' drag and drop up, and never from inside anything
-/// GPUI has called with the app in hand: the window is drawn from in here.
-///
-/// ⚠️ With no button held, Windows takes the files as let go at once, on whatever is under
-/// the mouse.
+// copy-only shell drag, runs nested message loop on ui thread outside gpui callbacks
+// mouse button must be held or windows drops immediately
 pub fn drag_out(files: &[PathBuf]) -> io::Result<()> {
     let offer = offer(files)?;
-    // With no window and no source of our own, Windows draws the files under the mouse
-    // and ends the drag itself when the button comes up.
+    // shell draws drag image and ends on button up
     unsafe { SHDoDragDrop(None, &offer, None::<&IDropSource>, DROPEFFECT_COPY) }
         .map(|_| ())
         .map_err(io::Error::other)
 }
 
-/// The files as another program is offered them: what Explorer offers of the same files,
-/// made by Windows' shell. One that is gone is left out; with none left it is an error.
-/// It needs COM set up on the thread it is called on.
+// build shell data object for existing files, needs com initialized
 fn offer(files: &[PathBuf]) -> io::Result<IDataObject> {
     unsafe {
         let items: Vec<*mut ITEMIDLIST> = files
@@ -148,9 +126,8 @@ fn offer(files: &[PathBuf]) -> io::Result<IDataObject> {
     }
 }
 
-/// Hands Windows a list of whole paths, each ended by a zero, to move to the Recycle Bin.
 fn send(mut from: Vec<u16>) -> io::Result<()> {
-    // The list itself ends with one more zero.
+    // double-null terminated list
     from.push(0);
     let flags =
         FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
@@ -184,7 +161,6 @@ mod tests {
 
     use super::*;
 
-    /// The whole paths a program that takes files reads out of the offer made of these.
     fn offered(files: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         unsafe {
             let ours = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -215,7 +191,6 @@ mod tests {
         }
     }
 
-    /// An empty folder of this name under the temporary folder.
     fn scratch(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&folder);
@@ -223,7 +198,6 @@ mod tests {
         folder
     }
 
-    /// Each path spelled one way, however it was come by.
     fn spelled(files: &[PathBuf]) -> Vec<PathBuf> {
         files
             .iter()
@@ -253,7 +227,6 @@ mod tests {
             fs::create_dir_all(clip.parent().unwrap()).unwrap();
             fs::write(clip, "a test file from Echo, safe to delete").unwrap();
         }
-        // One that is gone is left out.
         let mut asked = clips.to_vec();
         asked.insert(1, folder.join("Wardogs").join("gone.mp4"));
 
@@ -287,8 +260,6 @@ mod tests {
         );
     }
 
-    /// Opens an Explorer window on the folder of the file named by `ECHO_TEST_SHOW`:
-    /// `cargo test -p echo-viewer explorer -- --ignored`.
     #[test]
     #[ignore = "opens an Explorer window"]
     fn explorer_opens_with_the_file_selected() {
@@ -296,8 +267,6 @@ mod tests {
         show_in_folder(Path::new(&file)).unwrap();
     }
 
-    /// Leaves `echo-recycle-test.txt` in the Recycle Bin:
-    /// `cargo test -p echo-viewer recycle -- --ignored`.
     #[test]
     #[ignore = "puts a file in the Recycle Bin"]
     fn a_file_goes_to_the_recycle_bin() {
@@ -307,7 +276,6 @@ mod tests {
         assert!(!file.exists());
     }
 
-    /// Leaves `echo-recycle-test-1.txt` and `-2.txt` in the Recycle Bin.
     #[test]
     #[ignore = "puts two files in the Recycle Bin"]
     fn several_files_go_to_the_recycle_bin_together() {
@@ -317,7 +285,6 @@ mod tests {
         for file in &files {
             std::fs::write(file, "a test file from Echo, safe to delete").unwrap();
         }
-        // One that is already gone is passed over.
         let mut asked = files.clone();
         asked.push(std::env::temp_dir().join("echo-no-such-clip.mp4"));
         recycle_all(&asked).unwrap();

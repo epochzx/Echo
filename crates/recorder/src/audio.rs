@@ -1,34 +1,3 @@
-//! Sound: what the PC plays, what the microphone hears and, apart, what Discord plays,
-//! kept beside the video for the length of a clip.
-//!
-//! One thread lays every source on a gapless timeline, from what a thread that does
-//! nothing else has read of it.
-//! Whenever every timeline has a block ready, each source's block is kept as it is, not
-//! compressed. A file's tracks are made of those blocks when the file is
-//! (`echo_core::tracks::layout`): all of them mixed first, because most players only play
-//! a file's first track, then each source alone, so the viewer can mute any of them by
-//! playing the others together. A clip's are made as it is saved; a session's file is
-//! given its tracks block by block for as long as it is written.
-//!
-//! Windows' encoder holds 8.5 MB for every track it is making, used or not, which for
-//! four tracks is nearly twice what the sound itself takes uncompressed. So an encoder
-//! lives only while a file is being made with it.
-//!
-//! Memory keeps as much sound as the picture's memory does, and a little more; a longer
-//! buffer keeps the older sound on the drive. A clip's tracks are made of it a
-//! stretch at a time, so the sound read for them is no more for a long clip than a short
-//! one; their compressed frames are held until the file is written, and grow with it.
-//!
-//! Discord kept apart means the PC's sound is everything but Discord while Discord runs,
-//! and Discord's own stream beside it; both change together when Discord starts, ends or
-//! starts again. With more than one Discord running (Discord, PTB, Canary) each has a
-//! stream, added together as one sound, and as Windows will leave out only one program at
-//! a time, the PC's sound is the other programs' streams added together the same way.
-//!
-//! A device that is missing, refused or unplugged never stops the recording. Its track
-//! carries silence and the device is tried again every few seconds. A device chosen in the
-//! settings that cannot be used gives way to Windows' default until it is back.
-
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,105 +40,82 @@ use crate::programs::Mixer;
 use crate::spill::{Folder, Held, Spill};
 use crate::timeline::{CHANNELS, JUMP, LAG, RATE, Timeline, frame_at, mix, time_of};
 
-/// Bits a second for a track with game sound in it: the encoder's highest setting.
+// bps for tracks containing game or pc audio
 const FULL_BITRATE: u32 = 192_000;
-/// Bits a second for a track of voices only: the microphone, Discord, or both. Speech
-/// needs far less.
+// bps for voice-only tracks
 const VOICE_BITRATE: u32 = 96_000;
 
-/// How often what has been read of the devices is laid down. The reading is another
-/// thread's, so this has room to be late.
+// timeline assembly interval, device reads happen on dedicated thread
 const POLL: Duration = Duration::from_millis(20);
-/// How much sound a device is asked to hold between reads, in 100 ns units. A program's
-/// sound is held for 30 ms whatever is asked.
+// requested device buffer in 100 ns units, process loopback ignores and uses 30 ms
 const DEVICE_BUFFER: i64 = SECOND / 2;
-/// How often a missing device is tried again, and a working one checked against the default.
+// device retry and default-switch poll interval
 const RECHECK: Duration = Duration::from_secs(2);
-/// How long a program is left alone after Windows would not give its stream, or the stream
-/// of one of several heard together gave out. Asking can take Windows seconds, on the
-/// thread every sound is laid down by.
+// backoff after process loopback activation fails since retries block audio thread
 const REFUSED: Duration = Duration::from_secs(10);
-/// The sound kept reaches this much further back than the video's, which starts on a
-/// keyframe up to a keyframe interval before the clip length.
+// extra audio history past video window to cover leading gop
 const SLACK: i64 = 3 * SECOND;
-/// The samples in one block of one source: `FRAME` sample frames of every channel.
 const BLOCK: usize = FRAME * CHANNELS;
-/// Blocks an encoder is given before the first one a clip wants of it. A frame is made of
-/// its own block and the one before, and the encoder settles how it spends its bits over
-/// a few more, so a clip's first frame is made as it would be in the middle of a stream.
+// preroll blocks fed before clip start so aac bit reservoir settles
 const RUN_UP: usize = 4;
-/// How far back a session's file is given sound from when it starts, in sample frames.
-/// The file starts on a picture up to a keyframe interval old and leaves out what is
-/// from before it.
+// sample frames of pre-start audio fed to new session recordings
 const BACKLOG: i64 = 2 * RATE;
-/// Blocks a clip's tracks are made of at a time, read from where they are kept: 10 s.
+// blocks encoded per chunk (~10 s)
 const STRETCH: usize = 469;
 
 pub struct Audio {
     tracks: Arc<Tracks>,
-    /// Set for the engine to find: the game with a track of its own has closed.
     game_closed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     summary: String,
 }
 
-/// The sound kept for clips, source by source, and the tracks a file is given of it.
 pub struct Tracks {
-    /// The tracks, in the order they go in a file.
     tracks: Vec<Track>,
-    /// Which sound each source is, as that sound's bit, in the order their blocks are
-    /// kept in.
+    // sound bitmask per source in block storage order
     sources: Vec<u8>,
-    /// The microphone's level in every track that holds it, its own too.
     mic_gain: f32,
     kept: Mutex<Kept>,
-    /// The blocks older than memory holds, while more is kept than that, and how far back
-    /// in sample frames everything kept reaches.
+    // spilled blocks older than ram history
     older: Option<Spill>,
+    // total retained span in sample frames
     reach: i64,
-    /// The blocks memory holds once the drive can no longer be written.
+    // ram block cap after disk spill failure
     alone: usize,
 }
 
-/// Where sound goes that memory does not hold: the folder on the drive, and how much of
-/// the picture memory holds.
+// spill folder and video ram window in 100 ns units
 type Drive<'a> = (&'a Arc<Folder>, i64);
 
 struct Track {
     stream: Agile<IMFMediaType>,
-    /// The sounds the track holds, one bit each.
+    // bitmask of sounds in track
     holds: u8,
     bitrate: u32,
 }
 
-/// What the sound thread keeps and whom it gives it to.
 struct Kept {
     history: History,
-    /// The taps of a session's file that wants the sound, one for each track, until the
-    /// sound thread starts on it at its next block.
+    // pending session taps picked up on next audio block
     wanted: Option<Vec<FileTap<Bytes>>>,
-    /// The encoders making a session's file its tracks, while one is being written.
+    // active session encoders, dropped when recording stops to free 8.5 mb each
     live: Option<Agile<Vec<Output>>>,
     failures: u64,
 }
 
-/// One track of a session's file being made.
 struct Output {
     encoder: Aac,
     tap: FileTap<Bytes>,
 }
 
-/// The newest blocks of every source, uncompressed: enough for a clip.
+// ring buffer of uncompressed pcm blocks per source
 struct History {
-    /// The most blocks kept.
     most: usize,
-    /// The slot the oldest block kept is in. Slots are used round and round.
     first: usize,
-    /// The sample frame each block kept starts at, counted from the origin, oldest first.
-    /// They follow on from each other but where the clock has leapt.
+    // start sample frame from origin for each slot, oldest first
     positions: VecDeque<i64>,
-    /// Each source's blocks: `most` slots of `BLOCK` samples.
+    // per-source ring storage of most * block samples
     sound: Vec<Vec<i16>>,
 }
 
@@ -183,8 +129,6 @@ impl History {
         }
     }
 
-    /// Keeps one block of every source, which starts at sample frame `position`, in
-    /// place of the oldest once full.
     fn push(&mut self, blocks: &[[i16; BLOCK]], position: i64) {
         if self.positions.len() == self.most {
             self.positions.pop_front();
@@ -197,7 +141,6 @@ impl History {
         self.positions.push_back(position);
     }
 
-    /// Makes room for `most` blocks, with those kept as they were. It is never made less.
     fn grow(&mut self, most: usize) {
         if most <= self.most {
             return;
@@ -216,14 +159,12 @@ impl History {
         (self.first, self.most) = (0, most);
     }
 
-    /// The block of `source` that is `index` blocks after the oldest kept.
     fn block(&self, source: usize, index: usize) -> &[i16] {
         let at = (self.first + index) % self.most * BLOCK;
         &self.sound[source][at..at + BLOCK]
     }
 
-    /// The block `index` blocks after the oldest kept, every source's, as bytes: one
-    /// source after another, each sample little end first.
+    // serializes block across all sources as little-endian i16
     fn bytes(&self, index: usize) -> Frame<Bytes> {
         let mut bytes = Vec::with_capacity(self.sound.len() * BLOCK * 2);
         for source in 0..self.sound.len() {
@@ -242,9 +183,6 @@ impl History {
         self.positions.len() == self.most
     }
 
-    /// The blocks `blocks` blocks after the oldest kept, copied out as stretches of at
-    /// most [`STRETCH`] blocks: as samples, ready to be made into tracks, with no copy
-    /// as bytes on the way.
     fn stretches(&self, blocks: std::ops::Range<usize>) -> Vec<Stretch> {
         (blocks.start..blocks.end)
             .step_by(STRETCH)
@@ -267,15 +205,12 @@ impl History {
     }
 }
 
-/// Blocks of every source, one after another: each source's sound, and the sample frame
-/// each block starts at.
 struct Stretch {
     positions: Vec<i64>,
     sound: Vec<Vec<i16>>,
 }
 
 impl Stretch {
-    /// Its blocks `blocks`, counted from its first, copied.
     fn part(&self, blocks: std::ops::Range<usize>) -> Self {
         Self {
             positions: self.positions[blocks.clone()].to_vec(),
@@ -287,8 +222,6 @@ impl Stretch {
         }
     }
 
-    /// Reads `blocks` of `sources` sources, as [`History::bytes`] lays them out, from
-    /// wherever each is kept.
     fn read(blocks: &[Frame<Held>], sources: usize) -> std::io::Result<Self> {
         let mut stretch = Self {
             positions: Vec::with_capacity(blocks.len()),
@@ -314,29 +247,13 @@ impl Stretch {
     }
 }
 
-/// One track's share of a clip.
 pub struct TrackClip {
     pub stream: Agile<IMFMediaType>,
     pub frames: Vec<Frame<Bytes>>,
 }
 
 impl Audio {
-    /// Starts recording sound on the clock that began at `origin`, keeping enough for a clip
-    /// `window` long. `None` when the settings turn every source off.
-    ///
-    /// `game` is the process of the game being recorded, if there is one. When the settings
-    /// ask for all PC audio while a game is open, the game's own sound is recorded beside
-    /// it on a track of its own (left out of the default mix, which already holds it in PC
-    /// audio) so the viewer can switch a clip to game-only audio. When the settings ask for
-    /// the game's sound alone, that process is all that is recorded (falling back to all PC
-    /// audio with no game or where Windows cannot single it out).
-    ///
-    /// Discord is kept apart whenever the PC's sound is recorded: left out of it, with
-    /// tracks of its own, silent while it is not running. Not with a playback device named
-    /// in the settings: Windows' stream of everything but one program holds what every
-    /// device plays.
-    ///
-    /// Sound older than the picture's memory holds is kept in `drive`'s folder.
+    // returns none if all audio sources disabled
     pub fn start(
         settings: &config::Audio,
         game: Option<u32>,
@@ -385,7 +302,7 @@ impl Audio {
         let thread = std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
-                // Take `engine` whole, so the closure owns the `Agile` and not its fields.
+                // move wrapper whole so closure captures send wrapper rather than fields
                 let mut engine = engine;
                 engine.0.run(&stopping);
             })
@@ -400,8 +317,6 @@ impl Audio {
         }))
     }
 
-    /// The game whose sound is on a track of its own has closed, and the recording runs
-    /// on (`Source::game_closed`).
     pub fn game_closed(&self) {
         self.game_closed.store(true, Ordering::Release);
     }
@@ -423,10 +338,6 @@ impl Audio {
 }
 
 impl Tracks {
-    /// Keeps the sound of `sources`, each named by its sound's bit, for `window` back, and
-    /// makes files their tracks (`echo_core::tracks::layout`), the microphone at
-    /// `mic_gain` in each that holds it. Memory holds as much as the picture's memory and
-    /// a little more, and `drive` the rest; with no drive, memory holds it all.
     fn new(sources: Vec<u8>, mic_gain: f32, window: i64, drive: Option<Drive>) -> Result<Self> {
         let sounds = sources.iter().fold(0, |all, sound| all | sound);
         let mut tracks = Vec::new();
@@ -437,8 +348,7 @@ impl Tracks {
                 VOICE_BITRATE
             };
             tracks.push(Track {
-                // Every encoder at this setting says the same of its stream, so one made
-                // only to ask speaks for those that make the frames.
+                // probe output media type once per bitrate so encoders stay closed while idle
                 stream: Agile(Aac::new(bitrate)?.stream()?),
                 holds,
                 bitrate,
@@ -466,7 +376,6 @@ impl Tracks {
         })
     }
 
-    /// Each track's stream type, in the order the tracks go in a file.
     pub fn streams(&self) -> Vec<Agile<IMFMediaType>> {
         self.tracks
             .iter()
@@ -474,24 +383,17 @@ impl Tracks {
             .collect()
     }
 
-    /// What each track holds, in the order the tracks go in a file: the sounds' bits as
-    /// `echo_core::mp4::mark_sounds` writes them.
+    // track sound bitmasks in file order
     pub fn held(&self) -> Vec<u8> {
         self.tracks.iter().map(|track| track.holds).collect()
     }
 
-    /// Has every track's frames go to a session's file as they are made, from the sound
-    /// of the last moments on, in place of any file before it. `tap` gives the tap for
-    /// the track with this number, counted from 0. The file leaves out what is from
-    /// before its picture starts. The sound thread starts on it at its next block, and
-    /// lets go of it once the file has ended.
+    // attaches per-track session taps starting from backlog on next audio block
     pub fn tap(&self, tap: impl Fn(usize) -> FileTap<Bytes>) {
         let taps = (0..self.tracks.len()).map(tap).collect();
         self.kept.lock().unwrap().wanted = Some(taps);
     }
 
-    /// Keeps one block of every source, which starts at sample frame `position`, and
-    /// gives a session's file being written its tracks of it. The sound thread's.
     fn keep(&self, blocks: &[[i16; BLOCK]], position: i64) {
         let mut kept = self.kept.lock().unwrap();
         let Kept {
@@ -506,7 +408,7 @@ impl Tracks {
             if older.gave_out() {
                 history.grow(self.alone);
             } else {
-                // The oldest in memory goes to the drive before its place is taken.
+                // spill oldest ram block before overwriting
                 older.push(history.bytes(0), position - self.reach);
             }
         }
@@ -514,7 +416,7 @@ impl Tracks {
         let newest = history.positions.len() - 1;
         let mut from = newest;
         if let Some(taps) = wanted.take() {
-            // The file before it is let go of first, and its encoders with it.
+            // drop previous session encoders before creating new ones
             *live = None;
             let outputs: Result<Vec<Output>> = self
                 .tracks
@@ -530,8 +432,7 @@ impl Tracks {
             match outputs {
                 Ok(outputs) => {
                     *live = Some(Agile(outputs));
-                    // Under the one lock with the blocks to come, so the file misses
-                    // none and gets none twice.
+                    // encode backlog under same lock for gapless handoff
                     from = history
                         .positions
                         .partition_point(|at| *at < position - BACKLOG);
@@ -552,7 +453,7 @@ impl Tracks {
                 let Output { encoder, tap } = output;
                 let pcm = self.mixed(track.holds, &sources, &mut mixed);
                 let encoded = encoder.encode(pcm, history.positions[index], |payload, time| {
-                    // Every frame of sound can start a file, so each counts as a keyframe.
+                    // every aac frame is independent
                     open &= tap(&Frame {
                         time,
                         keyframe: true,
@@ -568,14 +469,11 @@ impl Tracks {
             }
         }
         if !open {
-            // The file has ended: the encoders hold 8.5 MB each for nothing.
+            // drop encoders immediately when session ends to free 8.5 mb each
             *live = None;
         }
     }
 
-    /// One block of the track holding `holds`, made of each source's block: a sound
-    /// alone as it is, and the microphone at its level, alone or with others, made in
-    /// `mixed`.
     fn mixed<'a>(
         &self,
         holds: u8,
@@ -598,18 +496,12 @@ impl Tracks {
         }
     }
 
-    /// As [`Tracks::between_pinned`], with nothing pinned.
     #[cfg(test)]
     pub fn between(&self, start: i64, end: i64, patience: Duration) -> Vec<TrackClip> {
         self.between_pinned(&Pinned::default(), start, end, patience)
     }
 
-    /// What of the sound a clip asked for now will want, held from now on. The buffer goes
-    /// on letting go of the oldest while the clip waits to be written: behind the clips
-    /// before it, and while its file is made, which on a drive that has to spin up takes
-    /// seconds. Memory reaches back only `SLACK` further than a clip, so a clip that took
-    /// its sound when written would lose its start. Memory's is copied out as the
-    /// stretches the clip's tracks are made of, so it is copied once.
+    // snapshots spill refs and ram stretches so queued saves do not lose clip start
     pub fn pin(&self) -> Pinned {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
@@ -623,14 +515,7 @@ impl Tracks {
         }
     }
 
-    /// Each track's frames from `start` up to `end`, made now of the sound `pinned` when
-    /// the clip was asked for ([`Tracks::pin`]) and what has been kept since. Sound is
-    /// kept a moment after the picture it belongs to, so this waits up to `patience` for
-    /// it to get there.
-    ///
-    /// The tracks are made side by side, each on a thread that gives way to anything
-    /// else wanting a processor: half a minute of four tracks is a second's work. They
-    /// are given the sound a stretch at a time, read in turn from where it is kept.
+    // waits up to patience for trailing audio then encodes tracks in parallel at low priority
     pub fn between_pinned(
         &self,
         pinned: &Pinned,
@@ -678,7 +563,7 @@ impl Tracks {
                         break;
                     }
                 };
-                // A track that has failed has stopped listening, and is empty anyway.
+                // ignore send errors from failed track threads
                 for send in &stretches {
                     let _ = send.send(Arc::clone(&stretch));
                 }
@@ -695,11 +580,7 @@ impl Tracks {
         })
     }
 
-    /// The blocks a clip from `start` up to `end` is made of, oldest first, with the
-    /// encoder's run-up before them: those `pinned`, then those kept since. Those on the
-    /// drive are where they are, in pieces of at most [`STRETCH`]; memory's are copied out
-    /// as stretches of samples, so the sound thread is not kept waiting while tracks are
-    /// made.
+    // collects pinned then live blocks with preroll while holding lock briefly
     fn blocks(&self, pinned: &Pinned, start: i64, end: i64) -> Vec<Piece> {
         let kept = self.kept.lock().unwrap();
         let history = &kept.history;
@@ -712,9 +593,7 @@ impl Tracks {
             .filter(|block| block.time > after)
             .collect();
         let newer = history.positions.partition_point(|at| *at <= after);
-        // Every block in four runs, one after another: the drive's and memory's that were
-        // pinned, then the drive's and memory's since. `bounds` is where each run starts,
-        // counted in blocks into all of them.
+        // index across four contiguous runs: pinned disk, pinned ram, live disk, live ram
         let mut copied_starts = Vec::with_capacity(pinned.copied.len());
         let mut copied = 0;
         for stretch in &pinned.copied {
@@ -759,7 +638,7 @@ impl Tracks {
         };
         let (wanted, until) = (first(start), first(end));
         let from = wanted.saturating_sub(RUN_UP);
-        // What of `from..until` is in a run, counted from where that run starts.
+        // clip range local to run
         let within = |start: usize, length: usize| {
             from.clamp(start, start + length) - start..until.clamp(start, start + length) - start
         };
@@ -792,9 +671,6 @@ impl Tracks {
         pieces
     }
 
-    /// The frames of one track that start within `wanted`, made of the stretches of
-    /// blocks it is given until there are no more. The blocks before the first one
-    /// wanted are the encoder's run-up.
     fn track(
         &self,
         track: &Track,
@@ -824,12 +700,11 @@ impl Tracks {
                 encoder.encode(pcm, *position, &mut keep)?;
             }
         }
-        // The encoder keeps its last frames back for sound that is not coming.
+        // drain buffered tail frames
         encoder.finish(&mut keep)?;
         Ok(frames)
     }
 
-    /// The time the sound is kept up to.
     fn reach(&self) -> i64 {
         let kept = self.kept.lock().unwrap();
         kept.history
@@ -839,8 +714,6 @@ impl Tracks {
     }
 }
 
-/// The sound held for a clip from when it was asked for ([`Tracks::pin`]): the blocks on
-/// the drive then, and memory's copied out as stretches of samples.
 #[derive(Default)]
 pub struct Pinned {
     held: Vec<Frame<Held>>,
@@ -848,7 +721,6 @@ pub struct Pinned {
 }
 
 impl Pinned {
-    /// The sample frame the newest block held starts at.
     fn last(&self) -> Option<i64> {
         self.copied
             .iter()
@@ -857,7 +729,6 @@ impl Pinned {
             .or_else(|| self.held.last().map(|block| block.time))
     }
 
-    /// How many blocks are held.
     #[cfg(test)]
     fn len(&self) -> usize {
         self.held.len()
@@ -869,15 +740,11 @@ impl Pinned {
     }
 }
 
-/// Blocks a clip's tracks are given, in turn: some on the drive, to be read, or a stretch
-/// of samples already copied out of memory.
 enum Piece {
     Held(Vec<Frame<Held>>),
     Copied(Arc<Stretch>),
 }
 
-/// Has the calling thread give way to any other that wants a processor: a game's above
-/// all. For work that is in no hurry.
 fn give_way() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -886,45 +753,33 @@ fn give_way() {
 
 struct Engine {
     origin: i64,
-    /// Those on, in this order: the PC, the microphone, Discord.
     sources: Vec<Source>,
-    /// One block per source, taken from its timeline to be kept.
     blocks: Vec<[i16; BLOCK]>,
-    /// The sample frame, counted from `origin`, that the next block starts at. Every
-    /// source's timeline has been taken up to here.
+    // next block start in sample frames from origin
     position: i64,
     tracks: Arc<Tracks>,
-    /// Set by the recorder when the game with a track of its own has closed.
     game_closed: Arc<AtomicBool>,
-    /// Discord is kept apart, and looked for.
+    // separate discord into own track
     apart: bool,
-    /// The programs found when Discord was last looked for.
     programs: Programs,
-    /// Windows' volume mixer, watched while more than one Discord is running and the PC's
-    /// sound is recorded.
+    // active only when multiple discord instances run alongside pc audio
     mixer: Option<Mixer>,
-    /// When to next look for Discord.
     look_for_discord: Instant,
 }
 
-/// The programs whose sound is told apart, each by its first process.
 #[derive(Default, PartialEq)]
 struct Programs {
-    /// Each Discord running.
     discords: Vec<u32>,
-    /// With more than one Discord running, the programs that play the rest of the PC's
-    /// sound. `None` when that is not asked for, or Windows will not say.
+    // non-discord audio pids when multiple discords run
     others: Option<Vec<u32>>,
 }
 
-/// A moment the sources are read at.
 #[derive(Clone, Copy)]
 struct Moment {
-    /// When the recording's clock began.
     origin: i64,
-    /// The sample frame that is now, counted from there.
+    // current sample frame from origin
     now: i64,
-    /// The sample frame every source has been taken up to.
+    // last emitted sample frame from origin
     position: i64,
 }
 
@@ -949,22 +804,20 @@ impl Engine {
     fn step(&mut self, devices: &IMMDeviceEnumerator) {
         let now = frame_at(clock::now() - self.origin);
         if now - self.position > JUMP {
-            // The clock leapt: the PC slept, or this thread was held up for seconds. Sound
-            // for the missing stretch would be an age of silence, so skip over it.
+            // skip large clock jumps from sleep or stalls instead of filling silence
             self.position = now - LAG;
             for source in &mut self.sources {
                 source.restart(self.position);
             }
         }
-        // A program that readies a sound is looked for at once, or its first would be lost.
+        // recheck immediately when mixer reports new audio session
         let readied = self.mixer.as_ref().is_some_and(Mixer::changed);
         if self.apart && (readied || Instant::now() >= self.look_for_discord) {
             self.look_for_discord = Instant::now() + RECHECK;
             let programs = self.look(devices);
             if programs != self.programs {
                 self.programs = programs;
-                // The PC's sound and Discord's change together, or Discord would be in
-                // both for a moment, or in neither.
+                // switch pc and discord streams together to avoid overlap or gap
                 for source in &mut self.sources {
                     source.recheck = Instant::now();
                 }
@@ -996,8 +849,6 @@ impl Engine {
         }
     }
 
-    /// Looks for the Discords running and, with more than one, for the programs that play
-    /// the rest of the PC's sound, if that is recorded.
     fn look(&mut self, devices: &IMMDeviceEnumerator) -> Programs {
         let listed = foreground::listed();
         let discords = foreground::discords(&listed);
@@ -1016,20 +867,15 @@ impl Engine {
     }
 }
 
-/// The sound sources to record for these settings and game, and whether Discord is kept
-/// apart. Without Windows' per-process loopback (Windows 10), game-only and Discord-apart
-/// streams do not exist, so PC audio records the playback device cleanly beside the
-/// microphone with no silent tracks or retries.
+// windows 10 lacks process loopback so falls back to device loopback + mic only
 fn sources_for(
     settings: &config::Audio,
     game: Option<u32>,
     process_loopback: bool,
 ) -> (Vec<Source>, Vec<&'static str>, bool) {
+    // exclude-process loopback captures all devices so skip discord split when output device is pinned
     let apart =
         process_loopback && settings.pc != PcAudio::Off && settings.output_device.is_empty();
-    // What the PC's sound is when it is not the game's alone. The playback device
-    // chosen is also where a game's sound is looked for when Windows will not single
-    // the game out.
     let everything = if apart { Tap::Pc } else { Tap::Device(eRender) };
     let mut sources = Vec::new();
     let mut said = Vec::new();
@@ -1083,67 +929,49 @@ fn sources_for(
     (sources, said, apart)
 }
 
-/// Where a source's sound comes from.
 #[derive(Clone, Copy, PartialEq)]
 enum Tap {
-    /// A device of this kind: what a playback device plays, or what a microphone hears.
-    /// Which one is the source's `chosen`.
     Device(EDataFlow),
-    /// What this process and the processes it started play, and nothing else.
+    // process tree loopback
     Process(u32),
-    /// Everything the PC plays but Discord: the default playback device while Discord is
-    /// not running, Windows' stream of everything but Discord while one is, and every
-    /// other program's own stream while more are.
+    // all pc audio excluding discord
     Pc,
-    /// What every Discord running plays, and silence while none is.
     Discord,
-    /// Nothing: the game whose sound alone this was has closed.
+    // game closed, emit silence
     Gone,
 }
 
-/// One device being recorded, or waiting to be.
 struct Source {
     label: &'static str,
     from: Tap,
-    /// What a game's sound gives way to when Windows will not single the game out. `None`
-    /// when all PC audio is already recorded beside it, so a failure records silence
-    /// rather than duplicating the PC stream.
+    // fallback if process loopback fails, none when pc audio already recorded separately
     instead: Option<Tap>,
-    /// Which sound this is, as its bit.
     sound: u8,
-    /// The device the settings name, by Windows' id for it. Empty for Windows' default.
+    // windows device id, empty means default
     chosen: String,
     timeline: Timeline,
     open: Option<Heard>,
-    /// The programs this source is the sound of when it is several programs' added
-    /// together, in place of `open`; the timeline is silent beside them.
+    // per-process streams summed together instead of open
     parts: Vec<Part>,
-    /// When to next try the device, or check it is still the one to record.
     recheck: Instant,
-    /// The stream of one program, or of everything but it, that Windows would not give.
     refused: Option<Refused>,
-    /// The last thing said about this source, so it is said once.
+    // last logged status for deduplication
     said: String,
 }
 
-/// A stream Windows would not give, and is not asked for again for a while.
 struct Refused {
-    /// As [`process_stream`] names it.
     stream: String,
     why: windows::core::Error,
     until: Instant,
 }
 
-/// One of several programs heard as one source.
 struct Part {
     process: u32,
     open: Option<Heard>,
-    /// Its sound, from when it joined the others. `None` until then, with what is read of
-    /// it waiting.
+    // none until handoff joins part into source
     timeline: Option<Timeline>,
-    /// Windows is not asked for its stream before this.
     retry: Instant,
-    /// Heard no more, and gone once what is held of it has been taken.
+    // draining remaining samples before removal
     over: bool,
 }
 
@@ -1158,7 +986,6 @@ impl Part {
         }
     }
 
-    /// Lays down what has been read of it since the last time, once it has joined.
     fn read(&mut self, origin: i64) -> Result<()> {
         match (&self.open, &mut self.timeline) {
             (Some(open), Some(timeline)) => open.read(timeline, origin),
@@ -1166,7 +993,6 @@ impl Part {
         }
     }
 
-    /// Hears no more of it, and says where what was heard ends, if it had joined.
     fn finish(&mut self, origin: i64) -> Option<i64> {
         let _ = self.read(origin);
         self.open = None;
@@ -1177,14 +1003,13 @@ impl Part {
 
 struct Open {
     capture: IAudioCaptureClient,
-    /// Kept because dropping it stops the stream.
+    // kept alive so stream stays running
     _client: IAudioClient,
     id: String,
 }
 
-/// A stream that is open and being read.
 struct Heard {
-    /// Let go of first, so the stream is read no more by the time it is stopped.
+    // drop order, stop reader thread before stopping stream
     packets: Listening,
     stream: Open,
 }
@@ -1197,8 +1022,6 @@ impl Heard {
         }
     }
 
-    /// Lays down every packet read of the stream since the last time, each where
-    /// Windows' own stamp puts it. An error is the stream having given out.
     fn read(&self, timeline: &mut Timeline, origin: i64) -> Result<()> {
         while let Some(packet) = self.packets.next() {
             let packet = packet?;
@@ -1225,7 +1048,6 @@ impl Source {
         }
     }
 
-    /// Whole frames waiting to be taken of all this source is made of.
     fn available(&self) -> usize {
         self.parts
             .iter()
@@ -1235,8 +1057,6 @@ impl Source {
             .fold(self.timeline.available(), usize::min)
     }
 
-    /// Takes the oldest block, its parts added together. Asked for only with that much
-    /// [`Self::available`].
     fn pop(&mut self, block: &mut [i16; BLOCK]) {
         self.timeline.pop(block);
         if self.parts.iter().all(|part| part.timeline.is_none()) {
@@ -1267,7 +1087,6 @@ impl Source {
         });
     }
 
-    /// Forgets what is held and continues from `position`.
     fn restart(&mut self, position: i64) {
         self.timeline.restart(position);
         self.parts.retain(|part| !part.over);
@@ -1280,10 +1099,7 @@ impl Source {
         }
     }
 
-    /// The game has closed and the recording runs on. A track of the game's sound alone
-    /// (All) is silence from here, its stream let go: ⚠️ a process that has ended is not
-    /// asked for again, since Windows can take seconds to answer for one, on the thread
-    /// every sound is read by. Any other source is as it was.
+    // stop polling exited game pid since windows stalls for seconds on dead process loopback
     fn game_closed(&mut self) {
         if matches!(self.from, Tap::Process(_)) && self.instead.is_none() {
             self.from = Tap::Gone;
@@ -1291,15 +1107,12 @@ impl Source {
         }
     }
 
-    /// Lays down whatever has been read of the device, and keeps the timeline moving when
-    /// that is nothing.
     fn poll(&mut self, devices: &IMMDeviceEnumerator, at: Moment, programs: &Programs) {
         if Instant::now() >= self.recheck {
             let next = Instant::now() + RECHECK;
             self.recheck = next;
             self.follow_device(devices, at, programs);
-            // Counted from the end of it, unless it asked to be looked at again sooner: it
-            // can take Windows longer than the wait to answer.
+            // schedule next recheck from completion unless follow_device requested immediate retry
             if self.recheck == next {
                 self.recheck = Instant::now() + RECHECK;
             }
@@ -1321,18 +1134,12 @@ impl Source {
         }
     }
 
-    /// Opens the device to record if none is open, and moves to another when that
-    /// changes: the user switched Windows' default, say from speakers to a headset, or
-    /// the device chosen in the settings was unplugged or plugged back in. A source of
-    /// one program's sound, or of everything but Discord, moves when Discord starts, ends
-    /// or starts again.
     fn follow_device(&mut self, devices: &IMMDeviceEnumerator, at: Moment, programs: &Programs) {
         let flow = match self.from {
             Tap::Device(flow) => flow,
             Tap::Process(process) => {
                 if let Err(e) = self.follow_process(process, true, "the game's own sound", at) {
                     if let Some(instead) = self.instead {
-                        // Better everything than nothing: the PC's sound from here on.
                         self.say(format!(
                             "cannot single out the game, recording all pc audio ({e})"
                         ));
@@ -1353,11 +1160,9 @@ impl Source {
                     {
                         return;
                     }
-                    // With more than one, the rest of them twice in the mix is better than
-                    // nothing at all.
+                    // fallback excludes only first discord
                     match self.follow_process(discord, false, "everything but discord", at) {
                         Ok(()) => return,
-                        // As is Discord twice.
                         Err(e) => self.say(format!(
                             "cannot leave discord out, recording all pc audio ({e})"
                         )),
@@ -1408,7 +1213,7 @@ impl Source {
         if self.open.as_ref().is_some_and(|open| open.stream.id == id) {
             return;
         }
-        // Dropped first: the old stream is stopped before a new one starts.
+        // stop old stream before opening new one
         self.finish_parts(at.origin);
         self.open = None;
         let stand_in = !self.chosen.is_empty() && id != self.chosen;
@@ -1430,10 +1235,6 @@ impl Source {
         }
     }
 
-    /// Opens Windows' stream of what `process` and the processes it started play
-    /// (`include`), or of everything but them, unless it is open already. Says `what` it
-    /// records once it is. One Windows would not give is asked for again only after
-    /// [`REFUSED`]; until then the answer is the one it gave.
     fn follow_process(
         &mut self,
         process: u32,
@@ -1455,8 +1256,7 @@ impl Source {
         {
             return Err(refused.why.clone());
         }
-        // The stream recorded until now is kept until the new one is open, so one that
-        // will not open leaves no gap.
+        // keep current stream open until replacement activates to avoid gap
         let open = match unsafe { open_process(process, include) } {
             Ok(open) => open,
             Err(why) => {
@@ -1476,12 +1276,7 @@ impl Source {
         Ok(())
     }
 
-    /// Has this source be the sound of each of the programs `wanted`, added together,
-    /// each with what it started. One stream is opened a call, since Windows can be slow
-    /// to give one, and the next call comes at once while there are more to open. What was
-    /// recorded until now is kept until the last is open, and the programs take over
-    /// where it ends, so nothing is heard twice; a program that joins others is heard from
-    /// its first moment. `false` with nothing changed if Windows gives none of them.
+    // opens one process stream per poll to avoid blocking, swaps in once all open
     fn follow_each(&mut self, wanted: &[u32], which: &str, at: Moment) -> bool {
         for &process in wanted {
             if !self
@@ -1556,11 +1351,8 @@ impl Source {
         true
     }
 
-    /// Hears no more of the programs this source was the sound of. What takes over from
-    /// them starts where they end.
     fn finish_parts(&mut self, origin: i64) {
-        // One that had not joined yet is let go of, but one Windows would not give is
-        // remembered, so that it is not asked for again too soon.
+        // keep refused entries so retry backoff persists
         self.parts
             .retain(|part| part.timeline.is_some() || part.open.is_none());
         for part in self
@@ -1574,7 +1366,6 @@ impl Source {
         }
     }
 
-    /// Lays down what has been read of the stream since the last time.
     fn read(&mut self, origin: i64) -> Result<()> {
         match &self.open {
             Some(open) => open.read(&mut self.timeline, origin),
@@ -1590,10 +1381,7 @@ impl Source {
     }
 }
 
-/// Where on the clock that began at `origin` a packet starts, by the stamp Windows gave it.
-/// A stamp is trusted only if it says so and is on our clock: within a few seconds of now.
-/// One program's sound alone comes stamped by a different part of Windows, which is not
-/// taken on trust.
+// accepts qpc timestamp only if valid flag clear and within 5 s of now
 fn placed(flags: u32, stamp: u64, origin: i64) -> Option<i64> {
     (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
         .then_some(stamp as i64)
@@ -1601,9 +1389,6 @@ fn placed(flags: u32, stamp: u64, origin: i64) -> Option<i64> {
         .map(|stamp| stamp - origin)
 }
 
-/// The device a source records, with Windows' id for it: the one chosen in the settings
-/// while it can be used, and Windows' default of that kind when none is chosen or the one
-/// chosen is unplugged, turned off or gone.
 unsafe fn device_to_record(
     devices: &IMMDeviceEnumerator,
     flow: EDataFlow,
@@ -1621,8 +1406,6 @@ unsafe fn device_to_record(
     }
 }
 
-/// Starts a stream from the device as 48 kHz 16-bit stereo, whatever the device itself runs
-/// at: Windows converts. A playback device is recorded as a loopback of what it plays.
 unsafe fn open(device: &IMMDevice, flow: EDataFlow, id: String) -> Result<Open> {
     unsafe {
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -1630,8 +1413,6 @@ unsafe fn open(device: &IMMDevice, flow: EDataFlow, id: String) -> Result<Open> 
     }
 }
 
-/// Starts the stream Windows has given, in the one format every stream here is asked for.
-/// A `loopback` is of what is played, not of what a device hears.
 unsafe fn start(client: IAudioClient, loopback: bool, id: String) -> Result<Open> {
     unsafe {
         let format = stream_format();
@@ -1658,13 +1439,9 @@ unsafe fn start(client: IAudioClient, loopback: bool, id: String) -> Result<Open
     }
 }
 
-/// Starts a stream of what one process and the processes it started play (`include`), or
-/// of what everything but them plays, in the same format as a device's. Windows does the
-/// singling out, in its own audio engine: the process is named by id and never opened.
+// activates windows process tree loopback by pid without opening process
 unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
-    /// Told when Windows has the stream ready. Windows holds on to it until then, however
-    /// long that takes, so what it was asked with is kept here: the wait for it may be
-    /// over first.
+    // owns activation params until async callback finishes even if caller times out
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct Ready {
         tell: Mutex<Sender<()>>,
@@ -1674,7 +1451,7 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
         _wanted: Box<AUDIOCLIENT_ACTIVATION_PARAMS>,
         _block: Box<Block>,
     }
-    // Only ever read once made, and the pointer in the block is to what is beside it.
+    // immutable after construction, block points to sibling wanted box
     unsafe impl Send for Asked {}
     unsafe impl Sync for Asked {}
     impl IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
@@ -1683,8 +1460,7 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
             Ok(())
         }
     }
-    /// The settings travel as a `PROPVARIANT` holding a block of bytes, laid out by hand
-    /// because the binding's own type cannot be built around a block.
+    // manual propvariant vt_blob layout since windows crate lacks blob constructor
     #[repr(C)]
     struct Block {
         kind: u16,
@@ -1692,7 +1468,7 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
         bytes: u32,
         data: *const c_void,
     }
-    const BLOCK: u16 = 65; // VT_BLOB
+    const BLOCK: u16 = 65; // vt_blob
 
     unsafe {
         let wanted = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -1747,7 +1523,6 @@ unsafe fn open_process(process: u32, include: bool) -> Result<Open> {
     }
 }
 
-/// What a stream of one program's sound, or of everything but it, is known by.
 fn process_stream(process: u32, include: bool) -> String {
     if include {
         format!("process {process}")
@@ -1756,7 +1531,6 @@ fn process_stream(process: u32, include: bool) -> String {
     }
 }
 
-/// 48 kHz 16-bit stereo, which every stream here is asked for.
 fn stream_format() -> WAVEFORMATEX {
     let block = (CHANNELS * size_of::<i16>()) as u16;
     WAVEFORMATEX {
@@ -1770,7 +1544,6 @@ fn stream_format() -> WAVEFORMATEX {
     }
 }
 
-/// The device's name as Windows' sound settings show it.
 unsafe fn name(device: &IMMDevice) -> String {
     unsafe {
         device
@@ -1781,7 +1554,6 @@ unsafe fn name(device: &IMMDevice) -> String {
     }
 }
 
-/// Copies a string Windows allocated for us, and frees it.
 unsafe fn take_string(text: PWSTR) -> String {
     unsafe {
         let copy = text.to_string().unwrap_or_default();
@@ -1796,19 +1568,14 @@ mod tests {
 
     use super::*;
 
-    /// One stream read for a measurement: laid on a timeline as the recorder lays it, with
-    /// what Windows said of each packet's time beside it.
     struct Measured {
         name: String,
         open: Open,
         timeline: Timeline,
-        /// Per packet: its stamp less the clock when it was read, in 100 ns units, and
-        /// whether the recorder believed the stamp.
+        // (stamp - read_time in 100 ns, stamp trusted)
         stamps: Vec<(i64, bool)>,
-        /// The left channel with every packet put exactly where its stamp says.
+        // left channel placed at raw stamp positions
         exact: Vec<f32>,
-        /// Where the last packet ended by its stamp, and how many began more than 1 ms
-        /// away from there.
         ended: Option<i64>,
         jumps: usize,
     }
@@ -1863,7 +1630,6 @@ mod tests {
             self.timeline.tick(now);
         }
 
-        /// The left channel of everything laid down, as numbers from -1 to 1.
         fn left(&mut self) -> Vec<f32> {
             let mut all = vec![0; self.timeline.available() * CHANNELS];
             self.timeline.pop(&mut all);
@@ -1874,10 +1640,9 @@ mod tests {
         }
     }
 
-    /// How far `late` lags `early`, in sample frames, within `reach` either way, and how
-    /// alike the two are there (1 is the same sound).
+    // cross-correlation lag in sample frames and normalized similarity
     fn lag(early: &[f32], late: &[f32], reach: usize) -> (i64, f32) {
-        // Without its average, so a steady offset in near silence does not look alike.
+        // remove dc offset
         let centred = |part: &[f32]| {
             let mean = part.iter().sum::<f32>() / part.len().max(1) as f32;
             part.iter().map(|x| x - mean).collect::<Vec<f32>>()
@@ -1886,7 +1651,6 @@ mod tests {
         let span = early.len().min(late.len()) - 2 * reach;
         let a = &early[reach..reach + span];
         let a_energy = a.iter().map(|x| f64::from(x * x)).sum::<f64>();
-        // Kept up as the window slides, rather than summed again at every shift.
         let mut b_energy = late[..span].iter().map(|x| f64::from(x * x)).sum::<f64>();
         let mut best = (0, f32::MIN);
         for shift in 0..=2 * reach {
@@ -1904,14 +1668,11 @@ mod tests {
         best
     }
 
-    /// Ms in 100 ns units, for printing.
     fn ms(time: i64) -> f64 {
         time as f64 / 10_000.
     }
 
-    /// The program other than this one that Windows' volume mixer shows loudest on
-    /// `speakers` this moment, of those `wanted`, by process id; `None` if all are quiet.
-    /// Asked of the mixer: the program is never opened.
+    // loudest active non-self audio session pid matching predicate
     unsafe fn playing(speakers: &IMMDevice, wanted: impl Fn(u32) -> bool) -> Option<u32> {
         use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
         use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2};
@@ -1958,8 +1719,7 @@ mod tests {
         }
     }
 
-    /// Noise that is the same every run, so that every frame made of it is as big as its
-    /// bitrate lets it be.
+    // deterministic xorshift64 noise
     struct Noise(u64);
 
     impl Noise {
@@ -1975,7 +1735,6 @@ mod tests {
         }
     }
 
-    /// Keeps `blocks` more blocks of noise in every source, following on from `position`.
     fn feed(tracks: &Tracks, noise: &mut Noise, position: &mut i64, blocks: usize) {
         for _ in 0..blocks {
             let sound: Vec<[i16; BLOCK]> = tracks.sources.iter().map(|_| noise.block()).collect();
@@ -1984,8 +1743,6 @@ mod tests {
         }
     }
 
-    /// Taps for a file of `tracks` that note the time of every frame they are shown, by
-    /// track, and want more for as long as `open` says so.
     fn noting(
         seen: &Arc<Mutex<Vec<Vec<i64>>>>,
         open: &Arc<AtomicBool>,
@@ -2004,7 +1761,6 @@ mod tests {
         }
     }
 
-    /// The times of the frames made of blocks `from` up to `until`.
     fn times(blocks: std::ops::Range<i64>) -> Vec<i64> {
         blocks.map(|block| time_of(block * FRAME as i64)).collect()
     }
@@ -2029,7 +1785,7 @@ mod tests {
         let (pc, game, mic, discord) = ([1000; BLOCK], [700; BLOCK], [400; BLOCK], [300; BLOCK]);
         let sources = [&pc[..], &game[..], &mic[..], &discord[..]];
         let mut mixed = [0; BLOCK];
-        // The default mix has PC + Mic (at 50%) + Discord, without adding GAME on top of PC.
+        // default mix excludes game since pc already contains it
         assert_eq!(
             tracks.mixed(tracks.held()[0], &sources, &mut mixed),
             [1500; BLOCK]
@@ -2047,8 +1803,6 @@ mod tests {
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 200);
 
-        // From the middle of what is kept, where the encoders have a run-up, to before
-        // its end, and the frames the encoders keep back are had of them too.
         let span = |from: i64, until: i64| {
             tracks.between(
                 time_of(from * FRAME as i64),
@@ -2063,12 +1817,11 @@ mod tests {
             assert_eq!(made, times(50..150));
             assert!(track.frames.iter().all(|frame| !frame.payload.is_empty()));
         }
-        // From the first block kept, where there is none to run up on, to the last.
         for track in span(0, 500) {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
             assert_eq!(made, times(0..200));
         }
-        // Only the newest are kept: 10 s is 469 blocks.
+        // 10 s is 469 blocks
         feed(&tracks, &mut noise, &mut position, 400);
         for track in span(0, 1000) {
             let made: Vec<i64> = track.frames.iter().map(|frame| frame.time).collect();
@@ -2079,7 +1832,6 @@ mod tests {
     #[test]
     fn a_clip_written_late_from_memory_still_has_the_start_of_its_sound() {
         crate::com::start_media_foundation();
-        // 10 s is 469 blocks, all in memory.
         let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND, None).unwrap();
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 469);
@@ -2095,8 +1847,6 @@ mod tests {
         };
         let at_once = span(10, 469, &Pinned::default());
 
-        // Written once memory has let go of its start, as one whose file waited on a
-        // drive spinning up would be: the same sound, and to its end after the key.
         feed(&tracks, &mut noise, &mut position, 300);
         assert!(
             kept(&tracks)[0] > 10 * FRAME as i64,
@@ -2126,11 +1876,9 @@ mod tests {
         let library = std::env::temp_dir().join(format!("echo-long-sound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&library);
         let folder = Folder::make(&library).unwrap();
-        // 50 s, of which memory holds 33.
         let drive = Some((&folder, MEMORY));
         let tracks = Tracks::new(vec![GAME, MIC], 0.5, 50 * SECOND, drive).unwrap();
         drop(folder);
-        // Every sample says which block and which source it is of.
         let said = |block: i64, source: usize| block as i16 + 5000 * source as i16;
         for block in 0..3000 {
             let sound: Vec<[i16; BLOCK]> =
@@ -2140,7 +1888,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
 
         let pieces = tracks.blocks(&Pinned::default(), i64::MIN, i64::MAX);
-        // From the newest block a full 50 s (2343.75 blocks) back, to the last.
+        // 50 s is 2343.75 blocks
         let first = 3000 - 2345;
         assert!(
             matches!(&pieces[0], Piece::Held(blocks) if matches!(blocks[0].payload, Held::Disk(_))),
@@ -2150,7 +1898,6 @@ mod tests {
             matches!(pieces.last(), Some(Piece::Copied(_))),
             "the newest are copied out of memory"
         );
-        // Those held read back, then those copied, follow on as one.
         let stretches = read(pieces, 2);
         let positions: Vec<i64> = stretches
             .iter()
@@ -2181,7 +1928,6 @@ mod tests {
             }
         }
 
-        // Its tracks have a frame for every block, across the stretches they are made of.
         let clip = tracks.between(
             time_of(first * FRAME as i64),
             time_of(3000 * FRAME as i64),
@@ -2193,8 +1939,6 @@ mod tests {
             assert_eq!(made, times(first..3000));
         }
 
-        // A clip asked for now and written only once the buffer has moved on past all of
-        // it, as one waiting behind a long one's save would be: what it pinned is whole.
         let pinned = tracks.pin();
         let feed_on = |blocks: std::ops::Range<i64>| {
             for block in blocks {
@@ -2204,7 +1948,6 @@ mod tests {
                 tracks.keep(&sound, block * FRAME as i64);
             }
         };
-        // One that ends after it was asked for has its last moments, kept since.
         feed_on(3000..3150);
         let tail = tracks.between_pinned(
             &pinned,
@@ -2233,7 +1976,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&library);
     }
 
-    /// The sample frames of the blocks a clip of everything kept would be made of.
     fn kept(tracks: &Tracks) -> Vec<i64> {
         let pieces = tracks.blocks(&Pinned::default(), i64::MIN, i64::MAX);
         read(pieces, tracks.sources.len())
@@ -2242,7 +1984,6 @@ mod tests {
             .collect()
     }
 
-    /// The stretches `pieces` of `sources` sources are, those on the drive read back.
     fn read(pieces: Vec<Piece>, sources: usize) -> Vec<Arc<Stretch>> {
         pieces
             .into_iter()
@@ -2259,20 +2000,20 @@ mod tests {
         let library = std::env::temp_dir().join(format!("echo-disk-sound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&library);
         let folder = Folder::make(&library).unwrap();
-        // 13 s, of which memory holds the 3 that sound reaches further back than pictures.
+        // 13 s total, 3 s slack in ram
         let drive = Some((&folder, 0));
         let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND + SLACK, drive).unwrap();
         drop(folder);
         let (mut noise, mut position) = (Noise(7), 0);
         feed(&tracks, &mut noise, &mut position, 1000);
         assert_eq!(tracks.kept.lock().unwrap().history.positions.len(), 141);
-        // From the newest block a full 13 s (609.375 blocks) back, to the last.
+        // 13 s is 609.375 blocks
         let wanted: Vec<i64> = (1000 - 611..1000)
             .map(|block| block * FRAME as i64)
             .collect();
         assert_eq!(kept(&tracks), wanted);
 
-        // As with sound in memory: from 2 s before, 93.75 blocks, but for the last two.
+        // 2 s backlog (93.75 blocks) minus 2 buffered encoder frames
         let seen = Arc::new(Mutex::new(Vec::new()));
         let open = Arc::new(AtomicBool::new(true));
         tracks.tap(noting(&seen, &open));
@@ -2290,26 +2031,23 @@ mod tests {
         let library = std::env::temp_dir().join(format!("echo-gone-sound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&library);
         let folder = Folder::make(&library).unwrap();
-        // The folder taken away under it: no file can be made.
+        // force disk write failure
         std::fs::remove_dir_all(library.join(crate::spill::FOLDER)).unwrap();
         let drive = Some((&folder, 0));
         let tracks = Tracks::new(vec![GAME, MIC], 0.5, 10 * SECOND + SLACK, drive).unwrap();
         drop(folder);
-        // Every sample says which block it is of.
         let feed_on = |blocks: std::ops::Range<i64>| {
             for block in blocks {
                 tracks.keep(&[[block as i16; BLOCK]; 2], block * FRAME as i64);
             }
         };
-        // Memory holds 141 blocks, so the last of these has the first handed to the drive.
-        // Any more could come before or after the drive is found to have given out.
+        // 141 ram slots, 142nd triggers first spill write
         feed_on(0..142);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !tracks.older.as_ref().unwrap().gave_out() {
             assert!(Instant::now() < deadline, "the drive never gave out");
             std::thread::sleep(Duration::from_millis(5));
         }
-        // What memory held is the oldest there is, and nothing since is lost.
         let positions =
             |blocks: std::ops::Range<i64>| blocks.map(|at| at * FRAME as i64).collect::<Vec<_>>();
         feed_on(142..400);
@@ -2338,21 +2076,18 @@ mod tests {
         let open = Arc::new(AtomicBool::new(true));
         tracks.tap(noting(&seen, &open));
         feed(&tracks, &mut noise, &mut position, 100);
-        // From 2 s before the block it started on, block 300, which is 93.75 blocks: so
-        // from block 207. The encoders keep their last two frames until more sound comes.
+        // 2 s backlog (93.75 blocks) minus 2 buffered encoder frames
         for track in seen.lock().unwrap().iter() {
             assert_eq!(*track, times(207..398));
         }
         assert_eq!(seen.lock().unwrap().len(), 3);
 
-        // A second file takes the first one's place, and starts from its own last moments.
         let again = Arc::new(Mutex::new(Vec::new()));
         tracks.tap(noting(&again, &open));
         feed(&tracks, &mut noise, &mut position, 10);
         assert_eq!(seen.lock().unwrap()[0], times(207..398));
         assert_eq!(again.lock().unwrap()[0], times(307..408));
 
-        // A file that has ended is let go of, and its encoders with it.
         open.store(false, Ordering::Release);
         feed(&tracks, &mut noise, &mut position, 1);
         assert!(tracks.kept.lock().unwrap().live.is_none());
@@ -2360,9 +2095,6 @@ mod tests {
         assert_eq!(again.lock().unwrap()[0], times(307..409));
     }
 
-    /// What a clip's sound costs to keep, and to make tracks of: the three sources and
-    /// four tracks of the settings as they ship, given noise for twice the time kept.
-    /// No device is read and nothing is played.
     #[test]
     #[ignore = "keeps a minute of noise and compresses it four times over; no device"]
     fn what_a_clips_sound_costs() {
@@ -2378,8 +2110,6 @@ mod tests {
         feed(&tracks, &mut noise, &mut position, 2 * blocks);
         let (kept, kept_set) = (private(), working_set());
 
-        // A clip of the last half minute and a second more, as the key would save: its
-        // sound pinned on the key's thread, under the sound thread's lock, then made.
         let end = time_of(position);
         let began = Instant::now();
         let pinned = tracks.pin();
@@ -2396,10 +2126,8 @@ mod tests {
             .map(|frame| frame.payload.len())
             .sum();
         drop(clip);
-        // The most held at once so far, which was while the clip's tracks were made.
         let (saved, most) = (private(), crate::memory::peak());
 
-        // A session's file being written, and then ended.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let open = Arc::new(AtomicBool::new(true));
         tracks.tap(noting(&seen, &open));
@@ -2432,10 +2160,6 @@ mod tests {
         );
     }
 
-    /// What a long clip's sound costs: the three sources and four tracks of the settings
-    /// as they ship, `ECHO_TEST_MINUTES` of noise kept (10 otherwise), the older part on
-    /// the drive of `ECHO_TEST_FOLDER` (the temporary folder's otherwise), and a clip made
-    /// of all of it. No device is read and nothing is played.
     #[test]
     #[ignore = "keeps minutes of noise, on the drive past 33 s, and compresses it four times over"]
     fn what_a_long_clips_sound_costs() {
@@ -2484,10 +2208,6 @@ mod tests {
         );
     }
 
-    /// The whole of it against the PC's own sound: what is playing is kept for a few
-    /// seconds, a clip's tracks are made of the middle of it and a session's file is
-    /// given its tracks, each with a frame for every block and none twice. Nothing is
-    /// written anywhere and nothing is listened to.
     #[test]
     #[ignore = "records what the PC and Discord play, not the microphone, for 4 s, and \
                 keeps none of it"]
@@ -2509,15 +2229,12 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let open = Arc::new(AtomicBool::new(true));
         tracks.tap(noting(&seen, &open));
-        // A clip of the second before last, asked for as its picture would end: the
-        // sound of its last moment is still on its way.
         let end = clock::now() - origin;
         let clip = tracks.between(end - SECOND, end, Duration::from_millis(600));
         std::thread::sleep(Duration::from_secs(1));
         open.store(false, Ordering::Release);
         audio.stop();
 
-        // The PC's sound with Discord kept apart: the two mixed, then each alone.
         assert_eq!(tracks.held(), [PC | DISCORD, PC, DISCORD]);
         let follow_on = |times: &[i64]| {
             times
@@ -2535,7 +2252,7 @@ mod tests {
                     .map(|frame| frame.payload.len())
                     .sum::<usize>()
             );
-            // A second is 46.9 blocks.
+            // 1 s is 46.9 blocks
             assert!((46..=47).contains(&times.len()), "{} frames", times.len());
             assert!(follow_on(&times));
             assert!(times[0] >= end - SECOND && *times.last().unwrap() < end);
@@ -2544,25 +2261,19 @@ mod tests {
         assert_eq!(seen.len(), 3);
         for times in seen.iter() {
             println!("a file's track: {} frames", times.len());
-            // From 2 s before it was asked for until it ended, 1 s to 1.6 s after by how
-            // long the clip waited for its sound, less the two frames the encoder holds.
+            // 2 s backlog plus 1 to 1.6 s capture minus 2 encoder frames
             assert!((135..=172).contains(&times.len()), "{} frames", times.len());
             assert!(follow_on(times));
         }
     }
 
-    /// Writes a clip of three seconds of silence with a click in each source's sound, for
-    /// measuring where a decoder puts them in each track:
-    /// `ffmpeg -i <file> -map 0:a:<track> -f s16le -` and find the loudest sample. The
-    /// file's path is printed, and where each click belongs.
     #[test]
     #[ignore = "writes a file for ffmpeg to measure where a clip's sound lands"]
     fn clicks_are_where_they_were_in_the_tracks_that_hold_them() {
-        // Sample frames from the origin: one in the clip's first block but one, one late.
         const START: i64 = 40 * FRAME as i64;
         const PC_CLICK: i64 = START + 1500;
         const MIC_CLICK: i64 = START + 100_000;
-        // In the clip's last block, whose frame the encoder gives only when asked to finish.
+        // in final block, emitted only on encoder drain
         const DISCORD_CLICK: i64 = 190 * FRAME as i64 - 500;
         crate::com::start_media_foundation();
         let tracks = Tracks::new(vec![PC, MIC, DISCORD], 0.5, 10 * SECOND, None).unwrap();
@@ -2588,7 +2299,7 @@ mod tests {
             })
             .collect();
         let path = std::env::temp_dir().join("echo-clip-clicks.mp4");
-        // The last run's is not written over: it goes, or this one would be " (2)".
+        // remove previous output to avoid auto-numbering
         let _ = std::fs::remove_file(&path);
         let path = crate::clip::write_mp4(&path, start, &streams, &tracks.held()).unwrap();
         println!(
@@ -2602,7 +2313,7 @@ mod tests {
         );
     }
 
-    /// Below this level (about -54 dB) a stream is too quiet for its lag to mean anything.
+    // -54 db floor below which lag correlation is noise
     const QUIET: f32 = 0.002;
 
     #[test]
@@ -2679,14 +2390,13 @@ mod tests {
         };
         let ms_of = |frames: i64| frames as f64 * 1000. / RATE as f64;
         let compare = |name: &str, device: &[f32], other: &[f32]| {
-            // The middle 4 s: the first packets are placed before the timelines settle.
+            // skip initial 2 s while timelines settle
             let middle = |left: &[f32]| left[2 * RATE as usize..6 * RATE as usize].to_vec();
             if level(&middle(device)) < QUIET || level(&middle(other)) < QUIET {
                 println!("{name}: too quiet to say");
                 return;
             }
             let (frames, alike) = lag(&middle(device), &middle(other), RATE as usize / 5);
-            // The same in half seconds, for whether the lag holds still.
             let half = RATE as usize / 2;
             let windows: Vec<String> = (2..12)
                 .map(|n| {
@@ -2724,16 +2434,14 @@ mod tests {
     fn a_sound_thread_held_up_loses_none_of_a_programs_sound() {
         enter_apartment();
         let origin = clock::now();
-        // Everything but this test, as the recorder asks for everything but Discord:
-        // Windows keeps 30 ms of it, and read straight from Windows every 150 ms a fifth
-        // of it is all that is had.
+        // exclude-self loopback has 30 ms windows buffer, reader thread must prevent drops
         let heard = Heard::new(unsafe { open_process(std::process::id(), false) }.unwrap());
         let mut ended = None;
         for wait in [150, 400] {
             let began = Instant::now();
             let (mut frames, mut skips, mut lost) = (0, 0, 0);
             while began.elapsed() < Duration::from_secs(4) {
-                // The sound thread, kept from its work for this long.
+                // simulate stalled audio thread
                 std::thread::sleep(Duration::from_millis(wait));
                 while let Some(packet) = heard.packets.next() {
                     let packet = packet.unwrap();
@@ -2743,7 +2451,7 @@ mod tests {
                         continue;
                     };
                     let start = frame_at(time);
-                    // Over 5 ms past where the last packet ended: sound is missing.
+                    // gap over 5 ms indicates dropped packets
                     if let Some(end) = ended
                         && start - end > RATE / 200
                     {
@@ -2765,7 +2473,6 @@ mod tests {
         }
     }
 
-    /// A part that has joined and holds `frames` frames of `value`.
     fn part_of(process: u32, frames: usize, value: i16) -> Part {
         let mut part = Part::new(process);
         let mut timeline = Timeline::new();
@@ -2782,7 +2489,7 @@ mod tests {
             now: 0,
             position: 0,
         };
-        // No process has this id, and this is Windows' answer to no one else.
+        // invalid pid to avoid hitting real process
         let process = u32::MAX;
         let why = windows::core::Error::new(E_FAIL, "asked before");
         source.refused = Some(Refused {
@@ -2801,7 +2508,7 @@ mod tests {
         source.timeline.push(None, &vec![0; 3 * FRAME * CHANNELS]);
         source.parts.push(part_of(1, 2 * FRAME, 300));
         source.parts.push(part_of(2, FRAME, 50));
-        // One whose stream is open and waiting holds nothing up.
+        // unjoined part does not block available frames
         source.parts.push(Part::new(3));
         assert_eq!(source.available(), FRAME);
         let mut block = [0; BLOCK];
@@ -2815,7 +2522,7 @@ mod tests {
     fn programs_too_loud_together_clip_and_do_not_wrap() {
         let mut source = Source::new("discord", Tap::Discord, "", DISCORD);
         source.timeline.push(None, &vec![0; BLOCK]);
-        // Over the top on the way to a sum that is not: the last brings it back.
+        // intermediate sum exceeds i16 max before third part pulls back in range
         for (process, value) in [(1, 30_000), (2, 30_000), (3, -30_000)] {
             source.parts.push(part_of(process, FRAME, value));
         }
@@ -2836,7 +2543,6 @@ mod tests {
         source.parts.push(part_of(2, FRAME + 10, 50));
         let end = source.parts[1].finish(0);
         assert_eq!(end, Some(FRAME as i64 + 10));
-        // It holds nothing up, however little is left of it.
         assert_eq!(source.available(), 2 * FRAME);
         let mut block = [0; BLOCK];
         source.pop(&mut block);
@@ -2852,7 +2558,7 @@ mod tests {
         let mut source = Source::new("pc audio", Tap::Pc, "", PC);
         source.parts.push(part_of(1, 500, 300));
         source.parts.push(part_of(2, 700, 50));
-        // Refused, and so remembered: it is not asked for again too soon.
+        // unjoined refused part retained for backoff
         source.parts.push(Part::new(3));
         source.finish_parts(0);
         assert_eq!(source.timeline.end(), 700);
@@ -2874,7 +2580,7 @@ mod tests {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
         let listed = foreground::listed();
         let running = foreground::discords(&listed);
-        // Not a recorder: the mixer shows one as loud as what it records.
+        // exclude recorder processes since mixer reports loopback peak
         let recorders: Vec<u32> = listed
             .iter()
             .filter(|(_, _, file)| file == "echo-recorder")
@@ -2894,7 +2600,7 @@ mod tests {
             })
             .or(running.first().copied())
             .expect("nothing is playing");
-        // This test, which plays nothing, is the first if no other Discord is running.
+        // use self pid as dummy first discord when none running
         let first = running
             .iter()
             .copied()
@@ -2913,8 +2619,6 @@ mod tests {
         let many = Programs { discords, others };
 
         let origin = clock::now();
-        // The PC and Discord by one stream each, the same two moved to several and back,
-        // and the second Discord's stand-in alone.
         let mut sources = [
             Source::new("pc", Tap::Pc, "", PC),
             Source::new("discord", Tap::Discord, "", DISCORD),
@@ -3008,8 +2712,7 @@ mod tests {
         }
         assert!(sources.iter().any(|source| source.sound == GAME));
 
-        // The game's sound alone in place of the PC's is not a track beside it: that
-        // recording starts over for the PC's sound, and nothing is let go here.
+        // game-only mode keeps process tap since recorder restarts on game close
         settings.pc = PcAudio::Game;
         let (mut sources, _, _) = sources_for(&settings, Some(42), true);
         for source in &mut sources {
@@ -3021,8 +2724,7 @@ mod tests {
     #[test]
     fn without_process_loopback_only_pc_and_mic_are_recorded() {
         let mut settings = config::Audio::default();
-        // Windows 10 with All + Mic + a game open: clean PC device loopback + mic only,
-        // no silent game-only or Discord tracks.
+        // windows 10 fallback: device loopback + mic only
         let (sources, said, apart) = sources_for(&settings, Some(42), false);
         assert!(!apart);
         assert_eq!(said, ["pc audio", "microphone"]);
@@ -3032,7 +2734,6 @@ mod tests {
         assert_eq!(sources[1].sound, MIC);
         assert!(sources[1].from == Tap::Device(eCapture));
 
-        // Even if the file says Game Only on Windows 10, it records clean PC audio + mic.
         settings.pc = PcAudio::Game;
         let (sources, said, apart) = sources_for(&settings, Some(42), false);
         assert!(!apart);
@@ -3040,7 +2741,6 @@ mod tests {
         assert_eq!(sources[0].sound, PC);
         assert!(sources[0].from == Tap::Device(eRender));
 
-        // With PC audio off, only the microphone is recorded.
         settings.pc = PcAudio::Off;
         let (sources, said, apart) = sources_for(&settings, Some(42), false);
         assert!(!apart);
@@ -3048,7 +2748,7 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].sound, MIC);
 
-        // Windows 11 with All + Mic + a game open still keeps all four sources.
+        // windows 11 with process loopback keeps all four sources
         settings.pc = PcAudio::All;
         let (sources, said, apart) = sources_for(&settings, Some(42), true);
         assert!(apart);

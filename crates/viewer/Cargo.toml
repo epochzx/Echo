@@ -9,18 +9,15 @@ echo-core = { path = "../core" }
 futures = "0.3.34"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-# PNG and WebP are for art of a game, which is not always a JPEG. GPUI builds them anyway.
+# png and webp for game art
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-# What SteamGridDB answers in. GPUI builds it anyway.
 serde_json = "1.0.157"
 jiff = "0.2.46"
-# How GPUI hands over its window, for the picture to be put inside it.
+# embed video in gpui window
 raw-window-handle = "0.6.2"
-# Installing and updating Echo. Pinned exactly: the `vpk` that packs a release must be of
-# this same version. `public-utils` exposes the manifest and download helpers our own
-# GitHub source needs, with no extra crates.
+# pinned to match release vpk version, public-utils for github source
 velopack = { version = "=1.3.39-g8d2844f", features = ["public-utils"] }
-# Named by the code the `implement` macro writes. The same crate `windows` is built on.
+# needed by windows implement macro
 windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
@@ -46,5 +43,5 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [dev-dependencies]
-# For a test to record what the player plays.
+# audio capture in player tests
 windows = { version = "0.101.0", features = ["Win32_Media_Audio"] }

@@ -1,7 +1,3 @@
-//! The running pipeline: capture, convert, encode, buffer. Everything from the screen to
-//! the replay buffer happens here, with sound running beside it on the same clock; saving a
-//! clip reads the buffers.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -33,49 +29,33 @@ use crate::gpu::Gpu;
 use crate::session::{self, SessionFile};
 use crate::spill::{Folder, Held, Spill};
 
-/// How early a frame may be and still count as on time. Frames arrive on the display's
-/// refresh, which never lines up exactly with the capture rate.
+// early frame tolerance for display refresh jitter
 const EARLY: i64 = SECOND / 500;
 
-/// The most repeats of the last picture made in one go.
+// max repeat frames emitted per fill
 const FILL_BURST: i64 = 4;
 
-/// Slots that pass with no new picture before the screen counts as standing still and the
-/// last picture is repeated. At 60 fps that is 67 ms, so anything moving at 15 fps or more
-/// is left to capture alone.
+// idle slots before repeating last frame
 const STILL_SLOTS: i64 = 4;
 
-/// The fewest slots a repeat stays behind the present, so a new picture stamped a little
-/// before it arrives, or a slot late, still finds its slot empty.
+// min slots repeats stay behind present to leave room for late frames
 const LATE_SLOTS: i64 = 2;
 
-/// The slots one repeat of a still screen stands for: 20 repeats a second at 60 fps. A
-/// repeat costs the encoder as much as a new picture, so this is the most that leaves the
-/// first repeat no later, and the newest frame no older, than a repeat for every slot
-/// would. Only where the encoder makes the keyframes asked for: one that counts frames to
-/// its next keyframe gets a repeat for every slot.
+// slots covered per still repeat when encoder honors keyframe requests
 const STILL_STRIDE: i64 = STILL_SLOTS + 1 - LATE_SLOTS;
 
-/// Looks in a row (one a second) with no new frame after which a recording that has made
-/// frames counts as stopped (`Heartbeat`).
+// quiet polls before recording counts as stalled
 const STALLED_LOOKS: u32 = 5;
 
-/// Whether a recording's picture has stopped coming, told how many frames it has made
-/// once a look. A still screen is recorded as its last picture repeated, so frames come
-/// all the time while the pipeline works, the game's window minimised or not; a picture
-/// that fails to convert or submit, or an encoder whose thread has ended, makes none.
 #[derive(Default)]
 struct Heartbeat {
     frames: u64,
-    /// Looks in a row that found no new frame.
+    // consecutive polls with unchanged frame count
     quiet: u32,
 }
 
 impl Heartbeat {
-    /// True when frames were made once and none has been for `STALLED_LOOKS` looks, or
-    /// the encoder's thread has `ended` since. Looks are counted, not time, so a PC asleep
-    /// between two looks is not a stopped recording. One that has made no frame yet (a
-    /// window that has drawn nothing since it was minimised) is left alone.
+    // counts polls not wall time so sleep is not mistaken for stall, ignores zero-frame start
     fn stopped(&mut self, frames: u64, ended: bool) -> bool {
         if frames == self.frames {
             self.quiet = self.quiet.saturating_add(1);
@@ -89,29 +69,26 @@ impl Heartbeat {
 
 #[derive(Default)]
 pub struct Stats {
-    /// Frames handed to the encoder that were the previous picture again because the
-    /// screen stood still.
+    // still-screen repeat frames submitted
     pub repeated: AtomicU64,
-    /// Frames that were due but skipped because the encoder was not ready.
+    // frames dropped when encoder busy
     pub skipped: AtomicU64,
-    /// Frames that failed to convert or submit.
+    // frames that failed convert or submit
     pub failed: AtomicU64,
-    /// Compressed frames that came back.
     pub encoded: AtomicU64,
 }
 
 pub struct Recorder {
-    // Field order is drop order: capture stops delivering before anything it feeds goes.
+    // drop order, capture stops before pipeline
     capture: Option<Capture>,
-    /// The thread that repeats the picture while the screen stands still, and its off switch.
+    // still-screen frame pacer thread and stop flag
     pacer: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     encoder: Arc<Encoder>,
     audio: Option<Audio>,
     buffer: Arc<Mutex<ReplayBuffer>>,
-    /// The file the session is being written to whole, while it is.
     file: Option<SessionFile>,
     stats: Arc<Stats>,
-    /// The moment recording started, which every timestamp counts from.
+    // recording start qpc tick, timestamp zero
     origin: i64,
     interval: i64,
     settings: EncoderSettings,
@@ -119,16 +96,12 @@ pub struct Recorder {
     _gpu: Gpu,
 }
 
-/// Whether this PC records through DXGI Desktop Duplication instead of
-/// `Windows.Graphics.Capture`: always on Windows 10 (where WGC draws a yellow border), or
-/// when `ECHO_DESKTOP_DUPLICATION` is set for testing on Windows 11.
+// desktop duplication on windows 10 avoids wgc yellow border
 pub fn uses_desktop_duplication() -> bool {
     !platform::supports_borderless_capture()
         || std::env::var_os("ECHO_DESKTOP_DUPLICATION").is_some()
 }
 
-/// The display to record: the monitor holding `only`, or the monitor named by `monitor`
-/// (falling back to the primary display).
 fn chosen_monitor(only: Option<HWND>, monitor: u32) -> HMONITOR {
     match only {
         Some(window) => unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) },
@@ -145,8 +118,7 @@ enum CapturePlan {
 }
 
 impl CapturePlan {
-    /// The size of the picture as capture hands it over, and how far it is turned to
-    /// stand upright: only a display turned on its side, under Desktop Duplication, is.
+    // raw capture size and upright rotation for portrait desktop duplication
     fn held(&self) -> ((u32, u32), Turn) {
         match self {
             Self::Wgc(source) => ((source.width, source.height), Turn::None),
@@ -156,11 +128,7 @@ impl CapturePlan {
 }
 
 impl Recorder {
-    /// Starts recording picture and sound into the replay buffers. The picture is `only`,
-    /// one window alone (or its monitor on Windows 10 via Desktop Duplication), or the whole
-    /// chosen monitor when there is none. `game` is the process whose sound is wanted when
-    /// the settings ask for the game's sound alone. What of the buffer is not held in memory
-    /// is kept on the drive of the capture folder `library`.
+    // captures window or monitor, spilling overflow to library drive
     pub fn start(
         capture: &config::Capture,
         audio: &config::Audio,
@@ -168,7 +136,6 @@ impl Recorder {
         game: Option<u32>,
         library: &Path,
     ) -> Result<Self> {
-        // Zero for every timestamp, picture and sound alike.
         let origin = clock::now();
         let mut window = i64::from(capture.clip_seconds) * SECOND;
         let memory = i64::from(capture.memory_seconds()) * SECOND;
@@ -207,14 +174,13 @@ impl Recorder {
             let gpu = Gpu::new()?;
             let source = match only {
                 Some(only) => Source::window(only)?,
-                // The display the settings name, or the primary one if that one is not there.
                 None => Source::monitor(chosen_monitor(None, capture.monitor))?,
             };
             (gpu, CapturePlan::Wgc(source))
         };
         let (held, turn) = plan.held();
         let (source_width, source_height) = turn.stood(held);
-        // The display is captured whole and scaled, if at all, on its way to the encoder.
+        // capture full display and scale before encoding
         let (width, height) = capture.picture_size(source_width, source_height);
         let settings = EncoderSettings {
             width,
@@ -243,7 +209,7 @@ impl Recorder {
             })?
         };
         starting.encoder = Some(Arc::clone(&encoder));
-        // H.264 where the card has no H.265 to give.
+        // fallback to h264 if h265 unavailable
         let settings = EncoderSettings {
             codec: encoder.codec(),
             ..settings
@@ -291,7 +257,7 @@ impl Recorder {
                 .expect("spawning a thread")
         };
 
-        // All of it is running: from here `stop` is what ends them.
+        // disarm startup cleanup guard
         starting.encoder = None;
         Ok(Self {
             capture: Some(capture),
@@ -309,19 +275,14 @@ impl Recorder {
         })
     }
 
-    /// Whether the picture has stopped coming (`Heartbeat`): a graphics driver that reset,
-    /// an encoder that failed. Asked once a look; nothing is recorded meanwhile, though the
-    /// recording runs on.
     pub fn stalled(&mut self) -> bool {
         let frames = self.stats.encoded.load(Ordering::Relaxed);
-        // Capture that has ended hands over nothing more, whether or not it ever did.
+        // ended capture stalls immediately even with zero frames
         let ended = self.capture.as_ref().is_some_and(Capture::ended);
         self.heartbeat.stopped(frames, self.encoder.ended()) || ended
     }
 
-    /// Whether the picture stopped for the display's resolution having changed, or the
-    /// display having been turned, after pictures of it were made: nothing is at fault,
-    /// and a recording begun now gets the display as it is.
+    // display mode or rotation changed after recording began
     pub fn display_changed(&self) -> bool {
         self.stats.encoded.load(Ordering::Relaxed) > 0
             && self.capture.as_ref().is_some_and(Capture::display_changed)
@@ -339,15 +300,13 @@ impl Recorder {
         )
     }
 
-    /// The game whose sound is on a track of its own has closed, and the recording runs
-    /// on: that track is silence from here.
+    // switch game audio track to silence
     pub fn game_closed(&self) {
         if let Some(audio) = &self.audio {
             audio.game_closed();
         }
     }
 
-    /// What sound is recorded.
     pub fn sound(&self) -> &str {
         self.audio.as_ref().map_or("none", Audio::describe)
     }
@@ -356,11 +315,7 @@ impl Recorder {
         &self.stats
     }
 
-    /// Takes what the replay buffer holds right now. Cheap: the frames are shared with the
-    /// buffer, not copied, and those on the drive stay there until the file is written,
-    /// so the slow part can happen elsewhere. The sound kept so far is held now, as the
-    /// picture is (`Tracks::pin`); what comes after it is added when the clip is written,
-    /// once it has caught up with the picture.
+    // zero-copy buffer snapshot with pinned audio, disk frames read on write
     pub fn clip(&self) -> Result<Clip> {
         let sound = self.audio.as_ref().map(Audio::tracks);
         Ok(Clip {
@@ -374,14 +329,7 @@ impl Recorder {
         })
     }
 
-    /// Starts writing the session to `path` whole, from the newest keyframe the replay
-    /// buffer holds: up to a keyframe interval before now, so that nothing of the moment
-    /// it was asked for is missed. The replay buffers go on as they were. A session
-    /// already being written is ended first.
-    ///
-    /// With `hold`, the file starts that long from now instead, on a keyframe asked for
-    /// then, and holds nothing from before: the time in which the sound that says the
-    /// recording has started is played, which is thereby not in the file.
+    // start session mp4 from latest keyframe, or after hold delay to exclude start cue
     pub fn record(&mut self, path: &Path, hold: Option<Duration>) {
         self.end_recording();
         let from = hold.map(|hold| {
@@ -401,10 +349,10 @@ impl Recorder {
             from,
         );
         {
-            // Under the one lock, so no frame is missed and none goes twice.
+            // lock buffer while seeding and attaching tap so no frame is missed or duplicated
             let mut buffer = self.buffer.lock().unwrap();
             let mut tap = file.tap(session::PICTURE);
-            // A file held off wants nothing the buffer already holds.
+            // held-off session skips already buffered frames
             if from.is_some() || buffer.since_keyframe().iter().all(&mut tap) {
                 buffer.tap(tap);
             }
@@ -418,27 +366,21 @@ impl Recorder {
         self.file = Some(file);
     }
 
-    /// The file the session is being written to, while it is.
     pub fn recording(&self) -> Option<&Path> {
         self.file.as_ref().map(SessionFile::path)
     }
 
-    /// Whether the session's file has stopped being written without being asked to.
     pub fn recording_gave_out(&self) -> bool {
         self.file.as_ref().is_some_and(SessionFile::gave_out)
     }
 
-    /// Marks, in the session's file, the clip a press of the clip key has just taken:
-    /// where its first picture is, which is the keyframe it starts on, and now. Nothing
-    /// if the session is not being written.
     pub fn bookmark(&self, clip: &Clip) {
         if let (Some(file), Some(first)) = (&self.file, clip.frames.first()) {
             file.bookmark(first.time, clock::now() - self.origin);
         }
     }
 
-    /// Ends the session's file with the newest picture. The file is finished off on a
-    /// thread of its own. What comes back hears when it has the sound of its last moment.
+    // returns channel signaled once trailing audio is collected
     pub fn end_recording(&mut self) -> Option<Receiver<()>> {
         let file = self.file.take()?;
         self.buffer.lock().unwrap().untap();
@@ -451,9 +393,9 @@ impl Recorder {
             let _ = pacer.join();
         }
         self.capture = None;
-        // What is still inside the encoder comes out, and goes to a session's file too.
+        // flush encoder into replay buffer and active session
         self.encoder.stop();
-        // The file has its last picture: the sound runs on until it has caught up.
+        // wait for session trailing audio before stopping audio
         if let Some(collected) = self.end_recording() {
             let _ = collected.recv_timeout(2 * session::SOUND_PATIENCE);
         }
@@ -463,10 +405,7 @@ impl Recorder {
     }
 }
 
-/// The parts of a recording that run on threads of their own, while the rest of it is still
-/// being started. Dropped, it stops them: a recording that fails to start part way would
-/// otherwise leave its sound being recorded, and its encoder waiting, for as long as the
-/// recorder runs.
+// stops already-started threads if startup fails midway
 struct Starting {
     audio: Option<Audio>,
     encoder: Option<Arc<Encoder>>,
@@ -483,27 +422,23 @@ impl Drop for Starting {
     }
 }
 
-/// The picture of one clip, and where to get its sound, ready to be written to a file on
-/// any thread.
 pub struct Clip {
     pub frames: Vec<Frame<Held>>,
     stream: Agile<IMFMediaType>,
     last_duration: i64,
     sound: Option<Arc<Tracks>>,
-    /// The sound held for it when it was asked for (`Tracks::pin`).
     pinned: Pinned,
 }
 
 pub struct Written {
-    /// Where it was written: `path`, or the next free name where a file was there.
     pub path: PathBuf,
-    /// Length of the clip in 100 ns units.
+    // 100 ns ticks
     pub duration: i64,
     pub sound_tracks: usize,
 }
 
 impl Clip {
-    /// How long the clip runs, in 100 ns units, as `write` will make it.
+    // 100 ns ticks
     pub fn length(&self) -> i64 {
         match (self.frames.first(), self.frames.last()) {
             (Some(first), Some(last)) => last.time + self.last_duration - first.time,
@@ -519,7 +454,7 @@ impl Clip {
                 sound_tracks: 0,
             });
         };
-        // The picture decides where the clip starts and ends; sound is cut to fit.
+        // trim audio to video time range
         let start = first.time;
         let end = last.time + self.last_duration;
         let sound = self.sound.as_ref().map_or_else(Vec::new, |tracks| {
@@ -548,38 +483,23 @@ impl Clip {
     }
 }
 
-/// The capture callback's side of the pipeline: decides whether a frame is due, and if so
-/// converts it and hands it to the encoder.
 struct Feed {
     encoder: Arc<Encoder>,
     converter: Converter,
     interval: i64,
-    /// The next unused slot. Time is cut into slots one frame interval long, counted from
-    /// `origin`, and each slot takes at most one frame.
+    // next unused frame slot counted from origin
     next: i64,
-    /// The moment recording started, on the clock frames are stamped with. Timestamps in
-    /// the stream count from it, as the sound's do.
     origin: i64,
-    /// The newest picture (and its hardware cursor overlay under Desktop Duplication), kept
-    /// for `fill`. Capture keeps it valid until it sends another.
+    // latest captured texture and cursor overlay for still-screen repeats
     last: Option<(ID3D11Texture2D, Option<CursorOverlay>)>,
     stats: Arc<Stats>,
 }
 
 impl Feed {
-    /// Called on a timer with the time now. Windows sends a frame only when the screen
-    /// changes, so on a still screen (a loading screen, a menu, a paused game) the video
-    /// would stop while the clock and the sound ran on. Slots capture has left empty are
-    /// given the last picture again, which keeps frames flowing, keyframes about a second
-    /// apart, and the end of the video at the present.
-    ///
-    /// Returns how long until it is worth calling again.
+    // repeat last frame during still screens to keep keyframes and timestamps current
     fn fill(&mut self, now: i64) -> Duration {
         let current = (now - self.origin).div_euclid(self.interval);
-        // Only once the screen has really stood still: a repeat's first slot is
-        // `STILL_SLOTS` old. Stepping in sooner competes with capture for the encoder: a
-        // repeat takes the opening a new picture was about to use, and the new picture is
-        // lost.
+        // wait until screen is idle so repeats do not steal encoder slots from live frames
         let stride = self.stride();
         let behind = (STILL_SLOTS + 1 - stride).max(LATE_SLOTS);
         self.repeat(current - behind, 0);
@@ -588,7 +508,6 @@ impl Feed {
         Duration::from_nanos(due.clamp(SECOND / 1000, wait * self.interval) as u64 * 100)
     }
 
-    /// The slots one repeat stands for (`STILL_STRIDE`).
     fn stride(&self) -> i64 {
         if self.encoder.makes_keyframes_asked_for() {
             STILL_STRIDE
@@ -597,15 +516,11 @@ impl Feed {
         }
     }
 
-    /// Gives the last picture to the empty slots up to and including `through`, a repeat
-    /// for every `stride` of them, for as long as the encoder would take more than `spare`
-    /// frames. Each is stamped at the last slot it stands for: the picture before it plays
-    /// until then, and is the same picture. Fewer slots than a stride wait for more. A slot
-    /// left empty plays as the picture before it held a moment longer, which looks the same.
+    // emit still-screen repeats up to through, keeping spare encoder slots free
     fn repeat(&mut self, through: i64, spare: u32) {
         let stride = self.stride();
         if through - self.next >= FILL_BURST * stride {
-            // Held up for a while. The slots missed stay empty, as a pause in the video.
+            // skip long stalls as video pause rather than bursting
             self.next = through + 1 - stride;
         }
         while self.next + stride - 1 <= through && self.encoder.wanted() > spare {
@@ -631,9 +546,7 @@ impl Feed {
         let now = time - self.origin;
         let current = (now + EARLY).div_euclid(self.interval);
         if current > self.next + 1 {
-            // The screen stood still and has just moved, between two visits of the timer.
-            // The slots since belong to the picture that was showing, not to this one. The
-            // encoder's last opening is kept for this one: a new picture matters more.
+            // backfill prior still slots, reserving one encoder slot for new frame
             self.repeat(current - 1, 1);
         }
         self.last = Some((texture.clone(), cursor.clone()));
@@ -644,15 +557,13 @@ impl Feed {
             self.stats.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // Frames arrive on the display's refresh, a slot late as often as not. One that is a
-        // single slot late still fills the slot that was waiting, so the rate holds. Later
-        // than that, with the slots between not filled above, leaves a pause in the video.
+        // tolerate one-slot refresh jitter to keep steady cadence
         let slot = if current > self.next + 1 {
             current
         } else {
             self.next
         };
-        // Stamping the slot, not the arrival, gives evenly spaced frames.
+        // stamp slot time for even frame spacing
         match self.encode(texture, cursor.as_ref(), slot * self.interval) {
             Ok(true) => self.next = slot + 1,
             Ok(false) => {
@@ -702,11 +613,7 @@ mod tests {
     use super::*;
     use crate::com::start_media_foundation;
 
-    /// What this process holds: private bytes and GPU memory in MB, and open handles.
-    ///
-    /// The GPU memory is Direct3D's own count. The `GPU Process Memory` counter is no use
-    /// here: it goes up by a picture each time capture starts and stays up, with nothing
-    /// held.
+    // private mb, d3d11 local gpu mb, and handle count
     fn held(adapter: &IDXGIAdapter3) -> (f64, f64, u32) {
         const MB: f64 = 1024.0 * 1024.0;
         unsafe {
@@ -727,11 +634,9 @@ mod tests {
     #[test]
     fn a_recording_whose_picture_stops_coming_is_told_apart() {
         let mut heart = Heartbeat::default();
-        // Nothing made yet, however long: a window that has drawn nothing is no fault.
         for _ in 0..20 {
             assert!(!heart.stopped(0, false));
         }
-        // Frames coming, then none for the looks it takes.
         for frames in [60, 120, 180] {
             assert!(!heart.stopped(frames, false));
         }
@@ -739,9 +644,7 @@ mod tests {
             assert!(!heart.stopped(180, false));
         }
         assert!(heart.stopped(180, false));
-        // One frame more starts the count again.
         assert!(!heart.stopped(181, false));
-        // The encoder's thread ended is told at once, once it had made frames.
         assert!(heart.stopped(240, true));
         assert!(!Heartbeat::default().stopped(0, true));
     }
@@ -757,8 +660,7 @@ mod tests {
             bitrate: 20_000_000,
             codec: Codec::H265,
         };
-        // What a recording does when it fails to start after its encoder has. Were the
-        // encoder to wait for a frame before it stopped, this would never return.
+        // encoder must stop cleanly without receiving frames
         let gpu = Gpu::new().unwrap();
         drop(Starting {
             audio: None,
@@ -767,7 +669,6 @@ mod tests {
         assert_eq!(threads_named("encoder events"), 0);
     }
 
-    /// How many of this process's threads carry this name.
     fn threads_named(name: &str) -> usize {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
@@ -804,8 +705,7 @@ mod tests {
             mic: false,
             ..Audio::default()
         };
-        // There is no such window, so the picture cannot start. The sound, which starts
-        // first, already has.
+        // invalid hwnd forces startup failure after audio starts
         let nowhere = HWND(1 as _);
         for _ in 0..3 {
             assert!(
@@ -823,11 +723,6 @@ mod tests {
         assert_eq!(threads_named("encoder events"), 0);
     }
 
-    /// Records for 45 s with a clip length of a minute, so the oldest 15 s of what is held
-    /// are on the drive, and saves a clip of it all. The clip, which shows the screen, is
-    /// deleted unless `ECHO_TEST_KEEP` is set, for `ffprobe` and `ffmpeg` to measure it.
-    /// With `ECHO_TEST_BUFFER` set to `disk` or `memory` the clip length is 30 s and the
-    /// buffer is kept there.
     #[test]
     #[ignore = "records the main display and the PC's sound, not the microphone, for 45 s, \
                 to ECHO_TEST_FOLDER's drive, or the temporary folder's"]
@@ -900,9 +795,6 @@ mod tests {
         assert_eq!(written.sound_tracks, 3);
     }
 
-    /// Records for a quarter of a minute, the session to a file for the last ten seconds
-    /// of it, and reads back what the file says. The file, which shows the screen, is
-    /// deleted unless `ECHO_TEST_KEEP` is set, for `ffprobe` to measure it.
     #[test]
     #[ignore = "records the main display and the PC's sound, and the microphone only with \
                 ECHO_TEST_MIC, to a file in ECHO_TEST_FOLDER, or the temporary folder, for a \
@@ -911,12 +803,10 @@ mod tests {
         start_media_foundation();
         let capture = Capture {
             target: ClipTarget::Desktop,
-            // Short, so that a clip can start after the file does.
+            // short window so second clip starts after session start
             clip_seconds: 5,
             ..Capture::default()
         };
-        // `ECHO_TEST_MIC` records the microphone too, for the four tracks of the settings
-        // as they ship.
         let mic = std::env::var_os("ECHO_TEST_MIC").is_some();
         let audio = Audio {
             pc: PcAudio::All,
@@ -935,10 +825,8 @@ mod tests {
         recorder.record(&path, None);
         assert_eq!(recorder.recording(), Some(path.as_path()));
         std::thread::sleep(Duration::from_secs(3));
-        // The clip key: the clip is saved from the buffer as ever, and marked in the file.
         let clip = recorder.clip().unwrap();
         recorder.bookmark(&clip);
-        // And again once the buffer has moved on past the file's start.
         std::thread::sleep(Duration::from_secs(6));
         let later = recorder.clip().unwrap();
         recorder.bookmark(&later);
@@ -962,14 +850,11 @@ mod tests {
         if std::env::var_os("ECHO_TEST_KEEP").is_none() {
             let _ = std::fs::remove_file(&path);
         }
-        // From the keyframe before it was asked for, up to a second early, to the end.
         let length = about.duration.expect("a file that says how long it runs");
         assert!(
             (9.9..11.6).contains(&length.as_secs_f64()),
             "it runs {length:?}"
         );
-        // The PC's sound with Discord kept apart, as it always is with no playback device
-        // named: the two mixed, then each alone.
         use echo_core::tracks::{DISCORD, MIC, PC, layout};
         let wanted = if mic {
             layout(PC | MIC | DISCORD)
@@ -977,7 +862,6 @@ mod tests {
             vec![PC | DISCORD, PC, DISCORD]
         };
         assert_eq!(sounds, Some(wanted));
-        // The first clip starts before the file does, so its mark is at the file's start.
         assert_eq!(bookmarks.len(), 2);
         assert_eq!(bookmarks[0].start, Duration::ZERO);
         assert!(
@@ -985,8 +869,6 @@ mod tests {
             "pressed at {:?}",
             bookmarks[0].pressed
         );
-        // The second starts inside it, and is marked at its own first picture: from the
-        // mark to the press is as long as the clip's pictures run, give or take a frame.
         let marked = bookmarks[1].pressed - bookmarks[1].start;
         assert!(bookmarks[1].start > Duration::from_secs(2), "{bookmarks:?}");
         assert!(
@@ -997,8 +879,6 @@ mod tests {
             (5.0..6.3).contains(&held.as_secs_f64()),
             "the clip holds {held:?}"
         );
-        // The replay buffer went on holding everything since the start: the clip, taken
-        // 5.5 s in, starts on the first second's keyframe.
         let (first, last) = (clip.frames.first().unwrap(), clip.frames.last().unwrap());
         assert!(
             last.time - first.time > 4 * SECOND,
@@ -1007,10 +887,6 @@ mod tests {
         );
     }
 
-    /// A session's file held off for 0.7 s, then recorded until 3 s after it was asked
-    /// for: prints how long the file runs, which says how soon after its time was up it
-    /// started. That is at once where the encoder gives a keyframe when asked, and up
-    /// to a second later where it does not. The file shows the screen, and is deleted.
     #[test]
     #[ignore = "records the main display, without sound, to a file in ECHO_TEST_FOLDER, \
                 or the temporary folder, for three seconds"]
@@ -1048,14 +924,10 @@ mod tests {
             "it runs {length:?}: it started {:?} after its time was up",
             most.saturating_sub(length)
         );
-        // Not before its time, give or take what stopping takes, and no later than the
-        // next keyframe the clock brings.
         assert!(length <= most + Duration::from_millis(300), "{length:?}");
         assert!(length >= most - Duration::from_millis(1200), "{length:?}");
     }
 
-    /// What a recording started before the last has stopped holds, against one started
-    /// after: the new one's start, beside the last one whole.
     #[test]
     #[ignore = "records the main display, without sound, into memory five times"]
     fn a_recording_started_beside_the_last() {
@@ -1083,7 +955,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
             recorder
         };
-        // The first loads the encoder and the capture machinery for good.
+        // warm up one-time encoder and capture allocations
         start().stop();
 
         let last = start();
@@ -1104,8 +976,6 @@ mod tests {
         }
     }
 
-    /// The whole of what Windows 10 records with, on any Windows: the display found and
-    /// sized, duplicated, converted with its cursor and encoded.
     #[test]
     #[ignore = "records the main display, without sound, into memory for 3 s, through Desktop \
                 Duplication: set ECHO_DESKTOP_DUPLICATION"]
@@ -1136,7 +1006,7 @@ mod tests {
         recorder.stop();
         println!("{encoded} frames encoded, {failed} failed");
         assert!(!stalled, "the display's capture ended");
-        // A still screen is a repeat every few slots, so far fewer than its frame rate.
+        // still screen repeats at reduced stride
         assert!(encoded > 20, "only {encoded} frames in 3 s");
         assert_eq!(failed, 0);
     }
@@ -1169,7 +1039,7 @@ mod tests {
                 Recorder::start(&capture, &audio, None, None, &std::env::temp_dir()).unwrap();
             std::thread::sleep(Duration::from_secs(2));
             recorder.stop();
-            // The GPU lets go of what was released a moment later.
+            // allow async gpu release
             std::thread::sleep(Duration::from_millis(500));
             let now = held(&adapter);
             println!(
@@ -1179,7 +1049,7 @@ mod tests {
             now
         };
 
-        // The first recordings load the encoder and the capture machinery for good.
+        // warm up one-time encoder and capture allocations
         let mut before = (0.0, 0.0, 0);
         for round in 1..=WARM_UP {
             before = record(&format!("warm-up {round}"));
@@ -1197,12 +1067,6 @@ mod tests {
         );
     }
 
-    /// What a recording costs the GPU, over `ECHO_TEST_SECONDS` (30 otherwise): of the main
-    /// display without sound, or, with `ECHO_TEST_PICTURE` set to `moving`, `still` or a
-    /// frame rate, of made-up 1440p pictures given to the frame feed as capture gives
-    /// them, a new one every slot, one alone, or that many a second. The GPU time is read
-    /// from Windows' counters by another program, so the process id is printed first and
-    /// nothing starts for 5 s.
     #[test]
     #[ignore = "records the main display, without sound, into memory, unless ECHO_TEST_PICTURE \
                 names made-up pictures"]
@@ -1249,15 +1113,9 @@ mod tests {
         recorder.stop();
     }
 
-    /// Made-up 1440p pictures through the frame feed, the converter and the encoder for
-    /// `seconds`, with no capture: a new one at the start of `every` so many slots, or with
-    /// `None` one at the start alone, the rest of the time left to the still screen's
-    /// repeats.
     fn made_up_recording(seconds: u64, every: Option<i64>) -> Arc<Stats> {
         let gpu = Gpu::new().unwrap();
         let (width, height) = (2560, 1440);
-        // `ECHO_TEST_HEIGHT` scales the pictures down to that many lines, as the Recording
-        // Quality setting does.
         let lines = std::env::var("ECHO_TEST_HEIGHT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1324,7 +1182,6 @@ mod tests {
         stats
     }
 
-    /// 64 pictures of coloured blocks, each the one before moved 8 pixels to the left.
     fn made_up_pictures(gpu: &Gpu, width: u32, height: u32) -> Vec<ID3D11Texture2D> {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
@@ -1333,7 +1190,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
         };
-        // One picture wider than the screen, each texture a window on it further along.
+        // oversized backing image sliced into 64 shifted frames
         let wide = width as usize + 8 * 64;
         let mut picture = vec![0u8; wide * height as usize * 4];
         for y in 0..height as usize {

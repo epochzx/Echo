@@ -1,9 +1,3 @@
-//! The box that saves some of a clip's sounds as an audio file of their own: a tick for
-//! each sound the clip holds apart, then Windows' own Save As. The sounds ticked are saved
-//! together, as one file: the clip's track that holds just those, copied as it is, or the
-//! tracks of each alone mixed with ffmpeg (`trim::save_sounds`). It lies over the clips or
-//! the player, and the window's root owns it, as it does the box that compresses.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,9 +13,7 @@ use crate::player::{self, MICROPHONE, Player, SPEAKER, controller_icon, discord_
 use crate::widgets::{box_frame, box_title, button, button_off, checkbox, icon_by_words};
 use crate::{files, format, theme, trim};
 
-/// How wide the box is.
 const WIDTH: f32 = 420.;
-/// The sounds, in the order the box lists them, by their names.
 const SOUNDS: [(u8, &str); 4] = [
     (PC, "PC audio"),
     (GAME, "Game only"),
@@ -29,17 +21,13 @@ const SOUNDS: [(u8, &str); 4] = [
     (DISCORD, "Discord"),
 ];
 
-/// What the box tells the window.
 pub enum Event {
-    /// The box is to go.
     Closed,
 }
 
-/// Where the box has got to.
 #[derive(Debug, Clone, PartialEq)]
 enum Stage {
     Asking,
-    /// Windows' Save As is open, or the file is being written.
     Saving,
     Saved(PathBuf),
     Failed(SharedString),
@@ -47,19 +35,17 @@ enum Stage {
 
 pub struct SavingAudio {
     clip: ClipFile,
-    /// How many sound tracks the clip has.
+    // audio track count
     count: usize,
-    /// What each holds, for a clip that holds its sounds apart. `None` for a clip of one
-    /// track, which is saved as it is.
+    // per-track source bitmasks, none for single-track clips
     held: Option<Vec<u8>>,
-    /// The sounds ticked, one bit each.
+    // selected source bitmask
     ticked: u8,
-    /// The part of the clip to save, as kept between the player's handles; the whole clip
-    /// if `None`.
+    // trim range to export, none for full clip
     part: Option<(Duration, Duration)>,
     stage: Stage,
     keys: FocusHandle,
-    /// The player the box stands over, whose picture it cuts a hole in.
+    // player behind modal for video cutout
     under: Option<WeakEntity<Player>>,
     _work: Task<()>,
 }
@@ -67,8 +53,7 @@ pub struct SavingAudio {
 impl EventEmitter<Event> for SavingAudio {}
 
 impl SavingAudio {
-    /// `muted` is what is muted in the clip as it was being played, if it was, and opens
-    /// those sounds unticked; otherwise as the clip's file says.
+    // muted overrides file metadata for initial unchecked tracks
     pub fn new(
         clip: ClipFile,
         muted: Option<Muted>,
@@ -105,23 +90,18 @@ impl SavingAudio {
         }
     }
 
-    /// Says which player the box stands over, if one shows.
     pub fn stands_over(&mut self, player: Option<WeakEntity<Player>>) {
         self.under = player;
     }
 
-    /// Takes the keyboard, as the box comes up.
     pub fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.keys, cx);
     }
 
-    /// The clip's tracks that make the sounds ticked together, and nothing else; none with
-    /// nothing ticked.
     fn tracks(&self) -> Option<Vec<usize>> {
         saved_tracks(self.held.as_deref(), self.count, self.ticked)
     }
 
-    /// Asks Windows where the file goes, then writes it there.
     fn save(&mut self, cx: &mut Context<Self>) {
         if self.tracks().is_none() || self.stage != Stage::Asking {
             return;
@@ -147,7 +127,7 @@ impl SavingAudio {
         self._work = cx.spawn(async move |this, cx| {
             let into = match asked.await {
                 Ok(Ok(Some(into))) => audio_file(into),
-                // Save As was closed with nothing picked: the box asks again.
+                // dialog cancelled, return to selection
                 Ok(Ok(None)) | Err(_) => {
                     let _ = this.update(cx, |this, cx| {
                         this.stage = Stage::Asking;
@@ -173,8 +153,7 @@ impl SavingAudio {
             let written = into.clone();
             let saved = cx
                 .background_spawn(async move {
-                    // Read again: the clip's tracks may have changed places, or it been
-                    // given one more, since the box came up.
+                    // re-read layout in case tracks reordered since dialog opened
                     let sounds = saved_tracks(tracks_of(&clip).1.as_deref(), count, ticked)
                         .ok_or("the clip no longer says what its sound tracks hold")?;
                     trim::save_sounds(&clip, &written, &sounds, start, end)
@@ -191,8 +170,6 @@ impl SavingAudio {
         });
     }
 
-    /// Opens Explorer on the folder the file was saved in, with it selected, and closes
-    /// the box.
     fn show_in_folder(&mut self, saved: &Path, cx: &mut Context<Self>) {
         let saved = saved.to_owned();
         cx.background_spawn(async move {
@@ -204,7 +181,6 @@ impl SavingAudio {
         self.close(cx);
     }
 
-    /// The box goes, but not while the file is being written.
     fn close(&mut self, cx: &mut Context<Self>) {
         if self.stage != Stage::Saving {
             cx.emit(Event::Closed);
@@ -288,9 +264,6 @@ impl SavingAudio {
             )
     }
 
-    /// One sound of the clip: a box ticked while it is to be saved, its icon and its
-    /// name. A click ticks or unticks it; ticking All audio or Game only unticks the other.
-    /// When not `available`, it is shown grayed out and takes no click.
     fn sound_line(
         &self,
         sound: u8,
@@ -330,7 +303,6 @@ impl SavingAudio {
             .child(name)
     }
 
-    /// The lines once it is over: where the file went, or why it did not.
     fn over(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (said, colour, saved) = match &self.stage {
             Stage::Saved(into) => (
@@ -361,8 +333,7 @@ impl SavingAudio {
     }
 }
 
-/// What `ticked` becomes when `sound` is clicked: All audio and Game only are linked, so
-/// ticking either unticks the other, and clicking an already-ticked sound unticks it.
+// pc audio and game-only are mutually exclusive
 fn toggle_sound(ticked: u8, sound: u8) -> u8 {
     if ticked & sound != 0 {
         ticked & !sound
@@ -375,8 +346,6 @@ fn toggle_sound(ticked: u8, sound: u8) -> u8 {
     }
 }
 
-/// How many sound tracks the clip has, and what each holds where it holds its sounds
-/// apart and that is known.
 fn tracks_of(clip: &Path) -> (usize, Option<Vec<u8>>) {
     let count = mp4::streams(clip).map_or(0, |streams| streams.sounds);
     let held = (count > 1)
@@ -385,9 +354,7 @@ fn tracks_of(clip: &Path) -> (usize, Option<Vec<u8>>) {
     (count, held)
 }
 
-/// The clip's tracks that make the sounds `ticked` together and nothing else: of the
-/// tracks `held` apart, the one ready mixed or else each sound's own, as the player plays
-/// them; or the one track of a clip that has one. None with nothing ticked.
+// returns single mixed track if available, else individual tracks
 fn saved_tracks(held: Option<&[u8]>, count: usize, ticked: u8) -> Option<Vec<usize>> {
     match held {
         Some(held) if ticked != 0 => tracks::tracks_for(held, ticked),
@@ -396,8 +363,6 @@ fn saved_tracks(held: Option<&[u8]>, count: usize, ticked: u8) -> Option<Vec<usi
     }
 }
 
-/// The name Save As offers: the clip's own, and the sounds `ticked` of a clip that holds
-/// them apart.
 fn suggested_name(stem: &str, ticked: Option<u8>) -> String {
     let named: Vec<&str> = SOUNDS
         .into_iter()
@@ -411,10 +376,7 @@ fn suggested_name(stem: &str, ticked: Option<u8>) -> String {
     }
 }
 
-/// The file picked in Save As, as an audio file: Save As lists every kind of file and adds
-/// no ending of its own, so the file always ends in `.m4a`. An ending of another sound or
-/// video file is put right; any other is kept and `.m4a` added. Never `.mp4`, which would
-/// pass for a clip.
+// force .m4a extension, replacing media extensions, never .mp4
 fn audio_file(picked: PathBuf) -> PathBuf {
     let ending = picked
         .extension()
@@ -428,7 +390,6 @@ fn audio_file(picked: PathBuf) -> PathBuf {
     }
 }
 
-/// Whether `into` is the clip itself, which the audio would take the place of.
 fn is_the_clip(into: &Path, clip: &Path) -> bool {
     match (into.canonicalize(), clip.canonicalize()) {
         (Ok(into), Ok(clip)) => into == clip,
@@ -436,7 +397,6 @@ fn is_the_clip(into: &Path, clip: &Path) -> bool {
     }
 }
 
-/// Where Save As opens: the Downloads folder, or the user's own folder without one.
 fn downloads() -> PathBuf {
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     match home {
@@ -453,7 +413,6 @@ fn sound_glyph(glyph: &'static str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// A line of small, dim words.
 fn note(words: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_xs()
@@ -461,7 +420,6 @@ fn note(words: impl Into<SharedString>) -> gpui::Div {
         .child(words.into())
 }
 
-/// The box's buttons, at its right.
 fn buttons() -> gpui::Div {
     div().flex().justify_end().gap_2()
 }
@@ -480,7 +438,6 @@ impl Render for SavingAudio {
             Stage::Asking | Stage::Saving => self.asking(cx).into_any_element(),
             Stage::Saved(_) | Stage::Failed(_) => self.over(cx).into_any_element(),
         };
-        // Everything under the box is dimmed and out of the mouse's reach.
         div()
             .id("saving-audio")
             .occlude()
@@ -505,7 +462,6 @@ impl Render for SavingAudio {
             .child(
                 box_frame(WIDTH)
                     .relative()
-                    // A press anywhere else in the window closes the box.
                     .on_mouse_down_out(
                         cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)),
                     )
@@ -524,7 +480,7 @@ impl Render for SavingAudio {
                             ),
                     )
                     .child(lines)
-                    // The clip's picture shows around the box, not through it.
+                    // cut hole in video hwnd so modal stays visible
                     .child(player::box_hole(self.under.clone())),
             )
     }
@@ -545,7 +501,6 @@ mod tests {
         assert_eq!(saved(PC | MIC), Some(vec![PC, MIC]));
         assert_eq!(saved(PC | MIC | DISCORD), Some(vec![PC | MIC | DISCORD]));
         assert_eq!(saved(0), None);
-        // A five-track clip (All audio + Game only + Mic + Discord).
         let five = tracks::layout(PC | GAME | MIC | DISCORD);
         let saved_five = |ticked| {
             saved_tracks(Some(&five), 5, ticked)
@@ -557,12 +512,10 @@ mod tests {
             saved_five(PC | MIC | DISCORD),
             Some(vec![PC | MIC | DISCORD])
         );
-        // All audio and Game only behave as linked checkboxes.
         assert_eq!(toggle_sound(PC | MIC, GAME), GAME | MIC);
         assert_eq!(toggle_sound(GAME | MIC, GAME), MIC);
         assert_eq!(toggle_sound(GAME | MIC, PC), PC | MIC);
         assert_eq!(toggle_sound(MIC, GAME), GAME | MIC);
-        // A clip of one track is saved as it is; one of none, not at all.
         assert_eq!(saved_tracks(None, 1, 0), Some(vec![0]));
         assert_eq!(saved_tracks(None, 0, 0), None);
     }
@@ -589,7 +542,6 @@ mod tests {
         let saved = |picked: &str| audio_file(picked.into());
         assert_eq!(saved("C:/a/call"), PathBuf::from("C:/a/call.m4a"));
         assert_eq!(saved("C:/a/call.M4A"), PathBuf::from("C:/a/call.M4A"));
-        // Never one that would pass for a clip.
         assert_eq!(saved("C:/a/call.mp4"), PathBuf::from("C:/a/call.m4a"));
         assert_eq!(saved("C:/a/call.mp3"), PathBuf::from("C:/a/call.m4a"));
         assert_eq!(saved("C:/a/call.v2"), PathBuf::from("C:/a/call.v2.m4a"));

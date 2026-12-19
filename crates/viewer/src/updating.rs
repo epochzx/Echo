@@ -1,10 +1,3 @@
-//! A cold start's update, shown in the middle of the window. A cold start looks
-//! for an update before GPUI starts its message loop (`update::ColdStart::look`); only when
-//! the releases name a newer version, or one downloaded before is waiting, does the window
-//! open showing the download and then the hand-over to the updater, where it was last closed
-//! and as big. Should the update not be applied after all, the same window turns into the
-//! viewer ([`Shell::show_viewer`]).
-
 use std::time::Duration;
 
 use gpui::{
@@ -16,15 +9,12 @@ use crate::theme;
 use crate::update::Heard;
 use crate::viewer::{Page, Viewer};
 
-/// How wide the update's words and bar are, in the middle of the window.
 const WIDTH: f32 = 380.;
 
-/// What the screen says is happening.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
-    /// Downloading this version: how much of it is down, from 0 to 1.
+    // version and 0..1 progress
     Downloading(String, f32),
-    /// Handing this version to the updater, which starts it.
     Installing(String),
 }
 
@@ -33,13 +23,11 @@ pub struct Updating {
 }
 
 impl Updating {
-    /// Takes in what the look said.
     pub fn hear(&mut self, heard: Heard) {
         self.stage = next(&self.stage, heard);
     }
 }
 
-/// What the screen says once the look has said `heard`.
 fn next(stage: &Stage, heard: Heard) -> Stage {
     match (stage, heard) {
         (_, Heard::Named(version)) => Stage::Downloading(version, 0.),
@@ -50,7 +38,6 @@ fn next(stage: &Stage, heard: Heard) -> Stage {
     }
 }
 
-/// The screen's heading and the line under it.
 fn words(stage: &Stage) -> (String, String) {
     match stage {
         Stage::Downloading(version, down) => (
@@ -61,8 +48,7 @@ fn words(stage: &Stage) -> (String, String) {
     }
 }
 
-/// The window a cold start opens for an update: the update, then, if it is not applied
-/// after all, the viewer in its place.
+// cold-start window, swaps to viewer if update not applied
 pub struct Shell {
     shown: Shown,
 }
@@ -73,14 +59,12 @@ enum Shown {
 }
 
 impl Shell {
-    /// Showing `stage`.
     pub fn new(stage: Stage, cx: &mut Context<Self>) -> Self {
         Self {
             shown: Shown::Updating(cx.new(|_| Updating { stage })),
         }
     }
 
-    /// Takes in what the look said.
     pub fn hear(&mut self, heard: Heard, cx: &mut Context<Self>) {
         if let Shown::Updating(updating) = &self.shown {
             updating.update(cx, |updating, cx| {
@@ -90,7 +74,6 @@ impl Shell {
         }
     }
 
-    /// `version` is being handed to the updater.
     pub fn installing(&mut self, version: String, cx: &mut Context<Self>) {
         if let Shown::Updating(updating) = &self.shown {
             updating.update(cx, |updating, cx| {
@@ -100,7 +83,6 @@ impl Shell {
         }
     }
 
-    /// The update was not applied: the window becomes the viewer, opened on `page`.
     pub fn show_viewer(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = Shown::Viewer(cx.new(|cx| Viewer::new(page, window, cx)));
         cx.notify();
@@ -135,7 +117,7 @@ impl Render for Updating {
                     .rounded_full()
                     .bg(theme::accent()),
             ),
-            // Not known how long: a short piece of the bar sweeps across it.
+            // indeterminate sweeping bar
             Stage::Installing(_) => track.child(
                 div()
                     .absolute()
@@ -154,7 +136,7 @@ impl Render for Updating {
             ),
         };
         div()
-            // Dragged anywhere: there is nothing to press.
+            // whole window draggable, no controls
             .window_control_area(WindowControlArea::Drag)
             .size_full()
             .flex()
@@ -189,14 +171,12 @@ mod tests {
             ),
             named
         );
-        // Progress while installing is not taken for a download.
         let installing = Stage::Installing("0.6.0".into());
         assert_eq!(next(&installing, Heard::Down(40)), installing);
         assert_eq!(
             next(&named, Heard::Down(40)),
             Stage::Downloading("0.6.0".into(), 0.4)
         );
-        // Never past the end of the bar.
         assert_eq!(
             next(&named, Heard::Down(140)),
             Stage::Downloading("0.6.0".into(), 1.)

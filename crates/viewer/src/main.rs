@@ -1,8 +1,4 @@
-//! The window: the clip gallery and the settings. It runs only while it is open, and the
-//! recorder runs without it. The tray icon that brings it back is the recorder's.
-
-// No console window comes up with the viewer. What it prints is seen only when its output
-// is sent somewhere: `echo-viewer 2> viewer.log`.
+// hide console window
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod art;
@@ -63,28 +59,24 @@ const USAGE: &str = "usage: echo-viewer [settings|startup]
        startup    as Windows starts it at sign-in: start the recorder, and open the
                   window only if Start Minimized is off";
 
-/// Whether the window was asked to open with `what` already showing: `ECHO_SHOW=monitors`
-/// drops the monitor list down, `ECHO_SHOW=menu` opens the first clip's menu, and
-/// `ECHO_SHOW=trimmed,playing` asks for two things. For looking at what otherwise takes
-/// a click to see. With `ECHO_SHOW` set to anything the window opens without taking the
-/// keyboard, and a clip played in it makes no sound.
+// checks comma-separated preview flags in env var
 fn shown(what: &str) -> bool {
     std::env::var("ECHO_SHOW").is_ok_and(|show| show.split(',').any(|shown| shown == what))
 }
 
 fn main() {
-    // First: the installer and the updater start the viewer with arguments of their own.
+    // installer and updater args handled first
     update::take_part();
     let mut page = Page::Clips;
     let mut at_sign_in = false;
-    // Started by the updater: whatever it was started for, it applies no update.
+    // skips update checks when relaunched by updater
     let mut updated = false;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     for argument in &arguments {
         match argument.as_str() {
             "settings" => page = Page::Settings,
             system::AT_SIGN_IN => at_sign_in = true,
-            // Only ever from the updater, so not in `USAGE`.
+            // internal updater flag, omitted from usage
             update::UPDATED => updated = true,
             _ => {
                 eprintln!("{USAGE}");
@@ -92,18 +84,13 @@ fn main() {
             }
         }
     }
-    // Before the window, which may not open until long after an update applied at sign-in.
+    // record update before possible headless sign-in exit
     if updated {
         whats_new::updated();
     }
     let settings = Config::load(&Config::path());
-    // With Automatic Updates off, nothing below looks for an update or applies one.
     let automatic = update::automatic(&settings);
-    // Started by Windows as the user signed in, and set to start unseen: the recorder is
-    // started and the window never opens. The recorder has not started yet, so this is a
-    // cold start: a newer release is downloaded and applied first, with nothing shown, and
-    // the updater starts the new viewer as Windows would have. Releases slow to answer
-    // leave the update for later: the viewer stays only to finish its download, and goes.
+    // headless sign-in: apply cold update if ready, else start recorder and fetch in background
     if at_sign_in && system::starts_unseen(&settings) {
         link::wait_if_stopping();
         if automatic && !updated && link::look().is_none() {
@@ -124,11 +111,9 @@ fn main() {
         return;
     }
 
-    // A window opened to be looked at by a test does not take the keyboard from whatever
-    // the user is doing.
+    // preview window avoids stealing focus or claiming singleton
     let looked_at = std::env::var_os("ECHO_SHOW").is_some();
-    // One viewer at a time: opened again, the open one comes to the front. A window opened
-    // to be looked at stands apart from the user's own, and hears nothing asked of that.
+    // focus existing instance and exit unless preview window
     let asked = if looked_at {
         None
     } else {
@@ -137,27 +122,13 @@ fn main() {
         };
         Some(asked)
     };
-    // Opened cold, the one viewer and with no recorder running (at sign-in too): before
-    // GPUI starts its message loop, the releases are looked at. Checking before the
-    // message loop keeps Windows' startup foreground right until the window opens, so
-    // the updating screen opens in front and never minimised or behind other windows.
-    // Nothing newer: the window opens as ever. A newer release, or one downloaded
-    // before: the window opens straight away showing it downloaded and handed to the
-    // updater, which opens the new version's window as this one was asked to open.
-    // Opened with the recorder running, nothing is applied on its own: the window
-    // downloads the update and offers it.
-    // A recorder on its way out after Exit is given a moment to go, so that this is still
-    // a cold start. One that takes longer (finishing a long file) is not waited for with
-    // nothing showing: the window opens, starts its recorder once that one has gone, and
-    // downloads and offers an update as it does beside a running recorder. Nothing waits
-    // where no update would be applied anyway.
+    // check cold update before gpui message loop to preserve startup foreground rights
+    // brief wait lets exiting recorder finish so cold updates still trigger
     let may_update = asked.is_some() && automatic && !updated;
     let cold = may_update && link::wait_briefly_if_stopping() && link::look().is_none();
     let start = if shown("updating") {
         None
     } else if cold || shown("cold") {
-        // `ECHO_SHOW=cold`: a look at a cold start, which from `target` finds nothing
-        // and opens the window after its look.
         Some(ColdStart::look())
     } else {
         None
@@ -187,8 +158,7 @@ fn main() {
     });
 }
 
-/// Opens the updating window straight away on Downloading, follows the rest of the
-/// download, then hands off to the updater or turns into the viewer if it did not apply.
+// opens updating window for active download, then installs or falls back to viewer
 fn finish_download(
     cx: &mut App,
     page: Page,
@@ -222,7 +192,7 @@ fn finish_download(
                 update::apply(&again, false)
             });
             if applying.await.is_ok() {
-                // Where the window was dragged meanwhile is where the new version's opens.
+                // save window placement before updater restarts process
                 cx.update(|cx| {
                     place::keep_all(cx);
                     update::end()
@@ -235,8 +205,7 @@ fn finish_download(
     .detach();
 }
 
-/// Opens the updating window straight away on Installing for an update downloaded earlier,
-/// hands off to the updater, or turns into the viewer if it did not apply.
+// opens updating window for staged update, then installs or falls back to viewer
 fn finish_install(
     cx: &mut App,
     page: Page,
@@ -257,7 +226,7 @@ fn finish_install(
             update::apply(&again, false)
         });
         if applying.await.is_ok() {
-            // Where the window was dragged meanwhile is where the new version's opens.
+            // save window placement before updater restarts process
             cx.update(|cx| {
                 place::keep_all(cx);
                 update::end()
@@ -269,9 +238,7 @@ fn finish_install(
     .detach();
 }
 
-/// `ECHO_SHOW=updating`: the window opens showing an update, going through its stages
-/// without a look, and stays at the hand-over; with `swap` too, it then turns into the
-/// viewer, as an update not applied after all does.
+// simulated update progress preview
 fn show_updating(cx: &mut App, page: Page, looked_at: bool) {
     let version = env!("CARGO_PKG_VERSION").to_owned();
     let stage = Stage::Downloading(version.clone(), 0.);
@@ -296,15 +263,12 @@ fn show_updating(cx: &mut App, page: Page, looked_at: bool) {
     .detach();
 }
 
-/// Opens the window with `root` in it, where it was last closed and as big. The app ends
-/// when it closes. The window once open, or `None`.
 fn open<V: Render>(
     cx: &mut App,
     looked_at: bool,
     asked: Option<UnboundedReceiver<Asked>>,
     root: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
 ) -> Task<Option<WindowHandle<V>>> {
-    // Where it was last closed, and as big.
     let (display_id, window_bounds) = place::opening(cx);
     let opening = cx.open_window(
         WindowOptions {
@@ -313,7 +277,7 @@ fn open<V: Render>(
             display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some("Echo".into()),
-                // The top bar is the title bar.
+                // custom top bar acts as titlebar
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -322,7 +286,7 @@ fn open<V: Render>(
             ..Default::default()
         },
         move |window, cx| {
-            // Kept as it closes: once closed, where it was can no longer be asked.
+            // save placement before window closes
             window.on_window_should_close(cx, |window, cx| {
                 place::keep(window, cx);
                 true
@@ -330,13 +294,9 @@ fn open<V: Render>(
             root(window, cx)
         },
     );
-    // Closing the window ends the viewer and leaves the recorder, and its tray icon,
-    // running, unless the settings say the recorder goes too (Quit on Close). A
-    // window opened to be looked at never stops the user's recorder.
+    // quit viewer on close, stopping recorder only if quit-on-close is enabled
     cx.on_window_closed(move |cx, _| {
         if cx.windows().is_empty() {
-            // A recorder started to take the running one's place carries on without
-            // the viewer, unless the recorder goes too.
             if !looked_at && system::quits_on_close(&Config::load(&Config::path())) {
                 link::call_off_restart();
                 link::stop();
@@ -368,7 +328,6 @@ fn open<V: Render>(
     })
 }
 
-/// Does what the open window is asked from outside: come to the front, or close.
 async fn hear(window: AnyWindowHandle, mut asked: UnboundedReceiver<Asked>, cx: &mut AsyncApp) {
     while let Some(asked) = asked.next().await {
         match asked {
@@ -379,8 +338,7 @@ async fn hear(window: AnyWindowHandle, mut asked: UnboundedReceiver<Asked>, cx: 
                     }
                 });
             }
-            // Exit on the tray icon, which stops the recorder too: a recorder
-            // started to take its place is called off.
+            // tray exit also stops recorder, so cancel pending replacement
             Asked::Close => cx.update(|cx| {
                 place::keep_all(cx);
                 link::call_off_restart();

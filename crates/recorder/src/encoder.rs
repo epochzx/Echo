@@ -1,11 +1,3 @@
-//! The GPU's hardware video encoder, driven as a Media Foundation transform. Frames go in as
-//! NV12 textures that never leave the GPU; compressed frames come out to a callback.
-//!
-//! Hardware encoders are asynchronous: the transform raises an event each time it can take
-//! a frame and each time it has one ready. One thread here reads those events. A request
-//! for input becomes a credit that the capture side spends by submitting a frame, so frames
-//! are only converted when the encoder can take them and nothing queues up behind it.
-
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,15 +20,13 @@ use crate::bytes::Blocks;
 use crate::com::{Agile, enter_apartment};
 use crate::gpu::Gpu;
 
-/// A keyframe this often, by the clock: the frame that ends this long after the last
-/// keyframe began is made one, however few frames came between. A clip can only start on a
-/// keyframe, so this is also how far past its nominal length a clip can run.
+// clock-based keyframe interval seconds
 pub const KEYFRAME_SECONDS: u32 = 1;
 
-/// Textures the encoder may hold at once before frames are dropped.
+// max nv12 textures in sample allocator pool
 const INPUT_POOL: u32 = 16;
 
-/// How long a stop waits for the encoder to give what it holds before shutting it down.
+// drain timeout before forced shutdown
 const DRAIN_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
@@ -48,36 +38,31 @@ pub struct EncoderSettings {
     pub codec: Codec,
 }
 
-/// One compressed frame.
 #[derive(Clone)]
 pub struct Encoded {
     pub bytes: Bytes,
-    /// Presentation time in 100 ns units, on the clock the frames were submitted with.
+    // presentation timestamp in 100 ns units
     pub time: i64,
     pub keyframe: bool,
 }
 
 pub struct Encoder {
     transform: Agile<IMFTransform>,
-    /// The transform's settings, through which a keyframe is asked for. None where a
-    /// driver offers none.
+    // none if driver exposes no codec api
     codec: Option<Agile<ICodecAPI>>,
     allocator: Agile<IMFVideoSampleAllocatorEx>,
-    /// Input requests the transform has raised and nobody has answered yet.
+    // pending transform input requests
     credits: AtomicU32,
     fps: u32,
-    /// The time of the last frame a keyframe was asked for with, and of the last keyframe
-    /// to come out. The later of the two is where the last keyframe is: output trails
-    /// input, and the encoder makes keyframes of its own. `i64::MIN` before the first.
+    // last requested and last output keyframe timestamps, min before first
     asked: AtomicI64,
     seen: AtomicI64,
-    /// A time from which the first frame is to be a keyframe, whatever the clock says:
-    /// see [`Encoder::keyframe_from`]. `i64::MAX` while there is none.
+    // force keyframe on first frame at or after timestamp, max when unset
     wanted: AtomicI64,
-    /// The driver has refused a request for a keyframe, and is not asked again.
+    // driver refused forced keyframe
     refused: AtomicBool,
     name: String,
-    /// The codec it makes: the one asked for, or the one tried after it.
+    // active codec after fallback
     kind: Codec,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -115,7 +100,7 @@ impl Encoder {
             let mut pool = None;
             MFCreateAttributes(&mut pool, 2)?;
             let pool = pool.expect("MFCreateAttributes succeeded without attributes");
-            // The video processor renders into these textures.
+            // video processor writes into pool textures
             pool.SetUINT32(
                 &MF_SA_D3D11_BINDFLAGS,
                 (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
@@ -149,28 +134,23 @@ impl Encoder {
         }
     }
 
-    /// The encoder's own name, as the driver registers it.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The codec it makes, which is not the one asked for where that one could not be had.
     pub fn codec(&self) -> Codec {
         self.kind
     }
 
-    /// Whether a frame submitted now would be taken.
     pub fn wants_frame(&self) -> bool {
         self.wanted() > 0
     }
 
-    /// How many frames submitted now would be taken.
     pub fn wanted(&self) -> u32 {
         self.credits.load(Ordering::Acquire)
     }
 
-    /// A pooled NV12 texture to render the next frame into, wrapped in the sample that
-    /// carries it to the encoder. `None` when the encoder still holds the whole pool.
+    // none when allocator pool is exhausted
     pub fn allocate(&self) -> Result<Option<(IMFSample, ID3D11Texture2D)>> {
         unsafe {
             let sample = match self.allocator.0.AllocateSample() {
@@ -185,7 +165,7 @@ impl Encoder {
         }
     }
 
-    /// Hands a frame to the encoder. `time` and `duration` are in 100 ns units.
+    // time and duration in 100 ns units
     pub fn submit(&self, sample: &IMFSample, time: i64, duration: i64) -> Result<()> {
         unsafe {
             sample.SetSampleTime(time)?;
@@ -194,7 +174,6 @@ impl Encoder {
                 .asked
                 .load(Ordering::Acquire)
                 .max(self.seen.load(Ordering::Acquire));
-            // One asked for from a time comes with the first frame at or after it.
             let wanted = time >= self.wanted.load(Ordering::Acquire);
             if wanted {
                 self.wanted.store(i64::MAX, Ordering::Release);
@@ -202,8 +181,7 @@ impl Encoder {
             if wanted || keyframe_due(last, time, duration, self.fps) {
                 self.ask_for_keyframe(time);
             }
-            // Spend the credit first: the transform may raise its next request before
-            // ProcessInput returns.
+            // spend credit first since process input can raise next request synchronously
             let _ = self
                 .credits
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
@@ -211,23 +189,17 @@ impl Encoder {
         }
     }
 
-    /// Whether a keyframe asked for is made. Until the driver refuses one it is taken to
-    /// be; after, keyframes come by its count of frames alone.
+    // false once driver refuses forced keyframes
     pub fn makes_keyframes_asked_for(&self) -> bool {
         !self.refused.load(Ordering::Acquire)
     }
 
-    /// Has the first frame submitted at or after `time` made a keyframe, beside the ones
-    /// the clock asks for: something is to start there, and can only start on one. A
-    /// driver that refuses leaves it to start on the next keyframe that comes.
+    // force keyframe on first frame at or after timestamp
     pub fn keyframe_from(&self, time: i64) {
         self.wanted.store(time, Ordering::Release);
     }
 
-    /// Has the next frame submitted, the one stamped `time`, made a keyframe. The encoder
-    /// counts frames to its own next keyframe from there. A driver that refuses is asked
-    /// once: its keyframes then come by its count of frames alone, further apart than
-    /// `KEYFRAME_SECONDS` whenever frames are missed.
+    // request keyframe once per failure, then fall back to driver gop
     fn ask_for_keyframe(&self, time: i64) {
         let Some(codec) = &self.codec else {
             return;
@@ -252,13 +224,10 @@ impl Encoder {
         }
     }
 
-    /// The compressed stream's type, including the headers a file needs.
     pub fn output_type(&self) -> Result<IMFMediaType> {
         unsafe { self.transform.0.GetOutputCurrentType(0) }
     }
 
-    /// Whether the thread reading the encoder's events has ended while it was running: an
-    /// error reading a frame ends it, and no frame is asked for again.
     pub fn ended(&self) -> bool {
         self.thread
             .lock()
@@ -267,13 +236,12 @@ impl Encoder {
             .is_some_and(JoinHandle::is_finished)
     }
 
-    /// Flushes what is still inside the encoder to the callback, then stops the thread.
     pub fn stop(&self) {
         let Some(handle) = self.thread.lock().unwrap().take() else {
             return;
         };
         let shut_down = || {
-            // Fails the pending event read, which ends the thread.
+            // aborts pending get event call
             if let Ok(shutdown) = self.transform.0.cast::<IMFShutdown>() {
                 let _ = unsafe { shutdown.Shutdown() };
             }
@@ -289,12 +257,11 @@ impl Encoder {
                 .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
                 .is_err()
             {
-                // Without a drain there is no completion event to wait for.
+                // no drain completion event if drain command fails
                 shut_down();
             }
         }
-        // A drain takes milliseconds. One on a card that has stopped working (a driver
-        // reset) may never end, and the recording is being stopped to start over.
+        // bound drain wait in case gpu driver hung
         let given_up = Instant::now() + DRAIN_PATIENCE;
         while !handle.is_finished() && Instant::now() < given_up {
             std::thread::sleep(Duration::from_millis(10));
@@ -312,7 +279,6 @@ impl Encoder {
             eprintln!("encoder: no event source");
             return;
         };
-        // Where the frames are kept: this thread alone writes them.
         let mut blocks = Blocks::default();
         loop {
             let kind = unsafe {
@@ -382,9 +348,7 @@ impl Encoder {
             if keyframe {
                 self.seen.fetch_max(time, Ordering::AcqRel);
             }
-            // Kept as its bytes alone, in its keyframe interval's block, and the encoder's
-            // sample given straight back: the replay buffer holds a frame for half a
-            // minute, and holds nothing of the encoder's for it.
+            // copy bytes into gop blocks so encoder sample returns immediately
             let buffer = sample.ConvertToContiguousBuffer()?;
             let (mut from, mut length) = (std::ptr::null_mut(), 0);
             buffer.Lock(&mut from, None, Some(&mut length))?;
@@ -399,18 +363,12 @@ impl Encoder {
     }
 }
 
-/// Whether the frame at `time`, lasting `duration`, is to be a keyframe: it ends
-/// `KEYFRAME_SECONDS` or more after the last keyframe, at `last`, began. That time is
-/// counted as its frames at the full rate, as the stamps are, so that 60 frames a second
-/// come to a keyframe every 59 and a missed frame at the mark still leaves the two a
-/// second apart.
+// true when frame end reaches keyframe interval past last keyframe
 fn keyframe_due(last: i64, time: i64, duration: i64, fps: u32) -> bool {
     (time + duration).saturating_sub(last) >= duration * i64::from(fps * KEYFRAME_SECONDS)
 }
 
-/// The codecs tried for the one asked for, in order. A card too old for H.265, one whose
-/// H.265 encoder refuses the picture, or a Windows install without an H.265 decoder
-/// records in H.264 instead.
+// fallback to h264 if h265 unavailable or undecodable
 fn codecs_for(asked: Codec, h265_playable: bool) -> &'static [Codec] {
     match asked {
         Codec::H265 if h265_playable => &[Codec::H265, Codec::H264],
@@ -418,8 +376,6 @@ fn codecs_for(asked: Codec, h265_playable: bool) -> &'static [Codec] {
     }
 }
 
-/// The card's encoder for the settings' codec, set to take its frames, with its name and
-/// the type of frame it takes.
 unsafe fn open(
     gpu: &Gpu,
     settings: &EncoderSettings,
@@ -431,7 +387,7 @@ unsafe fn open(
         attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
         transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)?;
 
-        // An encoder wants its output type before its input type.
+        // output type must be set before input type
         let output = video_type(&encoders::subtype(settings.codec), settings)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
         output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile(settings.codec))?;
@@ -449,7 +405,6 @@ fn profile(codec: Codec) -> u32 {
     }
 }
 
-/// A progressive, square-pixel, BT.709 studio-range video type of the given format.
 unsafe fn video_type(format: &GUID, settings: &EncoderSettings) -> Result<IMFMediaType> {
     unsafe {
         let media = MFCreateMediaType()?;
@@ -470,20 +425,13 @@ unsafe fn video_type(format: &GUID, settings: &EncoderSettings) -> Result<IMFMed
     }
 }
 
-/// Rate control and frame structure. Each is a request a driver may refuse; a refusal
-/// leaves that encoder's default in place and is reported, not fatal.
-///
-/// ⚠️ An encoder may also say yes and change nothing. NVIDIA's takes the bitrate here, but
-/// low latency only before its output type is set, so it stays off; rate control reads
-/// back unchanged too.
+// non-fatal codec api hints; some drivers ignore low latency after output type
 unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
     let Some(api) = api else {
         eprintln!("encoder: no codec settings interface, using its defaults");
         return;
     };
-    // Low latency also means no B-frames and no lookahead, which keeps an encoder's own
-    // memory small. B-frames are not asked about separately: NVIDIA's H.265 encoder rejects
-    // that setting outright.
+    // omit b-frame property since nvidia h265 rejects it
     let requests: [(&str, GUID, VARIANT); 4] = [
         (
             "rate control",
@@ -495,8 +443,7 @@ unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
             CODECAPI_AVEncCommonMeanBitRate,
             VARIANT::from(settings.bitrate),
         ),
-        // By the count of frames, which is the encoder's own way and only as long as
-        // `KEYFRAME_SECONDS` at the full rate. `submit` asks for the ones the clock wants.
+        // fallback frame-count gop; submit enforces clock-based keyframes
         (
             "keyframe interval",
             CODECAPI_AVEncMPVGOPSize,
@@ -515,8 +462,7 @@ unsafe fn tune(api: Option<&ICodecAPI>, settings: &EncoderSettings) {
     }
 }
 
-/// The first hardware encoder on the graphics card `adapter` that turns NV12 into the
-/// codec, and its name. Another card's encoder cannot take this card's textures.
+// must match gpu adapter so encoder accepts its textures
 unsafe fn find_hardware_encoder(codec: Codec, adapter: LUID) -> Result<(IMFTransform, String)> {
     unsafe {
         let activates = encoders::hardware(codec, adapter)?;
@@ -554,7 +500,6 @@ mod tests {
     const FPS: u32 = 60;
     const SLOT: i64 = SECOND / FPS as i64;
 
-    /// The slots the rule makes keyframes of, given the slots that hold a frame.
     fn due(slots: &[i64]) -> Vec<i64> {
         let mut last = i64::MIN;
         slots
@@ -570,7 +515,6 @@ mod tests {
             .collect()
     }
 
-    /// The furthest apart two keyframes in a row are, in slots.
     fn widest(keyframes: &[i64]) -> i64 {
         keyframes
             .windows(2)
@@ -579,7 +523,6 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// Three frames in four, as a game drawing 45 a second leaves them.
     fn three_in_four(slots: std::ops::Range<i64>) -> Vec<i64> {
         slots.filter(|slot| slot % 4 != 3).collect()
     }
@@ -597,7 +540,6 @@ mod tests {
 
     #[test]
     fn missed_frames_leave_keyframes_a_second_apart_not_a_count_of_frames() {
-        // By the count of frames these would be 80 slots apart, 1.33 s.
         let keyframes = due(&three_in_four(0..600));
         assert_eq!(&keyframes[..4], [0, 60, 120, 180]);
         assert_eq!(widest(&keyframes), 60);
@@ -617,8 +559,6 @@ mod tests {
         assert_eq!(codecs_for(Codec::H264, false), [Codec::H264]);
     }
 
-    /// The card's own encoder is found, and none for a card that is not there: a list
-    /// that ignored the card would give this one's for any.
     #[test]
     #[ignore = "starts the GPU's encoder"]
     fn only_the_cards_own_encoder_is_found() {
@@ -634,8 +574,6 @@ mod tests {
         }
     }
 
-    /// What the card's encoder reads back of the settings asked of it, before they are
-    /// asked for and after: one it took reads as asked.
     #[test]
     #[ignore = "opens the GPU's encoder and gives it nothing"]
     fn what_the_encoder_takes_of_its_settings() {
@@ -667,8 +605,6 @@ mod tests {
         read("after");
     }
 
-    /// Gives the GPU's encoder a blank frame for each of `slots` and says which came out
-    /// as keyframes, and how many frames came out.
     fn encoded(slots: &[i64], codec: Codec) -> (Vec<i64>, usize) {
         start_media_foundation();
         let settings = EncoderSettings {
@@ -729,15 +665,11 @@ mod tests {
         (keyframes, out.len())
     }
 
-    /// The driver makes a keyframe of each frame it is asked to and of no other: one that
-    /// ignored the request, or went on counting frames from its own last keyframe, would
-    /// give others.
     #[test]
     #[ignore = "starts the GPU's encoder and gives it blank frames, for a few seconds"]
     fn the_encoder_makes_keyframes_of_the_frames_asked_for() {
         let every: Vec<i64> = (0..300).collect();
         let mut fewer = three_in_four(0..600);
-        // A hitch over a mark, and one clear of any.
         fewer.retain(|slot| !(176..185).contains(slot) && !(400..410).contains(slot));
         for (codec, slots) in [Codec::H265, Codec::H264]
             .into_iter()

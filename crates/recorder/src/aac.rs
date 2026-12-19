@@ -1,5 +1,3 @@
-//! Compresses sound to AAC with the encoder that ships with Windows.
-
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 
@@ -10,29 +8,27 @@ use windows::core::{Error, GUID, Result};
 use crate::buffer::Bytes;
 use crate::timeline::{CHANNELS, RATE, time_of};
 
-/// Sample frames in one compressed frame. Sound goes in in blocks of exactly this.
+// sample frames per aac frame
 pub const FRAME: usize = 1024;
 
-/// How long one compressed frame plays, in 100 ns units.
+// compressed frame duration in 100 ns units
 pub const FRAME_TIME: i64 = 213_334;
 
-/// Windows' AAC encoder (`CLSID_AACMFTEncoder`). Asked for by identity: a search by format
-/// could return any encoder another program has installed.
+// windows aac encoder clsid, requested directly to avoid third-party encoders
 const ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21caed00);
 
 const BYTES_PER_FRAME: u32 = (CHANNELS * size_of::<i16>()) as u32;
 
 pub struct Aac {
     transform: IMFTransform,
-    /// The encoder writes each frame here before it is copied to a buffer of its own size.
+    // reusable output buffer before copying to exact-sized slice
     scratch: IMFMediaBuffer,
-    /// When each block that went in started. One compressed frame comes out per block, in
-    /// order, though not always at once.
+    // input block timestamps in order, encoder outputs fifo with delay
     pending: VecDeque<i64>,
 }
 
 impl Aac {
-    /// An encoder for 48 kHz stereo at `bitrate` bits a second.
+    // bitrate in bits per second
     pub fn new(bitrate: u32) -> Result<Self> {
         unsafe {
             let transform: IMFTransform = CoCreateInstance(&ENCODER, None, CLSCTX_INPROC_SERVER)?;
@@ -49,7 +45,7 @@ impl Aac {
                 RATE as u32 * BYTES_PER_FRAME,
             )?;
             input.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
-            // This encoder offers its output types only once it knows its input.
+            // output types only available after input type is set
             transform.SetInputType(0, &input, 0)?;
             transform.SetOutputType(0, &output_type(&transform, bitrate)?, 0)?;
 
@@ -65,17 +61,11 @@ impl Aac {
         }
     }
 
-    /// The compressed stream's type, including the header a file needs.
     pub fn stream(&self) -> Result<IMFMediaType> {
         unsafe { self.transform.GetOutputCurrentType(0) }
     }
 
-    /// Compresses one block of `FRAME` sample frames that starts at sample frame `position`
-    /// on the clock. Each compressed frame that comes out is passed to `sink` with its time.
-    ///
-    /// A frame is stamped with the time of the block it was made from. The encoder gives
-    /// frames back two blocks late, but a decoder then plays each sample exactly where its
-    /// stamp says, so the stamp needs no offset.
+    // encoder outputs two blocks late, input timestamp needs no offset
     pub fn encode(
         &mut self,
         pcm: &[i16],
@@ -107,9 +97,7 @@ impl Aac {
         }
     }
 
-    /// Has the encoder give up the frames it still holds, for when no more sound is to
-    /// come: it keeps the last blocks back until it has seen what follows them. Each goes
-    /// to `sink` as from `encode`. The encoder is not given sound again afterwards.
+    // drains buffered frames at end of stream, do not encode after
     pub fn finish(&mut self, mut sink: impl FnMut(Bytes, i64)) -> Result<()> {
         unsafe {
             self.transform
@@ -123,7 +111,6 @@ impl Aac {
         }
     }
 
-    /// The next compressed frame, if the encoder has one ready.
     unsafe fn take(&mut self) -> Result<Option<Bytes>> {
         unsafe {
             self.scratch.SetCurrentLength(0)?;
@@ -145,8 +132,7 @@ impl Aac {
                 Err(e) => return Err(e),
             }
 
-            // The scratch buffer is sized for the worst case. The frame is kept for as long
-            // as the replay buffer holds it, so it is kept as its own bytes and no more.
+            // copy exact frame bytes out of worst-case scratch buffer
             let (mut from, mut length) = (std::ptr::null_mut(), 0);
             self.scratch.Lock(&mut from, None, Some(&mut length))?;
             let frame = Bytes::from(std::slice::from_raw_parts(from, length as usize));
@@ -156,8 +142,7 @@ impl Aac {
     }
 }
 
-/// The encoder's own output type for raw AAC at this bitrate. Taken from its list, not
-/// built by hand, so it carries the stream header exactly as the encoder writes it.
+// pick raw aac output type from encoder list to preserve its stream header
 unsafe fn output_type(transform: &IMFTransform, bitrate: u32) -> Result<IMFMediaType> {
     unsafe {
         for index in 0.. {
@@ -192,10 +177,6 @@ mod tests {
     use crate::clip::{Frames, Stream, write_mp4};
     use crate::com::start_media_foundation;
 
-    /// What an encoder holds for as long as it lives, whatever it is given: seven are
-    /// made, each given a few blocks, and let go, twenty times over. Prints what the
-    /// seven held and what was left once they were gone, which must not climb: the
-    /// recorder makes encoders for every clip.
     #[test]
     #[ignore = "makes and lets go of 140 encoders, to print what they hold"]
     fn encoders_let_go_give_their_memory_back() {
@@ -244,7 +225,7 @@ mod tests {
                 .encode(&pcm, block * FRAME as i64, |_, time| times.push(time))
                 .unwrap();
         }
-        // It keeps its last frames back until it has seen what follows them.
+        // encoder buffers tail frames until drained
         assert!(
             times.len() < 10,
             "{} frames before it was asked",
@@ -255,9 +236,6 @@ mod tests {
         assert_eq!(times, blocks);
     }
 
-    /// Writes two seconds of silence with one click in it, for measuring where a decoder
-    /// puts the click: `ffmpeg -i <file> -f s16le -` and find the loudest sample. It should
-    /// be sample frame `CLICK`. The file's path is printed.
     #[test]
     #[ignore = "writes a file for ffmpeg to measure the encoder's delay"]
     fn a_click_comes_back_where_it_went_in() {
@@ -281,10 +259,9 @@ mod tests {
                 .unwrap();
         }
         let path = std::env::temp_dir().join("echo-click.mp4");
-        // The last run's is not written over: it goes, or this one would be " (2)".
+        // remove previous output to avoid auto-numbering
         let _ = std::fs::remove_file(&path);
         let stream = encoder.stream().unwrap();
-        // Cut the way a clip is: only frames stamped at or after the start are written.
         let start = time_of(FRAME as i64 * 10);
         let frames: Vec<_> = frames.into_iter().filter(|f| f.time >= start).collect();
         let path = write_mp4(

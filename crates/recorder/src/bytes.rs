@@ -1,12 +1,3 @@
-//! A compressed frame's bytes, and the blocks the encoder keeps the picture's frames in.
-//!
-//! The picture's frames are 30 to 500 KB, sixty a second, each kept half a minute. Given to
-//! the heap one by one, they leave it holding room it does not give back, more the longer
-//! the recorder runs. So the encoder copies them into blocks of address space of their own
-//! ([`Blocks`]), one for each keyframe interval, which is what the replay buffer lets go of
-//! at a time: a block is memory only as far as its frames fill it, and goes back to Windows
-//! whole with the last of them.
-
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -15,17 +6,12 @@ use windows::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
-/// The address space a block takes: only the pages its frames fill are memory. A keyframe
-/// interval is a second, 12.5 MB at 100 Mbps; one longer than this goes on in another block.
+// virtual reservation per gop block, committed on demand
 const RESERVE: usize = 32 << 20;
-/// A block is given memory a page at a time, as its frames reach it.
+// commit granularity
 const PAGE: usize = 4096;
 
-/// A compressed frame as it is kept and passed about: its bytes and nothing else, shared
-/// with any file being written from it, so cloning one copies nothing. A file is given a
-/// Media Foundation sample around them, made when it is written (`clip::stamped`): kept for
-/// as long as a frame is, a sample would take memory beyond the bytes. The picture's are a
-/// stretch of a block ([`Blocks`]); everything else's are their own.
+// ref-counted frame bytes backed by heap or gop virtual block
 #[derive(Clone)]
 pub struct Bytes(Kept);
 
@@ -45,8 +31,7 @@ impl Deref for Bytes {
     fn deref(&self) -> &[u8] {
         match &self.0 {
             Kept::Own(bytes) => bytes,
-            // The stretch was written before this frame was made, and is never written
-            // again.
+            // slice range is immutable once created
             Kept::Block { block, at, length } => unsafe {
                 std::slice::from_raw_parts(block.base.add(*at), *length)
             },
@@ -86,14 +71,11 @@ impl fmt::Debug for Bytes {
     }
 }
 
-/// Address space reserved for frames, released with the last frame that is in it.
 struct Block {
     base: *mut u8,
 }
 
-// A block is written only by the one `Blocks` that made it, only where no frame is yet, and
-// through a pointer, never a reference over the whole of it; each frame reads only its own
-// stretch, written before the frame was made and handed on.
+// single-writer disjoint slices written before sharing, readers only touch own range
 unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
@@ -112,20 +94,15 @@ impl Drop for Block {
     }
 }
 
-/// Where the encoder puts the picture's frames: each keyframe starts a block, and the
-/// frames up to the next one follow it in the same block. Held by the one thread that
-/// takes frames from the encoder. Where Windows will not give a block, or a page of one, a
-/// frame is an allocation of its own.
+// per-gop virtual memory arena to avoid heap fragmentation, falls back to heap
 #[derive(Default)]
 pub struct Blocks {
     block: Option<Arc<Block>>,
-    /// How far frames fill the block, and how far it is memory.
     used: usize,
     committed: usize,
 }
 
 impl Blocks {
-    /// A copy of `bytes`, the frame that comes after the last one given.
     pub fn copy(&mut self, bytes: &[u8], keyframe: bool) -> Bytes {
         if bytes.len() > RESERVE {
             return bytes.into();
@@ -180,7 +157,6 @@ mod tests {
         }
     }
 
-    /// Frames of `size` bytes, each filled with its own number.
     fn frame(number: u8, size: usize) -> Vec<u8> {
         vec![number; size]
     }
@@ -209,7 +185,6 @@ mod tests {
         let first = blocks.copy(&frame(1, 100_000), true);
         let second = blocks.copy(&frame(2, 100_000), false);
         let block = block_of(&first);
-        // The next keyframe leaves the block to its frames.
         let next = blocks.copy(&frame(3, 10), true);
         drop(first);
         assert!(block.upgrade().is_some(), "one frame still holds it");
@@ -229,7 +204,6 @@ mod tests {
         assert!(block_of(&kept[0]).ptr_eq(&block_of(&kept[31])));
         assert!(!block_of(&kept[31]).ptr_eq(&block_of(&kept[32])));
         assert_eq!(*kept[32], *frame(32, megabyte));
-        // A frame no block could hold is its own.
         let huge = blocks.copy(&frame(9, RESERVE + 1), false);
         assert!(matches!(huge.0, Kept::Own(_)));
         assert_eq!(huge.len(), RESERVE + 1);

@@ -1,7 +1,3 @@
-//! The sound devices Windows has, for the settings to choose between: the ones that play
-//! and the ones that record. A setting holds a device's id as Windows gives it, or nothing
-//! for whichever device is Windows' default at the time.
-
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATE_UNPLUGGED, IMMDevice,
@@ -13,32 +9,25 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{PWSTR, Result};
 
-/// Which way sound goes through a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Speakers, headphones: what plays.
     Output,
-    /// Microphones: what records.
     Input,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    /// Windows' own id for it, which is what a setting holds.
+    // windows endpoint id stored in settings
     pub id: String,
-    /// Its name as Windows' sound settings show it: "Speakers (Realtek(R) Audio)".
     pub name: String,
-    /// It can be used now: plugged in and not turned off in Windows.
     pub connected: bool,
 }
 
-/// The devices of one kind.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Devices {
-    /// The id of Windows' default device of this kind. Empty when there is none.
+    // empty if no default device
     pub default: String,
-    /// Every device of this kind Windows knows, in order of name, the ones unplugged or
-    /// turned off among them.
+    // sorted by name, includes disabled and unplugged
     pub all: Vec<Device>,
 }
 
@@ -47,8 +36,7 @@ impl Devices {
         self.all.iter().find(|device| device.id == id)
     }
 
-    /// How a setting is shown: "Windows Default (Speakers)" for no device named, else the
-    /// device's name, saying so when it cannot be used now.
+    // empty setting means windows default
     pub fn label(&self, setting: &str) -> String {
         if setting.is_empty() {
             return match self.device(&self.default) {
@@ -63,9 +51,7 @@ impl Devices {
         }
     }
 
-    /// What there is to choose from, as the setting each choice stores and how it is
-    /// shown: Windows' default first, then every device that can be used now. A device
-    /// the setting names that cannot be used now is shown too, so it can be seen and kept.
+    // returns (stored id, display label), appending disconnected current setting if needed
     pub fn choices(&self, setting: &str) -> Vec<(String, String)> {
         let mut choices = vec![(String::new(), self.label(""))];
         choices.extend(
@@ -81,11 +67,9 @@ impl Devices {
     }
 }
 
-/// The devices of this kind Windows has now. None at all if Windows will not say.
 pub fn devices(kind: Kind) -> Devices {
     unsafe {
-        // The calling thread may have no COM yet (a background thread) or its own kind
-        // already (a window's thread, which is refused here and needs nothing).
+        // uninitialize only if call initialized com
         let entered = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices = list(kind).unwrap_or_default();
         if entered.is_ok() {
@@ -100,7 +84,7 @@ unsafe fn list(kind: Kind) -> Result<Devices> {
         Kind::Output => eRender,
         Kind::Input => eCapture,
     };
-    // Not the ones Windows remembers but that are gone from the PC: there can be dozens.
+    // exclude not-present historical endpoints
     let listed =
         DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0);
     unsafe {
@@ -130,7 +114,6 @@ unsafe fn list(kind: Kind) -> Result<Devices> {
     }
 }
 
-/// The device's name as Windows' sound settings show it.
 unsafe fn name(device: &IMMDevice) -> String {
     unsafe {
         device
@@ -143,7 +126,7 @@ unsafe fn name(device: &IMMDevice) -> String {
     }
 }
 
-/// Copies a string Windows allocated for us, and frees it.
+// copies com-allocated string and frees it
 unsafe fn take_string(text: PWSTR) -> String {
     unsafe {
         let copy = text.to_string().unwrap_or_default();
@@ -185,7 +168,6 @@ mod tests {
             outputs().label(""),
             "Windows Default (Headphones (Arctis Nova))"
         );
-        // A PC with nothing to play through still has the choice.
         assert_eq!(Devices::default().label(""), "Windows Default");
     }
 
@@ -212,7 +194,6 @@ mod tests {
         };
         assert_eq!(stored(""), ["", "headset", "speakers"]);
         assert_eq!(stored("speakers"), ["", "headset", "speakers"]);
-        // One that cannot be used now is offered only while it is the one chosen.
         assert_eq!(stored("monitor"), ["", "headset", "speakers", "monitor"]);
         assert_eq!(stored("gone"), ["", "headset", "speakers", "gone"]);
         assert_eq!(
@@ -221,8 +202,6 @@ mod tests {
         );
     }
 
-    /// Lists this PC's devices by name, with no id: `cargo test -p echo-core
-    /// lists_the_devices -- --ignored --nocapture`.
     #[test]
     #[ignore = "reads this PC's sound devices"]
     fn lists_the_devices() {

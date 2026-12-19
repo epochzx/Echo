@@ -1,10 +1,3 @@
-//! The part of a replay buffer kept on the drive of the capture folder: what has aged out
-//! of memory is written to files there as it goes, and read back when a clip wants it. A
-//! buffer of 30 s or less comes here only when it is set to be kept on the drive.
-//!
-//! Each file is opened to be deleted when it is closed, so nothing outlives the recorder,
-//! not even one that is killed: the files hold the user's screen and microphone.
-
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -18,20 +11,15 @@ use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 use crate::buffer::{Bytes, Frame};
 
-/// The folder in the capture folder that holds the buffers' files, a folder of its own for
-/// each recording.
 pub const FOLDER: &str = "Buffer";
-/// A file is ended at the first frame that can start one once it has grown this big.
+// roll segment on next keyframe once at least 16 mib
 const SEGMENT: u64 = 16 << 20;
-/// The most bytes left waiting for the drive. Past it the oldest are given up, with
-/// everything on the drive before them: 40 s of 50 Mbps.
+// max queued bytes before dropping oldest (~40 s at 50 mbps)
 const WAITING_MOST: usize = 256 << 20;
 
-/// One recording's folder of files, taken away once nothing is left in it.
 pub struct Folder(PathBuf);
 
 impl Folder {
-    /// Makes a folder for one recording's files in the capture folder `library`.
     pub fn make(library: &Path) -> io::Result<Arc<Self>> {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let name = format!(
@@ -49,16 +37,13 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir(&self.0);
         if let Some(parent) = self.0.parent() {
-            // Only goes if no other recording is using it.
+            // fails harmlessly if other recordings still use parent
             let _ = fs::remove_dir(parent);
         }
     }
 }
 
-/// Takes away what a recorder that ended without tidying up left in the capture folder
-/// `library`: its folders and, should Windows have kept any, their files. The recorder's
-/// own names alone, so nothing else that is there is touched. Only for when no recorder is
-/// running, as at the start of one.
+// clean leftover spill files on startup before any recorder runs
 pub fn sweep(library: &Path) {
     let root = library.join(FOLDER);
     let Ok(folders) = fs::read_dir(&root) else {
@@ -85,15 +70,13 @@ pub fn sweep(library: &Path) {
     let _ = fs::remove_dir(&root);
 }
 
-/// One file of frames. Closed, it is deleted, which is when the last frame in it has
-/// been let go by the buffer and by every clip being saved from it.
+// delete-on-close file freed once buffer and active saves drop refs
 pub struct Segment {
-    // Field order is drop order: the file goes before its folder is taken away.
+    // drop order, file closes before folder removal
     file: File,
     _folder: Arc<Folder>,
 }
 
-/// Where a frame is on the drive.
 #[derive(Clone)]
 pub struct Place {
     segment: Arc<Segment>,
@@ -119,7 +102,6 @@ impl Place {
     }
 }
 
-/// A frame of a buffer, wherever it is kept.
 #[derive(Clone)]
 pub enum Held {
     Memory(Bytes),
@@ -127,7 +109,6 @@ pub enum Held {
 }
 
 impl Held {
-    /// The frame's bytes, read from the drive if that is where it is.
     pub fn bytes(&self) -> io::Result<Bytes> {
         match self {
             Self::Memory(bytes) => Ok(Bytes::clone(bytes)),
@@ -136,9 +117,6 @@ impl Held {
     }
 }
 
-/// The frames of one kind (the picture, or the sound) that a buffer has let go of,
-/// oldest first: written to the drive by a thread of its own, and those it has not got
-/// to yet waiting in memory.
 pub struct Spill {
     shared: Arc<Shared>,
     writer: Option<JoinHandle<()>>,
@@ -151,20 +129,18 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    /// On the drive, oldest first.
+    // oldest first
     stored: VecDeque<Frame<Place>>,
-    /// Not on the drive yet, oldest first, each numbered: the writer is told by its
-    /// number whether the frame it has written is still wanted.
+    // pending writes oldest first, sequence number detects trimmed frames
     waiting: VecDeque<(u64, Frame<Bytes>)>,
     waiting_bytes: usize,
     numbered: u64,
-    /// The drive could not be written: nothing is kept on it from then on.
+    // disables disk spill permanently after write failure
     gave_out: bool,
     stopping: bool,
 }
 
 impl Spill {
-    /// Starts keeping frames in files named after `kind` in `folder`.
     pub fn start(folder: &Arc<Folder>, kind: &'static str) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
@@ -183,8 +159,7 @@ impl Spill {
         }
     }
 
-    /// Keeps `frame`, the oldest the buffer had, and lets go of what is older than
-    /// `cutoff`: everything before the newest keyframe at or before it.
+    // enqueue frame and trim frames before newest keyframe at or before cutoff
     pub fn push(&self, frame: Frame<Bytes>, cutoff: i64) {
         let mut state = self.shared.state.lock().unwrap();
         if state.gave_out {
@@ -201,13 +176,10 @@ impl Spill {
         self.shared.wake.notify_one();
     }
 
-    /// Whether the drive could not be written. Nothing is kept here from then on, so
-    /// memory has to hold what it can.
     pub fn gave_out(&self) -> bool {
         self.shared.state.lock().unwrap().gave_out
     }
 
-    /// Lets go of everything kept: what memory holds reaches back far enough.
     pub fn clear(&self) {
         let mut state = self.shared.state.lock().unwrap();
         state.stored.clear();
@@ -215,8 +187,6 @@ impl Spill {
         state.waiting_bytes = 0;
     }
 
-    /// Every frame kept, oldest first. Those on the drive stay there for as long as
-    /// anything holds them.
     pub fn held(&self) -> Vec<Frame<Held>> {
         let state = self.shared.state.lock().unwrap();
         let stored = state.stored.iter().map(|frame| Frame {
@@ -244,7 +214,7 @@ impl Drop for Spill {
 }
 
 impl State {
-    /// Lets go of everything before the newest keyframe at or before `cutoff`.
+    // drop frames before newest keyframe at or before cutoff
     fn trim(&mut self, cutoff: i64) {
         let mut stored_from = None;
         for (index, frame) in self.stored.iter().enumerate() {
@@ -280,9 +250,7 @@ impl State {
         }
     }
 
-    /// The drive has fallen far behind. The oldest waiting are given up, down to half
-    /// as much as may wait and on a keyframe, and everything on the drive with them: it
-    /// is older still, and a picture cannot go on over a hole.
+    // drop disk data and oldest queued frames to half limit on keyframe to avoid holes
     fn fell_behind(&mut self) {
         self.stored.clear();
         let mut count = 0;
@@ -299,7 +267,6 @@ impl State {
     }
 }
 
-/// The writer's thread: writes each frame that is waiting to the drive, oldest first.
 fn write(shared: &Shared, folder: &Arc<Folder>, kind: &str) {
     let mut current: Option<(Arc<Segment>, u64)> = None;
     let mut made = 0;
@@ -336,7 +303,7 @@ fn write(shared: &Shared, folder: &Arc<Folder>, kind: &str) {
         let mut state = shared.state.lock().unwrap();
         match written {
             Ok(place) => {
-                // Still the oldest waiting, unless it was let go while it was written.
+                // skip if frame was trimmed while writing
                 if state.waiting.front().is_some_and(|(at, _)| *at == number) {
                     let (_, frame) = state.waiting.pop_front().expect("it is there");
                     state.waiting_bytes -= frame.payload.len();
@@ -362,7 +329,6 @@ fn write(shared: &Shared, folder: &Arc<Folder>, kind: &str) {
     }
 }
 
-/// A new file for frames, deleted when it is closed.
 fn open(folder: &Arc<Folder>, kind: &str, number: u32) -> io::Result<Arc<Segment>> {
     let file = OpenOptions::new()
         .read(true)
@@ -409,7 +375,6 @@ mod tests {
         }
     }
 
-    /// Waits until the writer has nothing left waiting.
     fn written(spill: &Spill) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !spill.shared.state.lock().unwrap().waiting.is_empty() {
@@ -466,7 +431,6 @@ mod tests {
                 written(&spill);
             }
         }
-        // 40 - 25 = 15, and the newest keyframe at or before it is 10.
         let times: Vec<i64> = spill.held().iter().map(|frame| frame.time).collect();
         assert_eq!(times, (10..=40).collect::<Vec<_>>());
         spill.clear();
@@ -482,13 +446,11 @@ mod tests {
         let folder = Folder::make(&library).unwrap();
         let spill = Spill::start(&folder, "video");
         let size = 4 << 20;
-        // Five files of 16 MB: four frames each, a keyframe at every one.
         for time in 0..20 {
             spill.push(frame(time, true, size), i64::MIN);
         }
         written(&spill);
         assert_eq!(files(&folder.0), 5);
-        // A clip being saved holds the first file.
         let clip = spill.held();
         spill.push(frame(20, true, size), 12);
         written(&spill);
@@ -523,7 +485,6 @@ mod tests {
     fn a_drive_that_cannot_be_written_leaves_nothing_kept() {
         let library = scratch("gone");
         let folder = Folder::make(&library).unwrap();
-        // The folder taken away under it: no file can be made.
         fs::remove_dir(&folder.0).unwrap();
         let spill = Spill::start(&folder, "video");
         spill.push(frame(0, true, 10), i64::MIN);

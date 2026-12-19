@@ -1,10 +1,3 @@
-//! The icon in the system tray, there for as long as the recorder runs: a click opens the
-//! viewer, and a right click offers Open Echo and Exit. It is the recorder's, not the
-//! viewer's, so that a closed viewer is gone and costs nothing while a game is open.
-//!
-//! It has a thread and a hidden window of its own: a menu that is up holds its thread
-//! until it is answered, and the run loop must not wait on that.
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -37,32 +30,28 @@ use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::control;
 
-/// The app's icon: the file the viewer's program carries, so the two never differ.
 const ICON_FILE: &[u8] = include_bytes!("../../viewer/assets/icon.ico");
-/// The format `CreateIconFromResourceEx` is told the picture is in. There is only this one.
+// win32 icon resource format version
 const ICON_FORMAT: u32 = 0x0003_0000;
 
-/// The message Windows sends our window when something is done to the icon.
+// tray callback message
 const FROM_ICON: u32 = WM_APP + 1;
-/// The recorder has one icon.
 const ICON_ID: u32 = 1;
 
-/// The menu, top to bottom. An item's number is its place here, counted from 1: the menu
-/// answers 0 when it is closed without a choice.
+// 1-based menu item ids, 0 means dismissed
 const MENU: [(Choice, PCWSTR); 2] = [(Choice::Open, w!("Open Echo")), (Choice::Exit, w!("Exit"))];
 
-/// The stop event, which Exit sets.
 static STOP: AtomicIsize = AtomicIsize::new(0);
-/// The icon's picture, kept to put the icon back when Explorer starts again.
+// hicon kept for re-adding after explorer restart
 static ICON: AtomicIsize = AtomicIsize::new(0);
-/// The message Explorer sends every window when it has started again.
+// registered message sent on explorer restart
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-/// How many times in a row Explorer has refused the icon.
+// consecutive add refusals from explorer
 static REFUSED: AtomicU32 = AtomicU32::new(0);
-/// Whether the icon has been taken away for good, and is not to be put up again.
+// prevents re-adding after hide or close
 static GONE: AtomicBool = AtomicBool::new(false);
 
-/// The timer for putting a refused icon up again.
+// retry timer id
 const AGAIN: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,24 +60,19 @@ enum Choice {
     Exit,
 }
 
-/// What was done to the icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
-    /// A click, or Enter with the keyboard on it.
     Open,
-    /// A right click, or the menu key.
     Menu,
 }
 
-/// The icon, for as long as this is held.
 pub struct Tray {
     window: isize,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Tray {
-    /// Puts the icon up. `stop` is the event Exit sets. `None`, with the reason printed,
-    /// if it could not be made: the recorder runs the same without it.
+    // returns none if tray creation fails so recorder can run headless
     pub fn show(stop: HANDLE) -> Option<Self> {
         STOP.store(stop.0 as isize, Ordering::Release);
         GONE.store(false, Ordering::Release);
@@ -112,9 +96,7 @@ impl Tray {
 }
 
 impl Tray {
-    /// Takes the icon away now, from any thread, while its window and thread stay until
-    /// this is dropped: that thread may be holding Windows back from ending the process
-    /// (`WM_ENDSESSION`) until the recorder has finished.
+    // removes icon immediately while keeping window alive during shutdown
     pub fn hide(&self) {
         GONE.store(true, Ordering::Release);
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(HWND(self.window as _))) };
@@ -122,8 +104,7 @@ impl Tray {
 }
 
 impl Drop for Tray {
-    /// Takes the icon away. Windows leaves the icon of a program that has ended where it
-    /// was until the mouse next passes over it.
+    // explicitly delete icon so windows does not leave ghost tray icon
     fn drop(&mut self) {
         unsafe {
             let _ = PostMessageW(Some(HWND(self.window as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -155,12 +136,9 @@ fn run(made: &Sender<Result<isize>>) {
     }
 }
 
-/// Makes the hidden window the icon talks to, and puts the icon up.
 fn create() -> Result<HWND> {
     unsafe {
-        // The rest of the recorder says nothing to Windows about display scaling. This
-        // thread alone asks for real pixels, so the icon and the menu are sharp on a
-        // scaled display.
+        // per-monitor dpi awareness on tray thread only for sharp icon and menu
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
         let class = w!("EchoRecorderTray");
@@ -181,10 +159,7 @@ fn create() -> Result<HWND> {
             CreateIconFromResourceEx(picture, true, ICON_FORMAT, size, size, LR_DEFAULTCOLOR)?;
         ICON.store(icon.0 as isize, Ordering::Release);
 
-        // Never shown, and in neither the taskbar nor Alt+Tab. It is an ordinary window,
-        // not a message-only one like the hotkey's: a menu needs its window put in front
-        // to close when the user clicks elsewhere, and only an ordinary window hears
-        // Explorer start again.
+        // hidden top-level tool window, not message-only, so menu dismisses and taskbar restart arrives
         let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
@@ -213,8 +188,7 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// How long after Explorer has refused the icon this many times in a row it is asked
-/// again: often at first, then now and then, and after about five minutes no more.
+// retry backoff for ~5 min before giving up
 fn again_after(refused: u32) -> Option<Duration> {
     match refused {
         0..=30 => Some(Duration::from_secs(1)),
@@ -223,9 +197,7 @@ fn again_after(refused: u32) -> Option<Duration> {
     }
 }
 
-/// Puts the icon up. Explorer refuses while it is not running, and says when it is. It can
-/// refuse while it is running too, too busy to answer in time, and says nothing later: the
-/// icon is put up again on a timer until it is taken.
+// retry on timer when explorer is busy or restarting
 fn add(window: HWND) {
     if GONE.load(Ordering::Acquire) {
         return;
@@ -245,8 +217,7 @@ fn add(window: HWND) {
         ..icon_data(window)
     };
     unsafe {
-        // An icon whose adding was not answered in time may be there all the same: adding
-        // it again is then refused, and changing it is not.
+        // fallback to modify if timed-out add actually succeeded
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool()
             || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
         {
@@ -286,7 +257,7 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == AGAIN => {
-            // A timer goes on until it is ended: `add` sets it again if it is refused.
+            // one-shot retry timer, add reschedules if still refused
             unsafe {
                 let _ = KillTimer(Some(window), AGAIN);
             }
@@ -296,7 +267,7 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => {
             GONE.store(true, Ordering::Release);
             unsafe {
-                // A menu that is up goes with the icon.
+                // dismiss open popup menu
                 let _ = EndMenu();
                 let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
                 let _ = DestroyWindow(window);
@@ -307,15 +278,13 @@ unsafe extern "system" fn window_proc(
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        // Windows is signing out or shutting down, and ends the process once this returns:
-        // a session's file is finished first. A recorder that loads Windows' window code
-        // is told this way, not through its console.
+        // finish active session before windows terminates process on logoff/shutdown
         WM_ENDSESSION if wparam.0 != 0 => {
             crate::end_for_windows();
             LRESULT(0)
         }
         _ => {
-            // Explorer has started again and has forgotten every icon.
+            // re-add icon after explorer restart
             if message != WM_NULL && message == TASKBAR_CREATED.load(Ordering::Acquire) {
                 REFUSED.store(0, Ordering::Release);
                 add(window);
@@ -325,7 +294,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// What a message from the icon asks for. The low half of `lparam` says what was done.
+// event code in low 16 bits of lparam
 fn asked(lparam: isize) -> Option<Asked> {
     const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;
     match lparam as u32 & 0xFFFF {
@@ -335,21 +304,17 @@ fn asked(lparam: isize) -> Option<Asked> {
     }
 }
 
-/// Where on the screen the icon was clicked, from the message's `wparam`: across in the
-/// low half and down in the next, each of which is negative on a display left of or above
-/// the primary one.
+// signed 16-bit screen coords packed in wparam for multi-monitor negative offsets
 fn anchor(wparam: usize) -> (i32, i32) {
     let half = |half: usize| i32::from(half as u16 as i16);
     (half(wparam), half(wparam >> 16))
 }
 
-/// The choice behind what the menu answered: an item's number, or 0 for none.
 fn chosen(answer: i32) -> Option<Choice> {
     let item = usize::try_from(answer).ok()?.checked_sub(1)?;
     MENU.get(item).map(|(choice, _)| *choice)
 }
 
-/// Shows the menu at a place on the screen and does what is chosen from it.
 fn menu(window: HWND, (x, y): (i32, i32)) {
     let answer = unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -358,7 +323,7 @@ fn menu(window: HWND, (x, y): (i32, i32)) {
         for (item, (_, words)) in MENU.iter().enumerate() {
             let _ = AppendMenuW(menu, MF_STRING, item + 1, *words);
         }
-        // A menu whose window is not in front stays up when the user clicks elsewhere.
+        // required so clicking outside dismisses popup menu
         let _ = SetForegroundWindow(window);
         let answer = TrackPopupMenu(
             menu,
@@ -369,7 +334,7 @@ fn menu(window: HWND, (x, y): (i32, i32)) {
             window,
             None,
         );
-        // Without a message after it, the next menu closes as soon as it opens.
+        // required win32 workaround after trackpopupmenu
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         answer.0
@@ -381,10 +346,8 @@ fn menu(window: HWND, (x, y): (i32, i32)) {
     }
 }
 
-/// Brings the viewer to the front if it is open, and opens it if it is not.
 fn open_viewer() {
-    // The click on the icon lets this process put a window in front. This hands that on
-    // to the viewer, whether open already or about to be.
+    // transfer foreground permission to viewer process
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
@@ -403,7 +366,6 @@ fn open_viewer() {
     }
 }
 
-/// Closes the viewer if it is open, and stops the recorder as `echo-recorder stop` does.
 fn exit() {
     let _ = control::signal(VIEWER_CLOSE);
     unsafe {
@@ -411,30 +373,27 @@ fn exit() {
     }
 }
 
-/// The viewer to open from the recorder at `recorder`: the one beside it, or the one in
-/// the `debug` folder next to the recorder's own, whichever was built last.
 fn viewer_program(recorder: &Path) -> PathBuf {
     newer_build(recorder, VIEWER_EXE, "debug")
 }
 
-/// The picture in an `.ico` file nearest `size` pixels across: the smallest that is at
-/// least that, else the largest there is. `None` for bytes that are not such a file.
+// smallest ico entry >= size, else largest
 fn picture(ico: &[u8], size: u32) -> Option<&[u8]> {
     let word = |at: usize| Some(u16::from_le_bytes(ico.get(at..at + 2)?.try_into().ok()?));
     let long = |at: usize| {
         let long = u32::from_le_bytes(ico.get(at..at + 4)?.try_into().ok()?);
         usize::try_from(long).ok()
     };
-    // Two words open the file: nothing, then 1 for icons. The third counts the pictures.
+    // ico header: reserved=0, type=1, count
     if word(0)? != 0 || word(2)? != 1 {
         return None;
     }
     let mut best: Option<(u32, &[u8])> = None;
     for entry in 0..usize::from(word(4)?) {
-        // An entry is 16 bytes: the width first, the picture's length at 8, its place at 12.
+        // 16-byte directory entry: width@0, size@8, offset@12
         let at = 6 + 16 * entry;
         let width = match *ico.get(at)? {
-            // A width too large for its byte is written as none: 256.
+            // 0 encodes 256 px
             0 => 256,
             width => u32::from(width),
         };
@@ -460,8 +419,6 @@ mod tests {
 
     use super::*;
 
-    /// The icon itself, with nothing clicked: Windows says where it is while it is up,
-    /// and that it is not there once it has been taken away.
     #[test]
     #[ignore = "puts an icon in the system tray for a moment"]
     fn the_icon_goes_up_and_comes_down() {
@@ -484,13 +441,11 @@ mod tests {
         assert!(unsafe { Shell_NotifyIconGetRect(&icon) }.is_err());
     }
 
-    /// An `.ico` file of pictures this wide, each picture being its own width in bytes of
-    /// its place in the list.
     fn ico(widths: &[u32]) -> Vec<u8> {
         let mut file = vec![0, 0, 1, 0, widths.len() as u8, 0];
         let mut place = 6 + 16 * widths.len();
         for width in widths {
-            // 256 does not fit the byte and is written as 0.
+            // 0 encodes 256 px
             file.extend([*width as u8, *width as u8, 0, 0, 1, 0, 32, 0]);
             file.extend(width.to_le_bytes());
             file.extend((place as u32).to_le_bytes());
@@ -510,7 +465,6 @@ mod tests {
         assert_eq!(taken(20), Some((24, 3)));
         assert_eq!(taken(24), Some((24, 3)));
         assert_eq!(taken(33), Some((256, 1)));
-        // Nothing is big enough: the largest.
         assert_eq!(taken(512), Some((256, 1)));
     }
 
@@ -518,9 +472,7 @@ mod tests {
     fn bytes_that_are_no_icon_file_give_no_picture() {
         assert_eq!(picture(&[], 16), None);
         assert_eq!(picture(b"not an icon file at all", 16), None);
-        // No pictures.
         assert_eq!(picture(&ico(&[]), 16), None);
-        // A picture said to lie past the end of the file.
         let mut cut = ico(&[16]);
         cut.truncate(cut.len() - 1);
         assert_eq!(picture(&cut, 16), None);
@@ -550,13 +502,11 @@ mod tests {
         let mut waited = Duration::ZERO;
         let mut refused = 1;
         while let Some(again) = again_after(refused) {
-            // Seen soon after Explorer has time for it.
             assert!(refused > 30 || again <= Duration::from_secs(1));
             waited += again;
             refused += 1;
         }
         assert_eq!(waited, Duration::from_secs(300));
-        // Given up on, it stays given up on.
         assert_eq!(again_after(refused + 1), None);
         assert_eq!(again_after(u32::MAX), None);
     }
@@ -567,14 +517,12 @@ mod tests {
         assert_eq!(asked(message(NIN_SELECT)), Some(Asked::Open));
         assert_eq!(asked(message(NIN_SELECT | NINF_KEY)), Some(Asked::Open));
         assert_eq!(asked(message(WM_CONTEXTMENU)), Some(Asked::Menu));
-        // The mouse passing over the icon.
         assert_eq!(asked(message(0x0200)), None);
     }
 
     #[test]
     fn the_menu_is_placed_where_the_icon_was_clicked() {
         assert_eq!(anchor(0x0438_0780), (1920, 1080));
-        // On a display to the left of and above the primary one.
         assert_eq!(anchor(0xFFF6_F880), (-1920, -10));
     }
 
@@ -596,12 +544,9 @@ mod tests {
         std::fs::create_dir_all(&debug).unwrap();
         let recorder = release.join("echo-recorder.exe");
 
-        // No viewer anywhere: the one that would be beside the recorder.
         assert_eq!(viewer_program(&recorder), release.join("echo-viewer.exe"));
-        // The ordinary build is the only viewer there is.
         std::fs::write(debug.join("echo-viewer.exe"), b"").unwrap();
         assert_eq!(viewer_program(&recorder), debug.join("echo-viewer.exe"));
-        // A recorder run from the ordinary build opens the viewer beside it.
         assert_eq!(
             viewer_program(&debug.join("echo-recorder.exe")),
             debug.join("echo-viewer.exe")

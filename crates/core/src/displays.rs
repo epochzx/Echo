@@ -1,8 +1,3 @@
-//! The displays connected to this PC, as Windows numbers them.
-//!
-//! The recorder records one of them and the settings offer the choice, so both read the
-//! same list.
-
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
@@ -16,27 +11,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-/// `MONITORINFOF_PRIMARY`: the display the taskbar and new windows go to.
+// monitorinfof_primary
 const PRIMARY: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Display {
-    /// The number in its device name, 1 for `\\.\DISPLAY1`: what the `monitor` setting holds.
+    // device name index, stored in monitor setting
     pub number: u32,
-    /// The number Windows' own display settings show for it, which is not always the same.
+    // windows settings display number
     pub shown: u32,
-    /// What the monitor calls itself ("LG ULTRAGEAR"), or nothing where it does not say.
+    // friendly monitor name, empty if unknown
     pub name: String,
     pub primary: bool,
-    /// Windows' handle to it, as a number.
+    // hmonitor raw value
     pub handle: isize,
     pub width: u32,
     pub height: u32,
 }
 
 impl Display {
-    /// As the settings name it, and as Windows does: "Display 1: LG ULTRAGEAR", "Display 2"
-    /// for a monitor that gives no name, with "(Primary)" after the primary one.
     pub fn label(&self) -> String {
         let mut label = format!("Display {}", self.shown);
         if !self.name.is_empty() {
@@ -50,18 +43,14 @@ impl Display {
     }
 }
 
-/// A monitor as Windows' display configuration knows it.
 struct Monitor {
-    /// The number in the device name of the display it is plugged into.
     device: u32,
-    /// Where Windows' display settings put it: the adapter, then the output on it.
+    // adapter luid and target id sort key matching windows settings
     order: (i32, u32, u32),
     name: String,
 }
 
-/// Gives each display its monitor's name and the number Windows' display settings show:
-/// monitors are counted in the order of the outputs they are plugged into. A display with
-/// no monitor known for it is counted after the rest.
+// assigns friendly names and windows settings numbering by output order
 fn number_as_windows_does(displays: &mut [Display], mut monitors: Vec<Monitor>) {
     monitors.sort_by_key(|monitor| monitor.order);
     let mut next = 1;
@@ -82,7 +71,7 @@ fn number_as_windows_does(displays: &mut [Display], mut monitors: Vec<Monitor>) 
     }
 }
 
-/// The text in a fixed run of UTF-16 that ends at its first zero.
+// null-terminated utf-16 slice to string
 fn text(letters: &[u16]) -> String {
     let end = letters
         .iter()
@@ -91,7 +80,6 @@ fn text(letters: &[u16]) -> String {
     String::from_utf16_lossy(&letters[..end])
 }
 
-/// Every monitor in use, from Windows' display configuration.
 fn monitors() -> Vec<Monitor> {
     let (mut paths, mut modes) = (0u32, 0u32);
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
@@ -118,7 +106,6 @@ fn monitors() -> Vec<Monitor> {
 
     let mut found = Vec::new();
     for path in &path_list {
-        // The display's device name, which carries its number.
         let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -128,7 +115,6 @@ fn monitors() -> Vec<Monitor> {
             },
             ..Default::default()
         };
-        // The monitor plugged into it, which carries its name.
         let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -158,18 +144,15 @@ fn monitors() -> Vec<Monitor> {
     found
 }
 
-/// What Windows calls the stand-in it has for a display while there is none.
+// windows headless placeholder display
 const NO_DISPLAY: &str = "WinDisc";
 
-/// Every connected display, in the order Windows' display settings number them.
 pub fn connected() -> Vec<Display> {
     let mut list = unnamed();
     number_as_windows_does(&mut list, monitors());
     list
 }
 
-/// Every connected display as Windows lists them, without the names and numbers its
-/// settings show.
 fn unnamed() -> Vec<Display> {
     unsafe extern "system" fn found(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<Display>) };
@@ -197,8 +180,6 @@ fn unnamed() -> Vec<Display> {
     list
 }
 
-/// A display as it is now. One that is switched off and on again, or changes resolution,
-/// is another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shown {
     pub handle: isize,
@@ -206,8 +187,7 @@ pub struct Shown {
     pub height: u32,
 }
 
-/// The display the `[capture] monitor` setting means now, or nothing while no display is
-/// connected, as when every monitor is switched off. Cheap enough to ask every second.
+// skips display config query for cheap polling
 pub fn current(monitor: u32) -> Option<Shown> {
     chosen(&unnamed(), monitor).map(|display| Shown {
         handle: display.handle,
@@ -216,8 +196,7 @@ pub fn current(monitor: u32) -> Option<Shown> {
     })
 }
 
-/// The display the `[capture] monitor` setting means: the one with that number, or the
-/// primary one for 0 and for a number that is not connected.
+// falls back to primary for 0 or disconnected monitor
 pub fn chosen(displays: &[Display], monitor: u32) -> Option<&Display> {
     displays
         .iter()
@@ -226,13 +205,9 @@ pub fn chosen(displays: &[Display], monitor: u32) -> Option<&Display> {
         .or_else(|| displays.first())
 }
 
-/// How many lines the primary display shows, or nothing where Windows will not say.
-///
-/// Its mode's own count, which is the same whatever the process has told Windows about
-/// scaling: a [`Display`]'s `height` is in the caller's units, and the recorder and the
-/// viewer do not share those.
+// physical vertical pixels of primary display, independent of process dpi awareness
 pub fn primary_lines() -> Option<u32> {
-    // The primary display is the one the desktop's origin is on.
+    // origin belongs to primary display
     let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let mut about = MONITORINFOEXW::default();
     about.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -253,7 +228,7 @@ pub fn primary_lines() -> Option<u32> {
     (read.as_bool() && mode.dmPelsHeight > 0).then_some(mode.dmPelsHeight)
 }
 
-/// The number at the end of a display's device name: 2 for `\\.\DISPLAY2`.
+// trailing digits from gdi device name
 fn number_in(device: &str) -> Option<u32> {
     let digits = device.trim_end_matches(|letter: char| !letter.is_ascii_digit());
     let start = digits
@@ -305,7 +280,6 @@ mod tests {
             order: (0, 7, output),
             name: name.to_owned(),
         };
-        // The primary display is the second output.
         let mut displays = vec![unnumbered(1), unnumbered(2), unnumbered(3)];
         number_as_windows_does(
             &mut displays,
@@ -323,12 +297,10 @@ mod tests {
                 "Display 3"
             ]
         );
-        // The setting still goes by the device's number.
         assert_eq!(displays[0].number, 2);
         assert!(displays[1].primary);
     }
 
-    /// Prints what the settings would offer: `cargo test -p echo-core displays -- --nocapture`.
     #[test]
     fn this_pcs_displays_have_labels() {
         for display in connected() {

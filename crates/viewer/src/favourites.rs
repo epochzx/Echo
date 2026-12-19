@@ -1,9 +1,3 @@
-//! The clips marked as favourites: a list the viewer keeps beside the settings file, one
-//! clip a line, by its path inside the clip folder. Nothing is written into a clip, so a
-//! clip can be marked while the player holds it open or ffmpeg reads it, and an edit
-//! saved under the clip's own name (Save, a crop's Save, Replace, Restore original)
-//! stays a favourite. A clip renamed or moved outside Echo is no longer one.
-
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -16,12 +10,10 @@ use std::time::{Duration, Instant};
 use echo_core::config::Config;
 use gpui::{App, AppContext};
 
-/// The favourites, each as `key` gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Favourites(HashSet<String>);
 
 impl Favourites {
-    /// What a file's text says: a clip a line, blank lines passed over.
     fn parse(text: &str) -> Self {
         Self(
             text.lines()
@@ -32,7 +24,6 @@ impl Favourites {
         )
     }
 
-    /// The text of the file, the clips in order so that it reads the same each time.
     fn written(&self) -> String {
         let mut lines: Vec<&str> = self.0.iter().map(String::as_str).collect();
         lines.sort_unstable();
@@ -43,7 +34,6 @@ impl Favourites {
         self.0.contains(&key(root, clip))
     }
 
-    /// Marks the clip a favourite, or takes the mark away. Whether that changed anything.
     fn set(&mut self, root: &Path, clip: &Path, on: bool) -> bool {
         let key = key(root, clip);
         if on {
@@ -54,9 +44,7 @@ impl Favourites {
     }
 }
 
-/// How a clip is named in the list: its path inside the clip folder, so the list still
-/// holds when the whole folder is moved, or the whole path for a clip outside it. Without
-/// regard to case, as Windows names files.
+// relative path inside clip root for portability, lowercase backslashes
 fn key(root: &Path, clip: &Path) -> String {
     clip.strip_prefix(root)
         .unwrap_or(clip)
@@ -65,37 +53,31 @@ fn key(root: &Path, clip: &Path) -> String {
         .to_lowercase()
 }
 
-/// The favourites as far as they are known.
 enum Known {
-    /// Not asked for yet.
     Unread,
-    /// The file was there and could not be read, when it was last tried, and why.
     Unreadable(Instant, String),
     Read(Favourites),
 }
 
-/// How long after a failed read the file is tried again.
+// retry delay after read error
 const READ_AGAIN: Duration = Duration::from_secs(1);
 
 thread_local! {
-    /// Only the window's thread asks.
     static NOW: RefCell<Known> = const { RefCell::new(Known::Unread) };
 }
 
-/// The order the list was changed in, so that a write overtaken by a later one is dropped.
+// monotonic counter to drop stale out-of-order writes
 static CHANGES: AtomicU64 = AtomicU64::new(0);
-/// The last change written, held while one is.
+// last flushed change counter
 static WRITTEN: Mutex<u64> = Mutex::new(0);
 
-/// The file the favourites are kept in, beside the settings file. Not in it: the recorder
-/// has no use for this, and reads that file strictly.
+// kept outside config.toml so strict recorder parser ignores it
 fn file() -> PathBuf {
     Config::folder().join("favourites.txt")
 }
 
 impl Known {
-    /// The favourites, read from `file` if they have not been. Why not, if they cannot be:
-    /// they are not none then, and nothing is to be written over the file.
+    // return error on unreadable file so callers never overwrite it
     fn favourites(&mut self, file: &Path) -> Result<&mut Favourites, String> {
         let due = match self {
             Self::Unread => true,
@@ -119,7 +101,6 @@ impl Known {
     }
 }
 
-/// Whether the clip at `clip`, in the library whose clip folder is `root`, is a favourite.
 pub fn is(root: &Path, clip: &Path) -> bool {
     NOW.with_borrow_mut(|now| {
         now.favourites(&file())
@@ -127,8 +108,7 @@ pub fn is(root: &Path, clip: &Path) -> bool {
     })
 }
 
-/// Marks the clip a favourite, or takes the mark away, and writes the list down off the
-/// window's thread. Why not, if the list there is cannot be read: it is left as it is.
+// persists asynchronously off ui thread, fails if file unreadable
 pub fn set(root: &Path, clip: &Path, on: bool, cx: &App) -> Result<(), String> {
     let changed = NOW.with_borrow_mut(|now| {
         now.favourites(&file())
@@ -152,8 +132,6 @@ pub fn set(root: &Path, clip: &Path, on: bool, cx: &App) -> Result<(), String> {
     Ok(())
 }
 
-/// What `file` says the favourites are: none if it is not there. A line that is not text
-/// names no clip, and takes none of the others with it.
 fn read(file: &Path) -> io::Result<Favourites> {
     match fs::read(file) {
         Ok(text) => Ok(Favourites::parse(&String::from_utf8_lossy(&text))),
@@ -162,8 +140,7 @@ fn read(file: &Path) -> io::Result<Favourites> {
     }
 }
 
-/// Writes the list's `text` into `file`, making its folder if need be. Written beside it
-/// first, so a write cut short leaves the list as it was.
+// atomic write via partial file
 fn keep(text: &str, file: &Path) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
@@ -184,7 +161,6 @@ mod tests {
             key(root, Path::new(r"D:\Echo\Clips\Wardogs\Echo 1.mp4")),
             r"clips\wardogs\echo 1.mp4"
         );
-        // Outside it, by its whole path.
         assert_eq!(
             key(root, Path::new(r"E:\Elsewhere\Echo 1.mp4")),
             r"e:\elsewhere\echo 1.mp4"
@@ -200,7 +176,6 @@ mod tests {
         assert!(favourites.set(root, clip, true));
         assert!(!favourites.set(root, clip, true));
         assert!(favourites.has(root, clip));
-        // The same clip in a clip folder moved elsewhere, and written in another case.
         assert!(favourites.has(
             Path::new(r"F:\Moved"),
             Path::new(r"F:\Moved\CLIPS\Wardogs\echo 1.MP4")
@@ -228,13 +203,10 @@ mod tests {
 
     #[test]
     fn favourites_kept_in_a_file_are_read_from_it() {
-        // A folder of this run's own: two runs of the tests at once would otherwise
-        // write and delete each other's file.
         let folder =
             std::env::temp_dir().join(format!("echo-favourites-test-{}", std::process::id()));
         let file = folder.join("favourites.txt");
         let _ = fs::remove_dir_all(&folder);
-        // No file yet: no favourites.
         assert_eq!(read(&file).unwrap(), Favourites::default());
         let root = Path::new(r"D:\Echo");
         let mut favourites = Favourites::default();
@@ -255,7 +227,6 @@ mod tests {
         kept.set(root, clip, true);
         keep(&kept.written(), &file).unwrap();
 
-        // Held by another program, shared with none.
         let held = fs::File::options()
             .read(true)
             .share_mode(0)
@@ -264,7 +235,6 @@ mod tests {
         let mut known = Known::Unread;
         assert!(known.favourites(&file).is_err());
         drop(held);
-        // Not tried again at every ask, but read once it is.
         assert!(known.favourites(&file).is_err());
         let Known::Unreadable(tried, _) = &mut known else {
             panic!("the list was read");

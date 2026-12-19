@@ -1,6 +1,3 @@
-//! Turns a captured BGRA frame into the NV12 the encoder takes, on the GPU, through the
-//! Direct3D video processor.
-
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV,
@@ -25,9 +22,7 @@ use windows::core::{Interface, Result};
 
 use crate::gpu::Gpu;
 
-/// A hardware mouse cursor to blend over the picture during conversion (used by Desktop
-/// Duplication, where Windows keeps hardware cursors off the desktop image). It is placed
-/// on the picture as it stands upright, whichever way the display is turned.
+// hardware cursor blended during conversion, in upright coordinates
 #[derive(Clone)]
 pub struct CursorOverlay {
     pub texture: ID3D11Texture2D,
@@ -37,9 +32,7 @@ pub struct CursorOverlay {
     pub y: i32,
 }
 
-/// How far a captured picture is turned, clockwise, to stand upright: Desktop Duplication
-/// hands over the picture of a display turned on its side as the display's own panel holds
-/// it, not as it is seen.
+// clockwise rotation needed to stand panel upright
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Turn {
     #[default]
@@ -50,7 +43,6 @@ pub enum Turn {
 }
 
 impl Turn {
-    /// The size a picture of `size` has once turned.
     pub fn stood(self, size: (u32, u32)) -> (u32, u32) {
         match self {
             Self::None | Self::Half => size,
@@ -68,9 +60,7 @@ impl Turn {
     }
 }
 
-/// A cursor's picture, `pixels` of BGRA with alpha, as a texture the video processor
-/// takes. ⚠️ The processor takes no texture made to be read by shaders alone, nor one that
-/// cannot be written (`CreateVideoProcessorInputView`): it is made as a captured frame is.
+// video processor input views require render target bind flag
 pub fn cursor_texture(
     device: &ID3D11Device,
     width: u32,
@@ -102,14 +92,12 @@ pub fn cursor_texture(
     Ok(texture.expect("CreateTexture2D succeeded without a texture"))
 }
 
-/// Full-range RGB in.
+// full-range rgb
 const RGB_FULL: u32 = 0;
-/// BT.709 matrix (bit 2), studio range 16-235 (bits 4-5 = 1) out. The encoder's media type
-/// says the same, so players decode what was written.
+// bt.709 matrix (bit 2) and studio range 16-235 (bit 4)
 const YUV_709_STUDIO: u32 = (1 << 2) | (1 << 4);
 
-/// How many views to remember before starting over. The capture pool and the encoder's
-/// sample pool both recycle a handful of textures.
+// cached input/output views before reset
 const VIEW_CACHE: usize = 64;
 
 pub struct Converter {
@@ -117,28 +105,24 @@ pub struct Converter {
     context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    /// The captured picture's size once it stands upright, which a cursor is placed on.
+    // upright source size for cursor placement
     from: (u32, u32),
     to: (u32, u32),
     supports_overlay: bool,
-    /// Whether the card's video processor turns a picture as it converts it.
+    // video processor supports rotation
     turns: bool,
-    /// Whether a cursor the processor would not take has been said, so it is said once.
+    // log cursor rejection once
     cursor_refused: bool,
     inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
 }
 
 impl Converter {
-    /// Whether the card's video processor can turn a picture of `size` as it converts it
-    /// (`Converter::turn`), asked before the encoder is given the picture's size.
     pub fn can_turn(gpu: &Gpu, size: (u32, u32)) -> bool {
         Self::new(gpu, size, size, 60).is_ok_and(|converter| converter.turns)
     }
 
-    /// Has the picture turned as it is converted, so that a display on its side is recorded
-    /// upright: `to` is then the size of the picture turned. Nothing is turned where the
-    /// card's video processor cannot (`can_turn`).
+    // rotates stream during conversion, updates upright source size
     pub fn turn(&mut self, turn: Turn) {
         if turn == Turn::None || !self.turns {
             return;
@@ -150,8 +134,7 @@ impl Converter {
         self.from = turn.stood(self.from);
     }
 
-    /// `from` is the size of the captured picture and `to` the size the encoder takes. Where
-    /// they differ the video processor scales as it converts, in the same pass.
+    // scales from captured size to encoder size in one pass
     pub fn new(gpu: &Gpu, from: (u32, u32), to: (u32, u32), fps: u32) -> Result<Self> {
         unsafe {
             let device: ID3D11VideoDevice = gpu.device.cast()?;
@@ -178,7 +161,7 @@ impl Converter {
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
-            // Driver "enhancements" (denoise, sharpening) would change the picture.
+            // disable driver auto processing
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamColorSpace(
                 &processor,
@@ -197,7 +180,6 @@ impl Converter {
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
             let known = enumerator.GetVideoProcessorCaps(&mut caps).is_ok();
             let can = |feature: i32| known && caps.FeatureCaps & feature as u32 != 0;
-            // Two streams in one pass, each with settings of its own.
             let supports_overlay = caps.MaxInputStreams >= 2
                 && caps.MaxStreamStates >= 2
                 && can(D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM.0);
@@ -373,9 +355,7 @@ impl Converter {
     }
 }
 
-/// The clipped source rectangle (in cursor texture pixels) and scaled destination rectangle
-/// (in output frame pixels) for a cursor of `(width, height)` at `(x, y)` on a screen of
-/// size `from` scaled to `to`. `None` when the cursor lies entirely off-screen.
+// clipped cursor source rect and scaled output rect, none if off-screen
 fn cursor_rects(
     from: (u32, u32),
     to: (u32, u32),
@@ -421,7 +401,6 @@ mod tests {
 
     use super::*;
 
-    /// A texture as the encoder's pool gives them, or one of it to be read back.
     fn nv12(gpu: &Gpu, (width, height): (u32, u32), read: bool) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -459,7 +438,6 @@ mod tests {
         texture.unwrap()
     }
 
-    /// A captured frame, as capture gives them, of these BGRA pixels.
     fn frame(gpu: &Gpu, (width, height): (u32, u32), pixels: &[u8]) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -490,7 +468,7 @@ mod tests {
         texture.unwrap()
     }
 
-    /// How bright each pixel of a converted picture is, row by row.
+    // luma plane rows
     fn brightness(gpu: &Gpu, converted: &ID3D11Texture2D, size: (u32, u32)) -> Vec<Vec<u8>> {
         let read = nv12(gpu, size, true);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -513,7 +491,6 @@ mod tests {
         }
     }
 
-    /// `width` by `height` pixels, each what `pixel` gives for its place.
     fn pixels(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
         (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
@@ -525,8 +502,6 @@ mod tests {
     const BLACK: [u8; 4] = [0, 0, 0, 255];
     const CLEAR: [u8; 4] = [0; 4];
 
-    /// A cursor is in the converted picture where it is, its clear part letting the
-    /// picture through.
     #[test]
     #[ignore = "converts a made-up picture on the graphics card"]
     fn a_cursor_is_blended_over_the_picture() {
@@ -535,7 +510,6 @@ mod tests {
         let mut converter = Converter::new(&gpu, size, size, 60).unwrap();
         println!("two streams with alpha: {}", converter.supports_overlay);
         let picture = frame(&gpu, size, &pixels(64, 64, |_, _| BLACK));
-        // Its left half white, its right half clear.
         let shape = pixels(16, 16, |x, _| if x < 8 { WHITE } else { CLEAR });
         let cursor = CursorOverlay {
             texture: cursor_texture(&gpu.device, 16, 16, &shape).unwrap(),
@@ -556,13 +530,10 @@ mod tests {
         assert!(bright[12][11] > 200, "no cursor in the picture");
         assert!(bright[12][20] < 40, "the cursor's clear part is not clear");
         assert!(bright[40][40] < 40);
-        // Without one the picture is as it was.
         converter.convert(&picture, None, &target).unwrap();
         assert!(brightness(&gpu, &target, size)[12][11] < 40);
     }
 
-    /// The panel of a display turned to portrait holds the picture on its side, and a
-    /// quarter turn clockwise stands it up: what was on the panel's left is at the top.
     #[test]
     #[ignore = "converts a made-up picture on the graphics card"]
     fn a_picture_on_its_side_is_stood_up() {
@@ -583,7 +554,6 @@ mod tests {
         println!("top {}, bottom {}", bright[10][16], bright[54][16]);
         assert!(bright[10][16] > 200);
         assert!(bright[54][16] < 40);
-        // A cursor is placed on the picture as it stands: near its foot here.
         let cursor = CursorOverlay {
             texture: cursor_texture(&gpu.device, 8, 8, &pixels(8, 8, |_, _| WHITE)).unwrap(),
             width: 8,
@@ -607,21 +577,18 @@ mod tests {
 
     #[test]
     fn cursor_is_clipped_to_the_screen_and_scaled_to_the_output() {
-        // Inside a 1440p screen scaled to 720p (half size).
         let (src, dest) = cursor_rects((2560, 1440), (1280, 720), 200, 100, 32, 32).unwrap();
         assert_eq!((src.left, src.top, src.right, src.bottom), (0, 0, 32, 32));
         assert_eq!(
             (dest.left, dest.top, dest.right, dest.bottom),
             (100, 50, 116, 66)
         );
-        // Hanging off the top-left corner.
         let (src, dest) = cursor_rects((1920, 1080), (1920, 1080), -10, -4, 32, 32).unwrap();
         assert_eq!((src.left, src.top, src.right, src.bottom), (10, 4, 32, 32));
         assert_eq!(
             (dest.left, dest.top, dest.right, dest.bottom),
             (0, 0, 22, 28)
         );
-        // Completely off-screen.
         assert_eq!(
             cursor_rects((1920, 1080), (1920, 1080), 1920, 0, 32, 32),
             None

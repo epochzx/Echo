@@ -1,8 +1,3 @@
-//! Fetching a file over the internet, with Windows' own HTTP: one request, its answer whole.
-//!
-//! ⚠️ Only the viewer goes online, with this and with Velopack. This is used for art of a
-//! game and the notes of Echo's releases, and nothing else.
-
 use std::ffi::c_void;
 
 use windows::Win32::Networking::WinHttp::{
@@ -14,22 +9,15 @@ use windows::Win32::Networking::WinHttp::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, w};
 
-/// What a server answered: its status (200 for a file that was there) and the file.
 pub struct Answer {
     pub status: u32,
     pub body: Vec<u8>,
 }
 
-/// How long each step of a request may take, in milliseconds: finding the server,
-/// reaching it, sending, and each wait for more of the answer.
+// winhttp timeouts ms: resolve, connect, send, receive
 const PATIENCE: (i32, i32, i32, i32) = (5_000, 5_000, 10_000, 15_000);
 
-/// Fetches `address`, which must start `https://`, giving up on an answer over `most`
-/// bytes. `key`, where there is one, goes in the request's `Authorization` line and nowhere
-/// else, and a request carrying one follows no redirection: the key is for the server
-/// asked and no other.
-///
-/// The error says which step failed and never holds the key.
+// https get capped at max bytes, bearer key disables redirects and never enters errors
 pub fn get(address: &str, key: Option<&str>, most: usize) -> Result<Answer, String> {
     let (host, path) = parts(address).ok_or_else(|| format!("not an https address: {address}"))?;
     let failed = |step: &str| format!("{step} {host}: {}", Error::from_thread().message());
@@ -115,8 +103,7 @@ pub fn get(address: &str, key: Option<&str>, most: usize) -> Result<Answer, Stri
     }
 }
 
-/// An `https://` address as the server's name and the path asked of it. `None` for any
-/// other kind of address, and for one naming a port or a login.
+// splits plain https url, rejects custom ports or userinfo
 fn parts(address: &str) -> Option<(&str, &str)> {
     let rest = address.strip_prefix("https://")?;
     let (host, path) = match rest.find(['/', '?', '#']) {
@@ -130,7 +117,6 @@ fn parts(address: &str) -> Option<(&str, &str)> {
     (plain && path.starts_with('/')).then_some((host, path))
 }
 
-/// One of Windows' HTTP handles, closed when let go.
 struct Handle(*mut c_void);
 
 impl Handle {
@@ -173,10 +159,6 @@ mod tests {
         assert!(get("http://example.com/", None, 1024).is_err());
     }
 
-    /// Fetches an address for real and prints what came back:
-    /// `ECHO_TEST_ADDRESS=<https address> cargo test -p echo-viewer fetches_an_address
-    /// -- --ignored --nocapture`. `ECHO_TEST_MADE_UP_KEY=<letters and digits>` sends that
-    /// as the key, for seeing how a wrong one is answered.
     #[test]
     #[ignore = "goes online: needs ECHO_TEST_ADDRESS"]
     fn fetches_an_address() {

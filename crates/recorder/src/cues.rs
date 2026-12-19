@@ -1,11 +1,3 @@
-//! The sounds the recorder plays to say what it has just done: a clip was taken, a
-//! recording started, a recording ended.
-//!
-//! Each is two brisk tones rising a fourth, made here from sine waves, so there is no
-//! sound file to ship and how loud they are is decided when they are made.
-//! Windows plays them, on its default playback device, from memory this module keeps for
-//! as long as the recorder runs.
-
 use std::f32::consts::TAU;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -14,7 +6,7 @@ use echo_core::config::Sounds;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_MEMORY, SND_NODEFAULT};
 use windows::core::PCWSTR;
 
-/// Samples a second, in every sound made here.
+// sample rate hz
 const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 
@@ -27,58 +19,48 @@ pub enum Cue {
 
 const CUES: [Cue; 3] = [Cue::ClipSaved, Cue::RecordingStarted, Cue::RecordingEnded];
 
-/// What else sounds with a note: a multiple of its pitch, that one's level beside the
-/// note's own, and the seconds in which it falls to about a third of that.
+// overtone: harmonic multiple, relative level, decay seconds
 type With = (f32, f32, f32);
 
-/// One note: when it starts, its pitch, and how it comes and goes.
 #[derive(Debug, Clone, Copy)]
 struct Note {
-    /// Seconds from the start of the sound.
+    // start offset seconds
     at: f32,
-    /// Hertz. It holds its pitch: a short note whose pitch moves is a drip.
+    // hz
     pitch: f32,
-    /// Seconds.
+    // seconds
     length: f32,
-    /// Seconds it takes to reach full level.
+    // attack seconds
     attack: f32,
-    /// How fast it dies away: the seconds in which it falls to about a third of its level.
+    // exponential decay tau seconds
     ring: f32,
-    /// The seconds at its end in which it is taken down to silence, on top of dying
-    /// away. Stopping short of silence clicks.
+    // tail fade seconds to avoid click
     fade: f32,
     with: &'static [With],
-    /// How loud it is beside the other notes of its sound.
+    // relative level
     level: f32,
 }
 
-/// What a sound is made of.
 #[derive(Debug, Clone, Copy)]
 struct Sound {
     notes: &'static [Note],
-    /// How loud its loudest sample is beside what the volume says: under 1, so the middle
-    /// of the volume slider is a moderate level.
+    // peak scale below 1 for moderate mid-slider level
     level: f32,
 }
 
-/// The four notes the sounds are made of, each a fourth above the last: three steps, one
-/// to a sound.
+// pitches spaced by perfect fourths
 const BELOW: f32 = 441.;
 const HOME: f32 = 588.;
 const ABOVE: f32 = 784.;
 const TOP: f32 = ABOVE * ABOVE / HOME;
-/// Seconds into a sound that its second tone starts.
+// second tone offset seconds
 const SECOND: f32 = 0.1;
 
-/// A tone with a clear start that dies away at once: what every sound here is made of.
-/// Held on, a tone this high is hard on the ear, and swelled in it has no edge to it. It
-/// carries its octave and its twelfth as it starts, so it is not the bare tone of a beep.
 const fn pulse(at: f32, pitch: f32, level: f32) -> Note {
     Note {
         at,
         pitch,
         length: 0.24,
-        // A clear start, short of a click.
         attack: 0.008,
         ring: 0.055,
         fade: 0.12,
@@ -87,15 +69,11 @@ const fn pulse(at: f32, pitch: f32, level: f32) -> Note {
     }
 }
 
-/// Two tones a tenth of a second apart, the second a little the softer.
 const fn pair(first: f32, second: f32) -> [Note; 2] {
     [pulse(0., first, 1.), pulse(SECOND, second, 0.85)]
 }
 
 impl Cue {
-    /// Each is two brisk tones rising a fourth, the same figure at three heights, each
-    /// starting on the note the one below it ends on: a recording ending lowest, a clip
-    /// saved in the middle, a recording starting highest.
     fn sound(self) -> Sound {
         const SAVED: &[Note] = &pair(HOME, ABOVE);
         const STARTED: &[Note] = &pair(ABOVE, TOP);
@@ -121,13 +99,12 @@ impl Cue {
 }
 
 impl Sound {
-    /// Seconds from its start to the end of its last note.
     fn lasts(&self) -> f32 {
         let ends = self.notes.iter().map(|note| note.at + note.length);
         ends.fold(0., f32::max)
     }
 
-    /// The sound as samples from -1 to 1, one a sample frame, its loudest at 1.
+    // normalized mono samples in -1..1
     fn samples(&self) -> Vec<f32> {
         let mut samples = vec![0.; (self.lasts() * RATE as f32).ceil() as usize];
         for note in self.notes {
@@ -135,7 +112,6 @@ impl Sound {
             let count = (note.length * RATE as f32) as usize;
             for (index, sample) in samples[first..].iter_mut().take(count).enumerate() {
                 let time = index as f32 / RATE as f32;
-                // How far round the wave the note is.
                 let turns = TAU * note.pitch * time;
                 let shape = swell(time / note.attack) * swell((note.length - time) / note.fade);
                 let wave: f32 = (-time / note.ring).exp() * turns.sin()
@@ -160,8 +136,6 @@ impl Sound {
         samples
     }
 
-    /// The sound as a WAV file in memory, as loud as `volume` percent makes it: its
-    /// loudest sample is at that, taken down by the sound's own level.
     fn wav(&self, volume: u32) -> Vec<u8> {
         let gain = gain(volume) * self.level * f32::from(i16::MAX);
         let samples = self.samples();
@@ -172,7 +146,7 @@ impl Sound {
         wav.extend_from_slice(&(36 + bytes as u32).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt ");
         wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // pcm
         wav.extend_from_slice(&CHANNELS.to_le_bytes());
         wav.extend_from_slice(&RATE.to_le_bytes());
         wav.extend_from_slice(&(RATE * u32::from(block)).to_le_bytes());
@@ -190,32 +164,27 @@ impl Sound {
     }
 }
 
-/// From 0 to 1 as `along` goes from 0 to 1, easing in and out, and 1 from there on.
+// cosine ease from 0 to 1
 fn swell(along: f32) -> f32 {
     let along = along.clamp(0., 1.);
     0.5 - 0.5 * (std::f32::consts::PI * along).cos()
 }
 
-/// How loud `volume` percent is, as a share of the loudest a sample can be. The ear hears
-/// level by ratio, so half way along is a quarter of the level, not half.
+// quadratic volume curve
 fn gain(volume: u32) -> f32 {
     let share = volume.min(100) as f32 / 100.;
     share * share
 }
 
-/// The sounds as they are played now: which are on, and each one's WAV file.
 struct Made {
     sounds: Sounds,
     wavs: [Vec<u8>; CUES.len()],
 }
 
-/// Windows plays a sound from this memory after `play` has returned, so it lives here,
-/// not with whoever asked.
+// kept alive while async playback reads wav buffers
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
-/// Has the sounds follow the settings from now on: which are played, and how loud. Called
-/// when the recorder starts and whenever it reads the settings again. True if they were
-/// there already and are now louder or quieter.
+// true if volume changed from previous settings
 pub fn set(sounds: &Sounds) -> bool {
     let mut made = MADE.lock().unwrap();
     if let Some(made) = made
@@ -225,7 +194,7 @@ pub fn set(sounds: &Sounds) -> bool {
         made.sounds = *sounds;
         return false;
     }
-    // A sound still playing is playing from the memory about to go.
+    // stop playback before freeing wav memory
     hush();
     let before = made.replace(Made {
         sounds: *sounds,
@@ -234,7 +203,7 @@ pub fn set(sounds: &Sounds) -> bool {
     before.is_some()
 }
 
-/// Plays one of the sounds that are on, for hearing how loud they are now.
+// play first enabled cue to preview volume
 pub fn sample() {
     let on = MADE
         .lock()
@@ -246,31 +215,23 @@ pub fn sample() {
     }
 }
 
-/// Plays a sound, if the settings have it on, and returns at once. A sound still playing
-/// gives way to it. From any thread.
 pub fn play(cue: Cue) {
     play_if(cue, |sounds| cue.wanted(sounds));
 }
 
-/// Plays the recording started sound for a session's file that started by itself, which
-/// the settings switch apart from one the record key starts.
+// uses auto recording cue setting
 pub fn play_started_alone() {
     play_if(Cue::RecordingStarted, started_alone_wanted);
 }
 
-/// Whether the settings have the sound for a file that started by itself on.
 fn started_alone_wanted(sounds: &Sounds) -> bool {
     sounds.volume > 0 && sounds.auto_recording_started
 }
 
-/// How long after the recording started sound has been asked for a session's file waits
-/// past the sound's own length, so that none of the sound is in the file. Windows takes
-/// a moment to start playing a sound, and this leaves room for that.
+// extra delay after cue length for windows audio startup latency
 const CLEAR: Duration = Duration::from_millis(300);
 
-/// How long from now a session's file holds off starting so that its recording started
-/// sound, played now, is over before it: None where that sound is off, and nothing is
-/// to be kept out. `alone` is a file that started by itself, not by the record key.
+// delay before starting session file so cue stays out of recording
 pub fn started_takes(alone: bool) -> Option<Duration> {
     let made = MADE.lock().unwrap();
     made.as_ref().and_then(|made| takes(&made.sounds, alone))
@@ -291,7 +252,7 @@ fn play_if(cue: Cue, wanted: impl FnOnce(&Sounds) -> bool) {
         return;
     };
     let wav = &made.wavs[cue as usize];
-    // Not Windows' own "ding" where the sound cannot be played: silence then.
+    // suppress windows fallback beep on failure
     let played = unsafe {
         PlaySoundW(
             PCWSTR(wav.as_ptr().cast()),
@@ -304,7 +265,6 @@ fn play_if(cue: Cue, wanted: impl FnOnce(&Sounds) -> bool) {
     }
 }
 
-/// Stops a sound that is playing.
 fn hush() {
     let _ = unsafe { PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0)) };
 }
@@ -313,7 +273,6 @@ fn hush() {
 mod tests {
     use super::*;
 
-    /// A WAV file's samples, one channel of them, and the other checked to be the same.
     fn samples_of(wav: &[u8]) -> Vec<i16> {
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(&wav[8..16], b"WAVEfmt ");
@@ -350,7 +309,6 @@ mod tests {
             let samples = samples_of(&cue.sound().wav(100));
             let seconds = samples.len() as f32 / RATE as f32;
             assert!((0.05..=0.5).contains(&seconds), "{cue:?} is {seconds} s");
-            // No click: it starts and ends where silence is.
             assert!(samples[0].abs() < 200, "{cue:?} starts at {}", samples[0]);
             let last = *samples.last().unwrap();
             assert!(last.abs() < 200, "{cue:?} ends at {last}");
@@ -365,14 +323,12 @@ mod tests {
             let full = sound.level * f32::from(i16::MAX);
             let at = |volume| loudest(&samples_of(&sound.wav(volume))) as f32;
             assert_eq!(at(0), 0.);
-            // Half way is a quarter of the level, 12 dB down.
             assert!((at(50) - full / 4.).abs() <= 1., "{cue:?} {}", at(50));
             assert!((at(100) - full).abs() <= 1., "{cue:?} {}", at(100));
             assert_eq!(at(250), at(100));
         }
     }
 
-    /// The pitches of a sound's two tones.
     fn pitches(cue: Cue) -> [f32; 2] {
         let [first, second] = cue.sound().notes else {
             panic!("{cue:?} is not two tones");
@@ -382,14 +338,11 @@ mod tests {
 
     #[test]
     fn the_three_are_one_figure_at_three_heights() {
-        // A recording ending is lowest, a clip saved starts where it ends, and a
-        // recording starting starts where the clip ends.
         let [lowest, ended] = pitches(Cue::RecordingEnded);
         let [saved, above] = pitches(Cue::ClipSaved);
         let [started, top] = pitches(Cue::RecordingStarted);
         assert_eq!(ended, saved);
         assert_eq!(above, started);
-        // Each rises the same step, a fourth.
         for [from, to] in [[lowest, ended], [saved, above], [started, top]] {
             assert!((to / from - 4. / 3.).abs() < 0.001, "{from} to {to}");
         }
@@ -399,13 +352,11 @@ mod tests {
     fn every_sound_is_two_brisk_tones() {
         for cue in CUES {
             let sound = cue.sound();
-            // Two tones heard apart.
             let [first, second] = sound.notes else {
                 panic!("{cue:?} is not two tones");
             };
             assert_eq!(first.at, 0.);
             assert!(second.at >= 0.08, "{cue:?}");
-            // Each starts clearly and is 20 dB down within a fifth of a second.
             for tone in sound.notes {
                 assert!(tone.attack <= 0.01, "{cue:?} swells in");
                 assert!(tone.ring * 2.3 < 0.2, "{cue:?} holds on");
@@ -417,8 +368,6 @@ mod tests {
     fn the_sounds_keep_clear_of_the_ones_turned_down() {
         for cue in CUES {
             let sound = cue.sound();
-            // A note with a clear start carries overtones, and no two notes are a fifth
-            // apart unless they swell in.
             for note in sound.notes.iter().filter(|note| note.attack < 0.03) {
                 let overtones: f32 = note.with.iter().map(|(_, level, _)| level).sum();
                 assert!(overtones >= 0.3, "{cue:?} has a bare tone in it");
@@ -426,7 +375,6 @@ mod tests {
             for (index, note) in sound.notes.iter().enumerate() {
                 for other in &sound.notes[index + 1..] {
                     let apart = (note.pitch / other.pitch).log2().abs();
-                    // No two notes are an octave apart.
                     assert!((apart - 1.).abs() > 0.05, "{cue:?} holds an octave");
                     let struck = note.attack < 0.03 || other.attack < 0.03;
                     let fifth = (apart - 1.5f32.log2()).abs() < 0.03;
@@ -446,11 +394,8 @@ mod tests {
         };
         assert!(Cue::ClipSaved.wanted(&off) && Cue::RecordingStarted.wanted(&off));
         assert!(!Cue::RecordingEnded.wanted(&off));
-        // Turned all the way down, none is.
         let silent = Sounds { volume: 0, ..on };
         assert!(CUES.iter().all(|cue| !cue.wanted(&silent)));
-        // A recording that started by itself is heard only when that is switched on,
-        // whatever the switch for one the key starts says.
         assert!(!started_alone_wanted(&on));
         let alone = Sounds {
             auto_recording_started: true,
@@ -464,12 +409,9 @@ mod tests {
     #[test]
     fn a_file_holds_off_only_for_a_started_sound_that_will_be_heard() {
         let on = Sounds::default();
-        // The record key's sound is on: the file waits out the sound and a little more.
         let lasts = Duration::from_secs_f32(Cue::RecordingStarted.sound().lasts());
         assert!(takes(&on, false).is_some_and(|takes| takes >= lasts + CLEAR));
-        // And for under a second, so little of what follows the key is lost.
         assert!(takes(&on, false).unwrap() < Duration::from_secs(1));
-        // A file that started by itself makes no sound until that is switched on.
         assert_eq!(takes(&on, true), None);
         let alone = Sounds {
             auto_recording_started: true,
@@ -478,13 +420,11 @@ mod tests {
         };
         assert_eq!(takes(&alone, true), takes(&on, false));
         assert_eq!(takes(&alone, false), None);
-        // Turned all the way down nothing is heard, and nothing is waited for.
         assert_eq!(takes(&Sounds { volume: 0, ..on }, false), None);
     }
 
     #[test]
     fn the_sounds_are_made_again_only_for_another_volume() {
-        // Nothing is played here: `set` only makes the sounds.
         let on = Sounds::default();
         assert!(!set(&on), "made for the first time, not changed");
         let made = || MADE.lock().unwrap().as_ref().unwrap().wavs[0].as_ptr();
@@ -503,9 +443,6 @@ mod tests {
         assert!(loudest(&samples_of(wav)) > before * 2);
     }
 
-    /// The sounds written as WAV files, to listen to or measure:
-    /// `cargo test -p echo-recorder the_sounds_as_files -- --ignored`. Nothing is
-    /// played. They go to the folder `ECHO_CUES` names, or `target\cues`.
     #[test]
     #[ignore = "writes WAV files for listening to"]
     fn the_sounds_as_files() {
@@ -520,7 +457,6 @@ mod tests {
         );
         std::fs::create_dir_all(&folder).unwrap();
         for (name, sound) in sounds {
-            // As loud as the recorder plays them until told otherwise.
             let wav = sound.wav(Sounds::default().volume);
             let samples = samples_of(&wav);
             println!(

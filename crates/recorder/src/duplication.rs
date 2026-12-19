@@ -1,12 +1,3 @@
-//! Screen capture through DXGI Desktop Duplication, used on Windows 10 where
-//! `Windows.Graphics.Capture` cannot turn off its yellow border.
-//!
-//! Frames stay on the graphics card: each new desktop frame is copied into a two-texture
-//! GPU ring so DXGI's surface is released at once while the newest picture stays valid for
-//! the frame pacer. Hardware cursors Windows keeps off the desktop image are uploaded as a
-//! tiny GPU texture and blended by the video processor in the same pass as colour
-//! conversion.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::JoinHandle;
@@ -39,58 +30,41 @@ use crate::com::{Agile, enter_apartment};
 use crate::convert::{CursorOverlay, Turn, cursor_texture};
 use crate::gpu::Gpu;
 
-/// How long `AcquireNextFrame` waits before checking whether capture is stopping.
+// acquire wait timeout ms
 const ACQUIRE_WAIT_MS: u32 = 50;
-/// How long to keep retrying `DuplicateOutput` after `DXGI_ERROR_ACCESS_LOST` (a game
-/// switching fullscreen mode) before giving up so the recorder restarts the pipeline. The
-/// time the desktop is out of reach (`out_of_reach`) is not counted.
+// retry budget after access lost, excludes lock/uac time
 const RECOVER_PATIENCE: Duration = Duration::from_secs(5);
 const RECOVER_STEP: Duration = Duration::from_millis(100);
-/// How often a display is asked for again once it has been out of reach for longer than
-/// [`RECOVER_PATIENCE`]: a PC left locked is asked for hours.
+// slow retry interval while desktop stays out of reach
 const RECOVER_SLOW_STEP: Duration = Duration::from_millis(500);
 
-/// Whether `DuplicateOutput` refusing with `code` is the desktop being out of reach for
-/// now, not a fault: the lock screen or a UAC prompt is showing, or the PC is used from
-/// afar and nobody is connected. It is back when the user is, however long that takes, so
-/// it is waited for and the recording, its buffer with it, is kept.
+// lock screen, uac, or disconnected rdp; wait indefinitely to keep buffer
 fn out_of_reach(code: HRESULT) -> bool {
     code == E_ACCESSDENIED || code == DXGI_ERROR_SESSION_DISCONNECTED
 }
 
-/// Why the duplication's thread ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
-    /// It was told to.
     Stopped,
-    /// The display hands over another picture than the recording was begun for: its
-    /// resolution changed, or it was turned.
+    // display resolution or rotation changed
     Changed,
     Failed,
 }
 
-/// `Duplication::ended`'s states.
 const RUNNING: u8 = 0;
 const FAILED: u8 = 1;
 const CHANGED: u8 = 2;
 
-/// A display's picture as Desktop Duplication hands it over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held {
-    /// Its size, in the display's own pixels and as the display's panel holds it: a
-    /// display turned to portrait hands its picture over on its side.
+    // physical panel pixels before rotation
     pub size: (u32, u32),
-    /// How far it is turned, clockwise, to stand as the desktop does.
+    // clockwise turn to desktop orientation
     pub turn: Turn,
 }
 
 impl Held {
-    /// What `output` hands over now.
-    ///
-    /// ⚠️ Never sized from the output's `DesktopCoordinates`: those are in the recorder's
-    /// own units, which are not pixels on a display Windows scales (only the tray's thread
-    /// is DPI aware), and frames of another size than the one asked for are all refused.
-    /// The display's mode is in pixels whatever the process has told Windows about scaling.
+    // query display mode for physical pixels; desktop coordinates are dpi-scaled
     fn of(desc: &DXGI_OUTPUT_DESC) -> Self {
         let mut mode = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
@@ -115,8 +89,6 @@ impl Held {
         Self::turned(desktop, desc.Rotation)
     }
 
-    /// What a display whose desktop is `desktop` pixels, turned by `rotation`, hands over.
-    /// Quarter turns go the way Microsoft's Desktop Duplication sample has them.
     fn turned(desktop: (u32, u32), rotation: DXGI_MODE_ROTATION) -> Self {
         let turn = match rotation {
             DXGI_MODE_ROTATION_ROTATE90 => Turn::Quarter,
@@ -125,14 +97,13 @@ impl Held {
             _ => Turn::None,
         };
         Self {
-            // The desktop's sides are the picture's, swapped by a quarter turn either way.
+            // swap sides for quarter turns to get unrotated panel size
             size: turn.stood(desktop),
             turn,
         }
     }
 }
 
-/// A display found on its graphics adapter, before Desktop Duplication starts.
 pub struct DuplicationTarget {
     adapter: IDXGIAdapter1,
     output: IDXGIOutput1,
@@ -140,7 +111,6 @@ pub struct DuplicationTarget {
 }
 
 impl DuplicationTarget {
-    /// Finds the DXGI adapter and output driving `monitor`.
     pub fn monitor(monitor: HMONITOR) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -186,15 +156,12 @@ impl DuplicationTarget {
 
 pub struct Duplication {
     stop: Arc<AtomicBool>,
-    /// `RUNNING`, or why the thread ended on its own.
     ended: Arc<AtomicU8>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Duplication {
-    /// Starts duplicating `target`'s display on `gpu`. `on_frame` gets each new frame's GPU
-    /// texture (valid until the frame after next), the hardware cursor overlay if visible,
-    /// and its timestamp in 100 ns units on the recorder's clock.
+    // texture valid until frame after next; timestamp in 100 ns units
     pub fn start(
         gpu: &Gpu,
         target: DuplicationTarget,
@@ -237,13 +204,10 @@ impl Duplication {
         })
     }
 
-    /// True if the duplication thread exited on its own (resolution change or error).
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire) != RUNNING
     }
 
-    /// True if it exited because the display's resolution changed or the display was
-    /// turned: nothing is wrong, and a recording begun now gets the display as it is.
     pub fn display_changed(&self) -> bool {
         self.ended.load(Ordering::Acquire) == CHANGED
     }
@@ -259,20 +223,17 @@ impl Drop for Duplication {
 }
 
 struct Worker {
-    /// Held in an `Option` so a lost duplication is released before calling
-    /// `DuplicateOutput` again.
+    // option so lost duplication drops before reacquiring
     dupl: Option<IDXGIOutputDuplication>,
     output: IDXGIOutput1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    /// Two textures flipped between frames so the newest frame stays intact for the frame
-    /// pacer while the next desktop image copies into the other slot.
+    // two-slot gpu ring so pacer keeps last frame while next copies
     copies: [ID3D11Texture2D; 2],
-    /// What the display handed over when the recording began, which the ring is sized for.
+    // panel mode ring is sized for
     held: Held,
 }
 
-/// Releases DXGI's acquired desktop frame on drop, even on early return.
 struct ReleaseFrame<'a>(&'a IDXGIOutputDuplication);
 
 impl Drop for ReleaseFrame<'_> {
@@ -362,7 +323,7 @@ impl Worker {
                 deliver_time = Some(clock::from_qpc(info.LastMouseUpdateTime));
             }
 
-            // Release DXGI's desktop buffer before running the conversion and encode path.
+            // release dxgi surface before convert and encode
             drop(guard);
 
             if let Some(time) = deliver_time {
@@ -383,13 +344,9 @@ impl Worker {
         End::Stopped
     }
 
-    /// Re-acquires Desktop Duplication after `DXGI_ERROR_ACCESS_LOST`, or says why the
-    /// thread ends: the display hands over another picture now, or it could not be
-    /// duplicated again within [`RECOVER_PATIENCE`]. A desktop out of reach (`out_of_reach`)
-    /// is waited for without end: meanwhile the frame pacer repeats the last picture, so
-    /// the recording runs on and what its buffer holds is kept.
+    // retries after access lost; waits indefinitely while desktop is out of reach
     fn recover(&mut self, stop: &AtomicBool) -> std::result::Result<(), End> {
-        // Release the lost duplication first, or Windows can refuse the replacement.
+        // drop old duplication first or windows may reject replacement
         self.dupl = None;
         let began = Instant::now();
         let mut deadline = began + RECOVER_PATIENCE;
@@ -409,7 +366,7 @@ impl Worker {
                     self.dupl = Some(dupl);
                     return Ok(());
                 }
-                // Patience is for the time it is refused for anything else.
+                // pause retry budget while desktop is out of reach
                 Err(e) if out_of_reach(e.code()) => deadline = Instant::now() + RECOVER_PATIENCE,
                 Err(e) if Instant::now() >= deadline => {
                     eprintln!("desktop duplication stopped: the display is not given back: {e}");
@@ -422,7 +379,6 @@ impl Worker {
     }
 }
 
-/// Allocates one GPU texture in the desktop's size and format for the ring buffer.
 fn frame_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -444,8 +400,6 @@ fn frame_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D1
     Ok(texture.expect("CreateTexture2D succeeded without a texture"))
 }
 
-/// Reads the current hardware cursor shape from DXGI and uploads it as a tiny BGRA texture
-/// for the video processor.
 fn read_pointer_shape(
     dupl: &IDXGIOutputDuplication,
     device: &ID3D11Device,
@@ -477,7 +431,6 @@ fn read_pointer_shape(
     Some((texture, width, height))
 }
 
-/// Turns DXGI's hardware cursor shape bytes into packed 32-bit BGRA pixels with alpha.
 fn cursor_bgra(
     kind: u32,
     bytes: &[u8],
@@ -521,8 +474,7 @@ fn cursor_bgra(
         return Some((width, height, out));
     }
     if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
-        // Monochrome shapes store the 1-bit AND mask in the top half and the XOR mask in
-        // the bottom half.
+        // top half 1-bit and mask, bottom half xor mask
         let h = (height / 2) as usize;
         if h == 0 || bytes.len() < (h * 2).checked_mul(pitch)? || pitch < w.div_ceil(8) {
             return None;
@@ -562,10 +514,8 @@ mod tests {
 
     #[test]
     fn a_locked_pc_is_waited_for_and_a_fault_is_not() {
-        // The lock screen or a UAC prompt, and nobody connected from afar.
         assert!(out_of_reach(E_ACCESSDENIED));
         assert!(out_of_reach(DXGI_ERROR_SESSION_DISCONNECTED));
-        // A display that is gone, a driver that reset: the recording starts over.
         assert!(!out_of_reach(DXGI_ERROR_NOT_FOUND));
         assert!(!out_of_reach(DXGI_ERROR_ACCESS_LOST));
         assert!(!out_of_reach(DXGI_ERROR_DEVICE_REMOVED));
@@ -574,7 +524,6 @@ mod tests {
 
     #[test]
     fn a_display_on_its_side_hands_its_picture_over_unturned() {
-        // Landscape: the desktop's own size.
         assert_eq!(
             Held::turned((2560, 1440), DXGI_MODE_ROTATION_IDENTITY),
             Held {
@@ -582,7 +531,6 @@ mod tests {
                 turn: Turn::None
             }
         );
-        // Portrait: the desktop is 1080 wide, and the panel still holds 1920 across.
         assert_eq!(
             Held::turned((1080, 1920), DXGI_MODE_ROTATION_ROTATE90),
             Held {
@@ -597,7 +545,6 @@ mod tests {
                 turn: Turn::ThreeQuarters
             }
         );
-        // Upside down keeps its sides.
         assert_eq!(
             Held::turned((1920, 1080), DXGI_MODE_ROTATION_ROTATE180),
             Held {
@@ -605,13 +552,10 @@ mod tests {
                 turn: Turn::Half
             }
         );
-        // What stands upright is the desktop again.
         let held = Held::turned((1080, 1920), DXGI_MODE_ROTATION_ROTATE90);
         assert_eq!(held.turn.stood(held.size), (1080, 1920));
     }
 
-    /// The primary display hands over frames of the size it was found to have: a frame of
-    /// another size ends the capture.
     #[test]
     #[ignore = "duplicates the primary display for a moment, on the graphics card alone"]
     fn a_display_hands_over_frames_of_the_size_found() {
@@ -639,7 +583,6 @@ mod tests {
 
     #[test]
     fn color_cursor_copies_packed_rows() {
-        // 2x2 color cursor with 4 bytes of row padding (pitch = 12).
         let mut raw = vec![0u8; 24];
         raw[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 128]);
         raw[12..20].copy_from_slice(&[7, 8, 9, 0, 10, 11, 12, 255]);
@@ -660,11 +603,7 @@ mod tests {
 
     #[test]
     fn masked_color_cursor_turns_mask_byte_into_alpha() {
-        let raw = [
-            10, 20, 30, 0, // opaque color
-            0, 0, 0, 255, // transparent XOR zero
-            50, 60, 70, 255, // non-zero XOR drawn opaque
-        ];
+        let raw = [10, 20, 30, 0, 0, 0, 0, 255, 50, 60, 70, 255];
         let (w, h, bgra) = cursor_bgra(
             DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32,
             &raw,
@@ -679,8 +618,7 @@ mod tests {
 
     #[test]
     fn monochrome_cursor_decodes_and_xor_masks() {
-        // 4x1 monochrome cursor (Height = 2):
-        // bits: (0,0)=black, (0,1)=white, (1,0)=transparent, (1,1)=inverted
+        // (and, xor): 00 black, 01 white, 10 clear, 11 inverted
         let raw = [0b0011_0000, 0b0101_0000];
         let (w, h, bgra) = cursor_bgra(
             DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,

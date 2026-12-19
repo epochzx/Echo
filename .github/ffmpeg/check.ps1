@@ -1,16 +1,5 @@
-# Puts the ffmpeg.exe built here through everything Echo's viewer asks of one, with the
-# words the viewer says: a clip compressed, cropped and sampled for its estimate, its
-# sound mixed into it and saved apart, as H.264 and as H.265. The clips are test patterns,
-# made and read back by a full ffmpeg, which the slim one cannot do for itself.
-#
-# ⚠️ A runner has no graphics card. For the card makers' encoders this only checks that
-# each is there and takes the viewer's words: it must fail for want of the card, never
-# for a word or an encoder it does not know.
-
 param(
-    # The ffmpeg.exe built here.
     [Parameter(Mandatory)] [string] $Slim,
-    # The folder of a full build's ffmpeg.exe and ffprobe.exe.
     [Parameter(Mandatory)] [string] $Full
 )
 
@@ -20,13 +9,12 @@ Set-StrictMode -Version Latest
 $slim = (Resolve-Path $Slim).Path
 $ffmpeg = (Resolve-Path (Join-Path $Full 'ffmpeg.exe')).Path
 $ffprobe = (Resolve-Path (Join-Path $Full 'ffprobe.exe')).Path
-# A folder with a space and a letter outside ASCII in its name, as a clip folder may have.
+# test path with space and non-ascii char
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("echo ffmpeg check " + [char]0xE9)
 Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $scratch | Out-Null
 $said = Join-Path $scratch 'said.txt'
 
-# Runs the slim ffmpeg with `$Words`: how it ended, what it wrote out and what it said.
 function Invoke-Slim([string[]] $Words) {
     $out = & $slim @Words 2> $said
     $code = $LASTEXITCODE
@@ -34,14 +22,12 @@ function Invoke-Slim([string[]] $Words) {
     [pscustomobject]@{ Code = $code; Out = ($out -join "`n"); Err = "$err".Trim() }
 }
 
-# As `Invoke-Slim`, for a call that has to work.
 function Invoke-Sure([string] $What, [string[]] $Words) {
     $ran = Invoke-Slim $Words
     if ($ran.Code -ne 0) { throw "$What failed ($($ran.Code)): $($ran.Err)" }
     $ran
 }
 
-# What a file holds, read by the full build.
 function Read-Clip([string] $File) {
     $json = & $ffprobe -v error -count_packets -show_entries `
         'stream=codec_type,codec_name,codec_tag_string,width,height,nb_read_packets,has_b_frames,sample_rate,channels:format=duration' `
@@ -62,9 +48,7 @@ function Assert-That([bool] $Holds, [string] $What) {
     if (-not $Holds) { throw "Not so: $What" }
 }
 
-# A test pattern the way the recorder writes a clip: a keyframe a second, no frame
-# predicted from a later one, a frame missing in every seven, and three sound tracks,
-# each a tone of its own.
+# vfr pattern with 1s keyframes, no b-frames, and 3 audio tracks
 function New-Pattern([string] $Kind, [string] $Into) {
     $picture = if ($Kind -eq 'h265') {
         '-c:v', 'libx265', '-preset', 'ultrafast', '-x265-params',
@@ -85,7 +69,6 @@ function New-Pattern([string] $Kind, [string] $Into) {
     if ($LASTEXITCODE) { throw "The full ffmpeg did not make the $Kind pattern." }
 }
 
-# How an encoder is asked for, as `compress::encoder` and `compress::level` ask.
 function Get-Encoder([string] $Kind, [string] $With) {
     $h265 = $Kind -eq 'h265'
     switch ($With) {
@@ -108,8 +91,6 @@ function Get-Encoder([string] $Kind, [string] $With) {
     }
 }
 
-# What the viewer tells ffmpeg to compress a clip, crop it (`$Filter`) or sample it
-# (`$Windows`): `compress::arguments_with`.
 function Get-Compress([string] $Clip, [string] $Into, [string] $Kind, [string] $With, [string] $Filter, [int[]] $Windows) {
     $words = @('-hide_banner', '-nostdin', '-y', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1')
     if (-not $Windows) {
@@ -133,8 +114,6 @@ function Get-Compress([string] $Clip, [string] $Into, [string] $Kind, [string] $
     $words + @('-movflags', '+faststart', '-f', 'mp4', $Into)
 }
 
-# What the viewer tells ffmpeg to put one more sound track first in a clip, a mix of
-# `$Sounds` or silence: `mutes::arguments`.
 function Get-Mix([string] $Clip, [string] $Into, [string] $Kind, [int[]] $Sounds) {
     $filter = if ($Sounds) {
         (($Sounds | ForEach-Object { "[0:a:$_]" }) -join '') + "amix=inputs=$($Sounds.Count):normalize=0:duration=longest[first]"
@@ -155,8 +134,6 @@ $summary = [Collections.Generic.List[string]]::new()
 $summary.Add("### ffmpeg check on $((Get-CimInstance Win32_OperatingSystem).Caption)")
 $summary.Add('')
 
-# --- It is there, with what the viewer asks for ---------------------------------------
-
 $version = (& $slim -hide_banner -version)[0]
 Assert-That ($LASTEXITCODE -eq 0) 'the slim ffmpeg starts'
 $encoders = & $slim -hide_banner -encoders
@@ -166,8 +143,6 @@ foreach ($needed in 'libx264', 'libx265', 'h264_nvenc', 'hevc_nvenc', 'h264_amf'
 $summary.Add("- $version")
 $summary.Add("- $([math]::Round((Get-Item $slim).Length / 1MB, 2)) MB, against $([math]::Round((Get-Item $ffmpeg).Length / 1MB, 2)) MB for the full build")
 
-# --- Every call the viewer makes, by the Processor -------------------------------------
-
 foreach ($kind in 'h264', 'h265') {
     $codec = $kind -eq 'h265' ? 'hevc' : 'h264'
     $clip = Join-Path $scratch "$kind clip.mp4"
@@ -176,7 +151,6 @@ foreach ($kind in 'h264', 'h265') {
     Assert-That ($was.Sounds.Count -eq 3) "the $kind pattern has three sound tracks"
     $frames = [int] $was.Picture[0].nb_read_packets
 
-    # Compress: the same frames, the same sound, a keyframe a second, nothing out of turn.
     $into = Join-Path $scratch "$kind compressed.mp4"
     $ran = Invoke-Sure "compressing $kind" (Get-Compress $clip $into $kind 'processor' '' @())
     Assert-That ($ran.Out -match 'progress=end') "compressing $kind says how far along it is"
@@ -190,7 +164,6 @@ foreach ($kind in 'h264', 'h265') {
     if ($kind -eq 'h265') { Assert-That ($now.Picture[0].codec_tag_string -eq 'hvc1') 'compressed h265 is named hvc1' }
     Assert-That ((Get-Item $into).Length -lt (Get-Item $clip).Length) "compressed $kind is smaller"
 
-    # Crop.
     $into = Join-Path $scratch "$kind cropped.mp4"
     $null = Invoke-Sure "cropping $kind" (Get-Compress $clip $into $kind 'processor' 'crop=640:360:320:180' @())
     $now = Read-Clip $into
@@ -198,14 +171,12 @@ foreach ($kind in 'h264', 'h265') {
     Assert-That ([int] $now.Picture[0].nb_read_packets -eq $frames) "cropped $kind keeps its frames"
     Assert-That ($now.Sounds.Count -eq 3) "cropped $kind keeps its sound"
 
-    # The estimate: three seconds of it, joined, with no sound.
     $into = Join-Path $scratch "$kind sample.mp4"
     $null = Invoke-Sure "sampling $kind" (Get-Compress $clip $into $kind 'processor' '' @(0, 3, 6))
     $now = Read-Clip $into
     Assert-That ($now.Sounds.Count -eq 0) "the $kind sample has no sound"
     Assert-That ($now.Length -gt 2.5 -and $now.Length -lt 3.5) "the $kind sample is three seconds ($($now.Length))"
 
-    # Muting: a mix of two tracks put first, then silence put first; the picture copied.
     foreach ($sounds in @(1, 2), @()) {
         $into = Join-Path $scratch "$kind mixed $($sounds.Count).mp4"
         $ran = Invoke-Sure "mixing $($sounds.Count) sounds into $kind" (Get-Mix $clip $into $kind $sounds)
@@ -217,7 +188,6 @@ foreach ($kind in 'h264', 'h265') {
         Assert-That ($now.Length -gt 7.5 -and $now.Length -lt 8.5) "mixed $kind is as long ($($now.Length))"
     }
 
-    # Save audio: two tracks mixed, from one second in for four: `trim::save_sounds`.
     $into = Join-Path $scratch "$kind sound.m4a"
     $null = Invoke-Sure "saving $kind's sound" @(
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-ss', '1.000', '-i', $clip, '-t', '4.000',
@@ -230,10 +200,8 @@ foreach ($kind in 'h264', 'h265') {
     $summary.Add("- $($kind): compress, crop, estimate, both mutes and Save audio pass")
 }
 
-# --- The card makers' encoders take the viewer's words ----------------------------------
-
 $unknown = 'Unknown encoder|Unrecognized option|Option not found|Unable to parse option value|Error setting option|Undefined constant|No such filter|Invalid encoder type'
-# What each says when the PC has no card of its maker's: its driver's DLL is not there.
+# expected errors on runners without vendor gpu/driver
 $absent = @{
     nvidia = 'Cannot load nvEncodeAPI64\.dll|Cannot load nvcuda\.dll|No capable devices found'
     amd    = 'amfrt64\.dll failed to open'
@@ -258,8 +226,6 @@ foreach ($with in 'nvidia', 'amd', 'intel') {
         }
     }
 }
-
-# --- The Processor encoder beside the full build's --------------------------------------
 
 $summary.Add('')
 $summary.Add('| Processor encoder | Slim: seconds | Slim: MB | Full: seconds | Full: MB |')

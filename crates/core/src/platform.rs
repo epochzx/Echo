@@ -1,28 +1,18 @@
-//! What this copy of Windows can do, by its build number.
-//!
-//! `RtlGetVersion` reads the real build number even without an application manifest, where
-//! `GetVersionExW` reports Windows 8.
-
 use std::sync::OnceLock;
 
-/// Windows build where borderless `Windows.Graphics.Capture` (`IsBorderRequired`) and
-/// per-process WASAPI loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) arrived:
-/// Windows Server 2022 and Windows 11. Consumer Windows 10 ends at 19045.
+// minimum windows build for borderless capture and per-process loopback (win10 ends at 19045)
 pub const BORDERLESS_CAPTURE: u32 = 20348;
 pub const PROCESS_LOOPBACK: u32 = 20348;
 
-/// This PC's Windows build number (19045 on Windows 10 22H2, 22000 and up on Windows 11).
 pub fn build() -> u32 {
     static BUILD: OnceLock<u32> = OnceLock::new();
     *BUILD.get_or_init(query_build)
 }
 
-/// Whether Windows can capture without drawing its yellow capture border.
 pub fn supports_borderless_capture() -> bool {
     has_borderless_capture(build())
 }
 
-/// Whether Windows can capture one program's sound alone, or everything except it.
 pub fn supports_process_loopback() -> bool {
     has_process_loopback(build())
 }
@@ -35,6 +25,7 @@ fn has_process_loopback(build: u32) -> bool {
     build >= PROCESS_LOOPBACK
 }
 
+// reads real build without manifest, getversionex reports windows 8
 fn query_build() -> u32 {
     #[repr(C)]
     struct OsVersionInfo {

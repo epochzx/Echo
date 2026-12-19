@@ -1,7 +1,3 @@
-//! Small pictures of a clip along its length, for the trim bar. They are made on a few
-//! threads of their own, one keyframe each, the ones the bar shows first, and kept in
-//! memory: nothing of the clip is written anywhere.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,22 +14,18 @@ use windows::Win32::System::Threading::{
 
 use crate::thumbnails::Stills;
 
-/// The most pictures made of one clip.
+// max thumbnails per clip
 const MOST: usize = 32;
-/// A picture fits inside this, keeping the clip's shape.
+// max thumbnail bounds preserving aspect
 const WITHIN: (u32, u32) = (192, 108);
-/// The most threads that make one clip's pictures between them.
 const MOST_THREADS: usize = 8;
 
-/// How many threads make one clip's pictures: half of what the processor runs at once,
-/// since each picture is one thread's work, and [`MOST_THREADS`] at most.
 fn threads() -> usize {
     let at_once = std::thread::available_parallelism().map_or(2, |count| count.get());
     (at_once / 2).clamp(1, MOST_THREADS)
 }
 
-/// Stops the pictures being made, and lets go of the clip's file, when dropped. Each
-/// thread finishes the one it is making at that moment first.
+// signals worker threads to stop on drop
 pub struct Making(Arc<AtomicBool>);
 
 impl Drop for Making {
@@ -42,8 +34,7 @@ impl Drop for Making {
     }
 }
 
-/// The times pictures are made for in a clip `length` seconds long: one a second, which
-/// is how far apart our clips' keyframes are, up to `MOST` spread evenly.
+// 1s keyframe intervals capped at max count
 pub fn times(length: f64) -> Vec<Duration> {
     if !length.is_finite() || length <= 0. {
         return Vec::new();
@@ -54,8 +45,6 @@ pub fn times(length: f64) -> Vec<Duration> {
         .collect()
 }
 
-/// How many pictures of `shape` (width over height) fill a strip `width` wide and
-/// `height` high side by side.
 pub fn across(width: f32, height: f32, shape: f32) -> usize {
     let each = height * shape;
     if each <= 0. || width <= 0. {
@@ -64,8 +53,6 @@ pub fn across(width: f32, height: f32, shape: f32) -> usize {
     ((width / each).round() as usize).max(1)
 }
 
-/// Which of `made` pictures, evenly spread through the clip, goes in place `place` of
-/// `shown` across the strip: the one for the time that place starts at.
 pub fn picture_for(place: usize, shown: usize, made: usize) -> usize {
     if shown == 0 || made == 0 {
         return 0;
@@ -73,9 +60,7 @@ pub fn picture_for(place: usize, shown: usize, made: usize) -> usize {
     (place * made / shown).min(made - 1)
 }
 
-/// The order `made` pictures are made in when `shown` of them fit across the strip:
-/// the ones the strip shows first, left to right, then the ones it passes over, which a
-/// wider window would show.
+// decode visible strip slots first, then remaining slots
 pub fn order(made: usize, shown: usize) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::with_capacity(made);
     let mut taken = vec![false; made];
@@ -88,20 +73,14 @@ pub fn order(made: usize, shown: usize) -> Vec<usize> {
     order
 }
 
-/// What the threads making one clip's pictures share.
 struct Work {
     clip: PathBuf,
     times: Vec<Duration>,
-    /// The places in `times`, in the order they are made.
     order: Vec<usize>,
-    /// How far through `order` the threads have got between them.
     next: AtomicUsize,
     stop: Arc<AtomicBool>,
 }
 
-/// Starts making a picture for each of `times` in `clip`, taking them in `order`. Each
-/// is sent on `made` with its place in `times` as soon as it is ready; `made` closes
-/// when the last has been.
 pub fn start(
     clip: PathBuf,
     times: Vec<Duration>,
@@ -139,11 +118,9 @@ fn start_on(
     Making(stop)
 }
 
-/// One thread's share: its own reader on the clip, and whichever picture is next until
-/// none is left.
 fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
     unsafe {
-        // A game running beside the viewer goes first.
+        // yield cpu to running games
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
@@ -156,7 +133,6 @@ fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
                 let Some(&place) = work.order.get(work.next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                // A time with no picture leaves its place empty.
                 let Some(Ok((_, picture))) = work.times.get(place).map(|time| stills.at(*time))
                 else {
                     continue;
@@ -168,13 +144,13 @@ fn run(work: &Work, made: &UnboundedSender<(usize, RenderImage)>) {
         }
         Err(e) => eprintln!("no pictures along the trim bar: {e}"),
     }
-    // The clip's file is let go of before this returns.
+    // drop stills before mfshutdown
     unsafe {
         let _ = MFShutdown();
     }
 }
 
-/// A picture as GPUI draws one: blue first, and nothing see-through.
+// gpui expects bgra8
 pub fn drawable(picture: &RgbImage) -> RenderImage {
     let mut pixels = Vec::with_capacity(picture.as_raw().len() / 3 * 4);
     for pixel in picture.pixels() {
@@ -205,7 +181,6 @@ mod tests {
 
     #[test]
     fn pictures_fill_the_strip_side_by_side() {
-        // 16:9 pictures 54 high are 96 wide.
         assert_eq!(across(960., 54., 16. / 9.), 10);
         assert_eq!(across(1000., 54., 16. / 9.), 10);
         assert_eq!(across(20., 54., 16. / 9.), 1);
@@ -214,21 +189,18 @@ mod tests {
 
     #[test]
     fn each_place_shows_the_picture_for_where_it_starts() {
-        // As many made as shown: one each.
         assert_eq!(
             (0..4)
                 .map(|place| picture_for(place, 4, 4))
                 .collect::<Vec<_>>(),
             [0, 1, 2, 3]
         );
-        // Fewer places than pictures: some are passed over.
         assert_eq!(
             (0..3)
                 .map(|place| picture_for(place, 3, 6))
                 .collect::<Vec<_>>(),
             [0, 2, 4]
         );
-        // More places than pictures: some repeat.
         assert_eq!(
             (0..4)
                 .map(|place| picture_for(place, 4, 2))
@@ -247,20 +219,13 @@ mod tests {
 
     #[test]
     fn the_pictures_shown_are_made_first() {
-        // Three places across six pictures: the three shown, then the rest.
         assert_eq!(order(6, 3), [0, 2, 4, 1, 3, 5]);
-        // Every picture shown, or more places than pictures: plainly in order.
         assert_eq!(order(4, 4), [0, 1, 2, 3]);
         assert_eq!(order(2, 5), [0, 1]);
-        // Nothing known of the strip yet.
         assert_eq!(order(3, 0), [0, 1, 2]);
         assert!(order(0, 4).is_empty());
     }
 
-    /// Makes the pictures for a clip with no window open and prints the time each is
-    /// for, never the picture, then how long they take to arrive on one thread and on
-    /// several: `ECHO_TEST_CLIP` names the clip, `ECHO_TEST_SHOWN` how many fit
-    /// across the bar (13 if not given).
     #[test]
     #[ignore = "needs a clip named by ECHO_TEST_CLIP"]
     fn a_real_clip_gives_pictures_along_its_length() {

@@ -1,9 +1,3 @@
-//! Opens a clip for Windows' media library without shutting others out of its file. Given a
-//! path, Windows lets nobody write the file while it is open; read through a stream of
-//! ours it can be written, and even replaced, while it plays, which is how a mute is
-//! written as it is made. ⚠️ A file replaced goes on being read as it was by whatever had
-//! it open.
-
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
@@ -22,11 +16,10 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{HRESULT, Ref, Result, implement};
 
-/// Windows' error for a file something else holds open.
+// windows error for file held open elsewhere
 pub const SHARING_VIOLATION: i32 = 32;
 
-/// The clip at `path`, for the media library to read. Its file can be written and
-/// replaced meanwhile. ⚠️ Deleted as well, unless something keeps it ([`keep`]).
+// media foundation byte stream allowing concurrent writes and replacement
 pub fn stream(path: &Path) -> Result<IMFByteStream> {
     let file = open(
         path,
@@ -40,15 +33,12 @@ pub fn stream(path: &Path) -> Result<IMFByteStream> {
     unsafe { MFCreateMFByteStreamOnStream(&stream) }
 }
 
-/// Keeps the file at `path` from being deleted, moved or replaced for as long as what is
-/// given back is held: the recorder deletes the oldest clips past the storage limit, and
-/// passes over one it cannot. It can still be written.
+// blocks deletion and rename while allowing concurrent writes
 pub fn keep(path: &Path) -> io::Result<File> {
     open(path, FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
 }
 
-/// Opens a file to read, tried for a moment where something has it to itself: its sound
-/// tracks may be changing places (`echo_core::tracks::lead`), which takes a millisecond.
+// retries briefly if file is locked during track reorder
 fn open(path: &Path, share: u32) -> io::Result<File> {
     const TRIES: u32 = 10;
     const WAIT: Duration = Duration::from_millis(5);
@@ -64,7 +54,6 @@ fn open(path: &Path, share: u32) -> io::Result<File> {
     }
 }
 
-/// A file being read, and where in it.
 #[implement(IStream)]
 struct Reading {
     file: File,

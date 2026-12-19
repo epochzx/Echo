@@ -1,6 +1,3 @@
-//! Writes buffered frames to an MP4, picture and sound. The frames are already compressed,
-//! so they are copied into the file as they are: nothing is decoded or encoded again.
-
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -18,17 +15,13 @@ use echo_core::{mp4, tracks};
 use crate::buffer::{Bytes, Frame};
 use crate::spill::Held;
 
-/// One track of a clip: the picture, or one of the sound tracks.
 pub struct Stream<'a> {
-    /// The encoder's output type, which carries the headers the file needs.
     pub media: &'a IMFMediaType,
     pub frames: Frames<'a>,
-    /// How long the final frame lasts, which no later frame can tell us.
+    // fallback duration for final frame
     pub last_duration: i64,
 }
 
-/// A track's frames: in memory, or the replay buffer's, some of which may be on the drive
-/// and are read as they are written.
 #[derive(Clone, Copy)]
 pub enum Frames<'a> {
     Kept(&'a [Frame<Bytes>]),
@@ -50,7 +43,6 @@ impl Frames<'_> {
         }
     }
 
-    /// The frame at `index` with its bytes, read from the drive if it is there.
     fn frame(self, index: usize) -> Result<Frame<Bytes>> {
         match self {
             Self::Kept(frames) => Ok(frames[index].clone()),
@@ -66,9 +58,7 @@ impl Frames<'_> {
     }
 }
 
-/// A buffered frame's bytes as Media Foundation reads them, without a copy: the replay
-/// buffer and every file being written from it share the one allocation. A file's writer
-/// only reads a frame it is given to copy into the file as it is.
+// zero-copy media foundation buffer wrapper around shared frame bytes
 #[implement(IMFMediaBuffer)]
 struct Shared(Bytes);
 
@@ -103,7 +93,7 @@ impl IMFMediaBuffer_Impl for Shared_Impl {
         Ok(self.length())
     }
 
-    /// The bytes are the frame, whole: there is no shorter or longer one to make of them.
+    // immutable view, length cannot change
     fn SetCurrentLength(&self, length: u32) -> Result<()> {
         if length == self.length() {
             Ok(())
@@ -117,9 +107,7 @@ impl IMFMediaBuffer_Impl for Shared_Impl {
     }
 }
 
-/// A sample for a file, made from a buffered frame: at `time` in the file, lasting
-/// `duration`. The buffer still owns the frame and may be writing another file from it,
-/// so the sample is new and only shares the bytes.
+// wraps shared frame bytes in fresh media foundation sample
 pub fn stamped(frame: &Frame<Bytes>, time: i64, duration: i64) -> Result<IMFSample> {
     unsafe {
         let sample = MFCreateSample()?;
@@ -134,16 +122,10 @@ pub fn stamped(frame: &Frame<Bytes>, time: i64, duration: i64) -> Result<IMFSamp
     }
 }
 
-/// The most bytes a file's writer is let hold waiting to be written.
+// max bytes queued in sink writer before backpressure
 const QUEUED_MOST: u32 = 64 << 20;
 
-/// Waits while `writer` has more than [`QUEUED_MOST`] waiting to be written. It takes
-/// frames as fast as it is given them and writes them when it can. Frames read from the
-/// drive are each memory of their own, so without this a long clip could be in memory
-/// whole.
-///
-/// A writer that has written nothing for [`STUCK`] is waited for no more: the next sample
-/// it is given says what is wrong, or is written when it can be.
+// backpressure for disk-backed frames so sink writer does not buffer whole clip in ram
 fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
     const STUCK: std::time::Duration = std::time::Duration::from_secs(10);
     let mut written = None;
@@ -167,19 +149,11 @@ fn keep_up(writer: &IMFSinkWriter) -> Result<()> {
     }
 }
 
-/// Writes `streams` to `path` as MP4, as tracks in the order given. `start` is the time on
-/// the recorder's clock that becomes zero in the file. `held` is what each sound track
-/// holds, a bit for each sound, written into the file; nothing for a file not to say it.
-///
-/// The file is written under a temporary name and renamed when complete, so a half-written
-/// clip never appears in the library, nor one without its marks. The name is never taken
-/// from a file already there (`library::complete`): gives the one it got. A clip that
-/// cannot be given one stays under its temporary name, whole.
+// writes temp mp4 rebased to start then marks sounds and atomically renames
 pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Result<PathBuf> {
     let partial = unfinished(path);
 
-    // A file plays back best with its tracks interleaved, so frames are written in the order
-    // they happened, whichever track they belong to.
+    // interleave all tracks by timestamp
     let mut order: Vec<(i64, usize, usize)> = streams
         .iter()
         .enumerate()
@@ -223,7 +197,7 @@ pub fn write_mp4(path: &Path, start: i64, streams: &[Stream], held: &[u8]) -> Re
     if !held.is_empty()
         && let Err(e) = mp4::mark_sounds(&partial, held)
     {
-        // The clip is whole and plays; only muting one of its sounds is lost.
+        // clip still playable without track sound marks
         eprintln!("what the clip's sound tracks hold was not written into it: {e}");
     }
     complete(path).map_err(|e| {

@@ -1,10 +1,3 @@
-//! What a game is called. A clip is filed under the game's title ("Battlefield 6"), not
-//! its program's file name ("bf6").
-//!
-//! The title comes from what is already on disk: Steam's own record of what it installed
-//! where, and failing that the name the program's file gives itself. Nothing here looks at
-//! a running game.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,33 +6,27 @@ use windows::core::w;
 
 use crate::library::folder_name;
 
-/// The games Steam has installed, by the folder each lives in.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SteamGames {
     games: Vec<SteamGame>,
-    /// Where Steam keeps its pictures of games, a folder for each by its number.
+    // steam librarycache root
     pictures: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SteamGame {
-    /// The game's folder, lower case with a trailing backslash.
+    // lowercase path with trailing backslash
     folder: String,
     title: String,
-    /// The number Steam knows the game by.
+    // steam appid
     number: String,
 }
 
 impl SteamGames {
-    /// Reads Steam's records from wherever Steam is installed on this PC, by its own note
-    /// in the registry. No Steam installed gives no games.
     pub fn installed() -> Self {
         steam_folder().map_or_else(Self::default, |steam| Self::read(&steam))
     }
 
-    /// Reads Steam's records under `steam`, the folder Steam itself is installed in. Steam
-    /// keeps a list of its libraries there, and in each library one small file per game
-    /// naming the game and its folder. A Steam that is not there gives no games.
     pub fn read(steam: &Path) -> Self {
         let mut libraries = vec![steam.to_owned()];
         if let Ok(list) = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
@@ -51,7 +38,6 @@ impl SteamGames {
             for entry in fs::read_dir(&apps).into_iter().flatten().flatten() {
                 let file = entry.file_name();
                 let file = file.to_string_lossy();
-                // The record is named by the game's number.
                 let Some(number) = file
                     .strip_prefix("appmanifest_")
                     .and_then(|rest| rest.strip_suffix(".acf"))
@@ -78,8 +64,7 @@ impl SteamGames {
         }
         Self {
             games,
-            // Steam writes its own folder with forward slashes; taken apart and put back
-            // together it is spelled as Windows spells a path.
+            // normalize forward slashes from steam registry path
             pictures: steam
                 .components()
                 .collect::<PathBuf>()
@@ -88,25 +73,17 @@ impl SteamGames {
         }
     }
 
-    /// The title of the Steam game `program` belongs to, if it belongs to one.
     pub fn title_of(&self, program: &Path) -> Option<&str> {
         self.game_of(program).map(|game| game.title.as_str())
     }
 
-    /// Steam's own small picture of the game `program` belongs to, the one beside the
-    /// game's name in Steam's list, if Steam has it on disk: a JPEG named by forty
-    /// hexadecimal digits in the game's folder of pictures. The newest, if there are several.
-    ///
-    /// ⚠️ Steam does not document where it keeps these. One that is not found is no
-    /// picture, never an error.
+    // newest 40-hex-digit jpg in undocumented steam librarycache
     pub fn icon_of(&self, program: &Path) -> Option<PathBuf> {
         let game = self.game_of(program)?;
         self.icon_in(&game.number)
     }
 
-    /// Steam's own small picture of the game named `game`, if Steam has it installed and
-    /// its picture on disk. Names are compared as clip folders are ([`same`]), so a clip's
-    /// folder name matches a title that holds characters Windows forbids.
+    // matches sanitized folder names
     pub fn icon_for(&self, game: &str) -> Option<PathBuf> {
         let game = self.games.iter().find(|known| same(&known.title, game))?;
         self.icon_in(&game.number)
@@ -121,12 +98,7 @@ impl SteamGames {
             .map(|entry| entry.path())
     }
 
-    /// Steam's wide picture of the game `program` belongs to, the art across the top of
-    /// the game's page in Steam's library, with no title written on it: `library_hero.jpg`
-    /// in the game's folder of pictures, or in a folder inside that one. The newest, if
-    /// there are several.
-    ///
-    /// ⚠️ As little documented as [`Self::icon_of`]'s.
+    // newest library_hero.jpg in undocumented steam librarycache
     pub fn art_of(&self, program: &Path) -> Option<PathBuf> {
         const ART: &str = "library_hero.jpg";
         let folder = self.pictures.join(&self.game_of(program)?.number);
@@ -152,7 +124,6 @@ impl SteamGames {
     }
 }
 
-/// Where Steam is installed, by its own note in the registry.
 fn steam_folder() -> Option<PathBuf> {
     let mut letters = [0u16; 520];
     let mut bytes = (letters.len() * 2) as u32;
@@ -174,9 +145,7 @@ fn steam_folder() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&letters[..end])))
 }
 
-/// Whether a file in a game's folder of Steam's pictures is the game's small picture, which
-/// alone is named by forty hexadecimal digits: the others are `header.jpg`, `logo.png` and
-/// the like.
+// steam icons are 40-char sha1 hex jpgs
 fn named_as_an_icon(file: &str) -> bool {
     file.rsplit_once('.').is_some_and(|(name, kind)| {
         kind.eq_ignore_ascii_case("jpg")
@@ -185,9 +154,7 @@ fn named_as_an_icon(file: &str) -> bool {
     })
 }
 
-/// A shop title written all in capitals ("WARDOGS") as the game's own folder writes the
-/// same word ("Wardogs"). A title the folder does not repeat is left alone: "DOOM" in a
-/// folder called "DOOM" stays "DOOM".
+// use folder casing when store title is all caps and matches
 fn as_its_folder_spells_it(title: String, folder: &str) -> String {
     let shouted = !title.chars().any(char::is_lowercase);
     let same_word = title.to_lowercase() == folder.to_lowercase();
@@ -198,9 +165,7 @@ fn as_its_folder_spells_it(title: String, folder: &str) -> String {
     }
 }
 
-/// Programs whose window can fill the display without being a game, by file name, lower
-/// case: browsers and players showing a video full screen, Discord showing a stream, and
-/// Windows' own lock and sign-in screens, whose processes never end.
+// lowercase exe stems ignored when fullscreen
 const FULL_SCREEN_BUT_NOT_GAMES: [&str; 17] = [
     "chrome",
     "msedge",
@@ -221,21 +186,16 @@ const FULL_SCREEN_BUT_NOT_GAMES: [&str; 17] = [
     "logonui",
 ];
 
-/// Whether a program filling the display counts as a game. True for all but the few
-/// programs known to fill it with something else.
 pub fn a_game_when_full_screen(file: &str) -> bool {
     let file = file.to_lowercase();
     !FULL_SCREEN_BUT_NOT_GAMES.contains(&file.as_str())
 }
 
-/// What is filed under and shown for the desktop itself, when no game is being recorded.
 pub const DESKTOP: &str = "Desktop";
 
-/// Where a Steam library keeps its games, as it appears in a program's path, lower case.
 const STEAM_GAMES: &str = "\\steamapps\\common\\";
 
-/// Folders the game shops install games into, as they appear in a program's path, lower
-/// case. A program under one of these is a game.
+// lowercase path substrings marking game installs
 const GAME_FOLDERS: [&str; 9] = [
     STEAM_GAMES,
     "\\epic games\\",
@@ -248,26 +208,20 @@ const GAME_FOLDERS: [&str; 9] = [
     "\\gog galaxy\\games\\",
 ];
 
-/// The shops' own programs, which live in those folders too and are not games.
+// store launchers inside game install trees
 const NOT_GAMES: [&str; 3] = ["\\launcher\\", "\\riot client\\", "\\steamworks shared\\"];
 
-/// Whether a program lives where a game shop installs games. This is one of the ways a
-/// game is known; Steam's records and a window filling the display are the others.
 pub fn in_a_games_folder(program: &Path) -> bool {
     let program = comparable(program);
     GAME_FOLDERS.iter().any(|folder| program.contains(folder))
         && !NOT_GAMES.iter().any(|folder| program.contains(folder))
 }
 
-/// Whether a program lives in a Steam library, whatever Steam's records say of it.
 pub fn in_a_steam_library(program: &Path) -> bool {
     comparable(program).contains(STEAM_GAMES)
 }
 
-/// Whether the settings exclude a program: one of `excluded` names it, by its title or by
-/// its file name without `.exe`. Names are compared as the folders clips are filed in and
-/// with capitals ignored, so a game is excluded by its title ("Call of Duty: Black Ops 7")
-/// and by the name of its folder of clips ("Call of Duty Black Ops 7") alike.
+// matches sanitized title or exe stem case-insensitively
 pub fn excluded(excluded: &[String], title: &str, file: &str) -> bool {
     let file = file.to_lowercase();
     excluded
@@ -275,14 +229,12 @@ pub fn excluded(excluded: &[String], title: &str, file: &str) -> bool {
         .any(|name| same(name, title) || name.to_lowercase() == file)
 }
 
-/// Whether two names are one game's: the same once each is spelled as its folder of clips
-/// is, with capitals ignored.
+// case-insensitive comparison after folder name sanitization
 pub fn same(one: &str, other: &str) -> bool {
     folder_name(one).to_lowercase() == folder_name(other).to_lowercase()
 }
 
-/// A path in the one spelling two paths to the same place share: lower case, backslashes,
-/// none doubled and none at the end.
+// normalized lowercase backslash path without duplicate or trailing separators
 fn comparable(path: &Path) -> String {
     let mut spelled = String::new();
     for part in path
@@ -298,12 +250,10 @@ fn comparable(path: &Path) -> String {
     spelled
 }
 
-/// Every value written against `key` in one of Steam's records, which are lines of
-/// `"key"  "value"` with backslashes doubled.
+// parses steam vdf key-value pairs and unescapes backslashes
 fn values<'a>(record: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
     record.lines().filter_map(move |line| {
         let mut quoted = line.trim().split('"');
-        // Split on quotes: before the key, the key, between, the value.
         let (_, found, _, value) = (
             quoted.next()?,
             quoted.next()?,
@@ -316,7 +266,7 @@ fn values<'a>(record: &'a str, key: &'a str) -> impl Iterator<Item = String> + '
     })
 }
 
-/// A title without the marks a shop puts on it: "Battlefield™ 6" is "Battlefield 6".
+// strips trademark symbols and collapses whitespace
 pub fn tidy(title: &str) -> String {
     let plain: String = title
         .chars()
@@ -325,12 +275,7 @@ pub fn tidy(title: &str) -> String {
     plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The title to show for a program, from the best source there is: Steam's name for the
-/// game, then the product the file says it is part of, then what the file says it is, then
-/// the file's own name.
-///
-/// Windows' own programs all give Windows as their product, so for them the description is
-/// the name ("Notepad"), and the desktop itself is "Desktop".
+// prefers steam, then product (skipping windows os), description, exe stem
 pub fn title(
     steam: Option<&str>,
     product: Option<&str>,
@@ -438,7 +383,6 @@ mod tests {
             games.title_of(&common.join("Battlefield 6").join("bf6.exe")),
             Some("Battlefield 6")
         );
-        // However the path is spelled, and however deep the program sits.
         let deep = second
             .join("STEAMAPPS")
             .join("common")
@@ -448,15 +392,12 @@ mod tests {
             .join("Win64")
             .join("WardogsClient-Win64-Shipping.exe");
         assert_eq!(games.title_of(&deep), Some("Wardogs"));
-        // A folder that only starts with a game's name is not that game.
         assert_eq!(
             games.title_of(&common.join("Battlefield 6 Beta").join("bf6.exe")),
             None
         );
         assert_eq!(games.title_of(Path::new("C:\\Windows\\notepad.exe")), None);
 
-        // Steam's small picture of a game is the file named by forty digits in the folder
-        // of pictures named by the game's number, and no other file there.
         let bf6 = common.join("Battlefield 6").join("bf6.exe");
         assert_eq!(games.icon_of(&bf6), None);
         let pictures = steam.join("appcache").join("librarycache").join("1");
@@ -471,12 +412,9 @@ mod tests {
         assert_eq!(games.icon_for("battlefield 6"), Some(icon));
         assert_eq!(games.icon_for("Wardogs"), None);
         assert_eq!(games.icon_for("Desktop"), None);
-        // A game with no folder of pictures has none, and neither has what is no game.
         assert_eq!(games.icon_of(&deep), None);
         assert_eq!(games.icon_of(Path::new("C:\\Windows\\notepad.exe")), None);
 
-        // Its wide picture is the one called `library_hero.jpg`, in that folder or in a
-        // folder inside it, and not the blurred one beside it.
         assert_eq!(games.art_of(&bf6), None);
         let inside = pictures.join("5efba891507f611d94ef6685cc2af7cd0640f55d");
         fs::write(inside.join("library_hero_blur.jpg"), "").unwrap();
@@ -545,9 +483,7 @@ mod tests {
         ];
         assert!(excluded(&list, "Mini Metro", "MiniMetro"));
         assert!(excluded(&list, "mini metro", "MiniMetro"));
-        // Named as its folder of clips is, which has lost what Windows forbids in a name.
         assert!(excluded(&list, "Call of Duty: Black Ops 7", "cod"));
-        // Named by its program's file.
         assert!(excluded(&list, "Roblox", "RobloxPlayerBeta"));
         assert!(!excluded(&list, "Battlefield 6", "bf6"));
         assert!(!excluded(&list, "Mini Metro 2", "MiniMetro2"));

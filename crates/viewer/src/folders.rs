@@ -1,8 +1,3 @@
-//! Hears the library's clip folders change (`ReadDirectoryChangesW`), so the gallery
-//! reads them again the moment a clip comes, goes or is renamed, not at a look every few
-//! seconds. Only names are heard: a file growing (a session being recorded whole) wakes
-//! nothing. Changes that come together are told as one.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,28 +15,23 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::HSTRING;
 
-/// How long after a change others are waited for, to be told with it: a save, a trim
-/// or a copy in Explorer is several.
+// debounce window for bursts of rename/write events
 const SETTLE: Duration = Duration::from_millis(150);
-/// Bytes Windows may gather changes in between two reads of them. Past it they are
-/// lost, and the folders are read again whole.
+// watch buffer bytes, overflow triggers full rescan
 const GATHERED: usize = 64 << 10;
 const HEARD: FILE_NOTIFY_CHANGE =
     FILE_NOTIFY_CHANGE(FILE_NOTIFY_CHANGE_FILE_NAME.0 | FILE_NOTIFY_CHANGE_DIR_NAME.0);
 
-/// Folders being listened to, for as long as this is kept.
 pub struct Watch {
-    /// Set to have the thread end. Kept as a number, which crosses threads.
+    // stop event handle stored as isize for send
     stop: isize,
-    /// Cleared by the thread when it can no longer hear them (a drive unplugged).
+    // cleared when watcher thread exits
     hearing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Watch {
-    /// Listens to each of `folders` and what is in them, sending on `changed` once for
-    /// each run of changes that matter to the gallery. `None` if any of them cannot be
-    /// listened to, as when it is not there: then the folders are to be read now and then.
+    // returns none if any folder cannot be opened
     pub fn start(folders: &[PathBuf], changed: UnboundedSender<()>) -> Option<Self> {
         let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         let mut heard = Vec::new();
@@ -73,7 +63,6 @@ impl Watch {
         })
     }
 
-    /// False once the folders can no longer be heard, and a new watch is to be tried.
     pub fn hearing(&self) -> bool {
         self.hearing.load(Ordering::Acquire)
     }
@@ -90,24 +79,21 @@ impl Drop for Watch {
     }
 }
 
-/// One folder listened to, with a read of its changes always asked for.
 struct Folder {
     handle: HANDLE,
-    /// Set by Windows when the read has something.
     ready: HANDLE,
-    /// Boxed, so they stay where Windows was told they are while it writes to them.
+    // boxed for stable address during async overlapped io
     overlapped: Box<OVERLAPPED>,
     buffer: Box<[u32]>,
 }
 
-// Only ever used by the one thread it is handed to.
+// safety: moved exclusively to watcher thread
 unsafe impl Send for Folder {}
 
 impl Folder {
     fn open(folder: &Path) -> Option<Self> {
         unsafe {
-            // Every kind of sharing, so nothing anyone does to the folder is refused for
-            // its being listened to: renamed, deleted, or its files written.
+            // full sharing so watched folder can still be renamed or deleted
             let handle = CreateFileW(
                 &HSTRING::from(folder.as_os_str()),
                 FILE_LIST_DIRECTORY.0,
@@ -135,7 +121,6 @@ impl Folder {
         }
     }
 
-    /// Asks Windows for the next changes. False if it will not give them.
     fn ask(&mut self) -> bool {
         unsafe {
             ReadDirectoryChangesW(
@@ -152,9 +137,7 @@ impl Folder {
         }
     }
 
-    /// What the read that is ready says: `Some(true)` if any change matters to the
-    /// gallery, which changes too many to have been kept are taken to; `None` if the
-    /// folder can no longer be heard.
+    // returns none on watch failure, treats buffer overflow as relevant change
     fn take(&mut self) -> Option<bool> {
         let mut bytes = 0;
         unsafe { GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, false) }.ok()?;
@@ -166,7 +149,7 @@ impl Folder {
 impl Drop for Folder {
     fn drop(&mut self) {
         unsafe {
-            // The read asked for is called off and waited out before what it writes to goes.
+            // cancel and drain pending io before freeing buffer and overlapped
             if CancelIoEx(self.handle, Some(&*self.overlapped)).is_ok() {
                 let mut bytes = 0;
                 let _ = GetOverlappedResult(self.handle, &*self.overlapped, &mut bytes, true);
@@ -177,8 +160,6 @@ impl Drop for Folder {
     }
 }
 
-/// The thread: waits for any folder's changes, or `stop`, and tells `changed` once each
-/// run of changes that matter has settled.
 fn listen(mut folders: Vec<Folder>, stop: HANDLE, changed: &UnboundedSender<()>) {
     let mut events = vec![stop];
     events.extend(folders.iter().map(|folder| folder.ready));
@@ -201,7 +182,7 @@ fn listen(mut folders: Vec<Folder>, stop: HANDLE, changed: &UnboundedSender<()>)
             Some(at) if at > 0 && at < events.len() => match folders[at - 1].take() {
                 Some(matters) => pending |= matters,
                 None => {
-                    // What was heard before it went is still told.
+                    // flush pending notification before exit
                     if pending {
                         let _ = changed.unbounded_send(());
                     }
@@ -213,14 +194,11 @@ fn listen(mut folders: Vec<Folder>, stop: HANDLE, changed: &UnboundedSender<()>)
     }
 }
 
-/// The names of the files and folders a read of `bytes` bytes says changed, each as a
-/// path within the folder listened to.
 fn names(buffer: &[u32], bytes: usize) -> impl Iterator<Item = String> + '_ {
     let mut at = Some(0usize);
     std::iter::from_fn(move || {
         let start = at?;
-        // NextEntryOffset, Action, FileNameLength, then the name: all in 32-bit steps but
-        // the name, which starts on one.
+        // file_notify_information layout: next_offset, action, name_len, utf-16 name
         let word = |offset: usize| buffer.get((start + offset) / 4).copied();
         if start + 12 > bytes {
             return None;
@@ -241,9 +219,7 @@ fn names(buffer: &[u32], bytes: usize) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// Whether a change to `name`, a path within a clip folder, changes what the gallery
-/// lists: a clip, or a game's folder. Not a file being written (`.partial`), nor any other
-/// file Echo or anything else keeps there.
+// only mp4 clips and top-level game dirs, ignore partial temp files
 fn matters(name: &str) -> bool {
     let lower = name.to_lowercase();
     let game_folder = !name.contains('\\') && !lower.ends_with(".partial");
@@ -258,7 +234,6 @@ mod tests {
 
     use super::*;
 
-    /// A read as Windows writes it: each change's three numbers, then its name.
     fn read_of(changes: &[&str]) -> (Vec<u32>, usize) {
         let mut bytes: Vec<u8> = Vec::new();
         for (index, name) in changes.iter().enumerate() {
@@ -311,7 +286,6 @@ mod tests {
         path
     }
 
-    /// Whether `changed` is told within a second.
     fn told(changed: &mut mpsc::UnboundedReceiver<()>) -> bool {
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
@@ -331,22 +305,18 @@ mod tests {
         std::fs::create_dir_all(&game).unwrap();
         let (tell, mut changed) = mpsc::unbounded();
         let watch = Watch::start(std::slice::from_ref(&clips), tell).expect("a watch");
-        // Written under its unfinished name: nothing to tell.
         let partial = game.join("Alpha 1.mp4.partial");
         std::fs::write(&partial, vec![0; 1 << 20]).unwrap();
         assert!(!told(&mut changed));
-        // Given its name: one change, however many Windows sends for it.
         std::fs::rename(&partial, game.join("Alpha 1.mp4")).unwrap();
         assert!(told(&mut changed));
         assert!(!told(&mut changed), "told once");
-        // A new game's folder, and a clip in it, together.
         let other = clips.join("Beta");
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("Beta 1.mp4"), b"x").unwrap();
         assert!(told(&mut changed));
         assert!(watch.hearing());
         drop(watch);
-        // The folder can be renamed once nothing listens: nothing held on to it.
         std::fs::rename(&clips, root.join("Clips gone")).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -366,7 +336,6 @@ mod tests {
         let watch = Watch::start(std::slice::from_ref(&clips), tell).expect("a watch");
         let moved = root.join("Moved");
         std::fs::rename(&clips, &moved).expect("renamed while listened to");
-        // Still heard where it went, which the gallery looks out for.
         std::fs::write(moved.join("a.mp4"), b"x").unwrap();
         assert!(told(&mut changed));
         assert!(watch.hearing());

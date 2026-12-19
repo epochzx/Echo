@@ -1,13 +1,3 @@
-//! A clip as it was recorded, before an edit was saved over it. Save, a crop's Save and
-//! a compression's Replace put the clip as it was in the Recycle Bin, under the name the
-//! edit then takes; what is written over it says which item of the bin that was
-//! (`mp4::Original`), and Restore original puts it back.
-//!
-//! The bin is read from its own files: on each drive, `$Recycle.Bin\<user>\` holds a
-//! `$R…` file that is the item and a `$I…` record of it, which says where it was and
-//! when it went. Putting it back is what Explorer's Restore does: the `$R` file renamed
-//! to where it was, and its record removed.
-
 use std::fs;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -16,26 +6,23 @@ use echo_core::mp4::{self, Original};
 
 use crate::{trim, work};
 
-/// The bin's folder at the root of every drive.
 const BIN: &str = "$Recycle.Bin";
-/// A record is a few hundred bytes; anything far longer is not one.
+// max expected recycle bin metadata file size
 const RECORD_LIMIT: u64 = 64 * 1024;
 
-/// An item of the Recycle Bin, as its record says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binned {
-    /// Where it was put in the bin from.
+    // original path before deletion
     pub from: PathBuf,
-    /// When, as Windows counts time.
+    // windows filetime
     pub deleted: u64,
     pub size: u64,
-    /// The record (`$I…`) and the item itself (`$R…`).
+    // recycle bin metadata ($i) and payload ($r) paths
     pub record: PathBuf,
     pub item: PathBuf,
 }
 
 impl Binned {
-    /// What a clip written over this one says of it.
     pub fn said(&self) -> Original {
         Original {
             deleted: self.deleted,
@@ -45,9 +32,7 @@ impl Binned {
     }
 }
 
-/// What a `$I` record says: a version, the item's size, when it went (a `FILETIME`),
-/// then the whole path it was at. Version 1 keeps the path in 260 characters; version 2,
-/// from Windows 10, says first how many characters it is.
+// parses windows $i recycle bin record (v1 fixed 260-char path, v2 length-prefixed)
 fn read_record(bytes: &[u8]) -> Option<(PathBuf, u64, u64)> {
     let number = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
     let (size, deleted) = (number(8)?, number(16)?);
@@ -76,7 +61,6 @@ fn read_record(bytes: &[u8]) -> Option<(PathBuf, u64, u64)> {
     ))
 }
 
-/// The item the record at `record` is of, if it is a record and its item is there.
 fn binned(record: &Path) -> Option<Binned> {
     let name = record.file_name()?.to_str()?;
     let rest = name.strip_prefix("$I")?;
@@ -94,8 +78,7 @@ fn binned(record: &Path) -> Option<Binned> {
     })
 }
 
-/// The bins `clip` may have gone to: the one on its own drive, and the one on the drive
-/// its folder really is on, where that is reached through a link.
+// recycle bin dirs on clip drive and canonical target drive
 fn bins(clip: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     let real = clip
@@ -108,7 +91,7 @@ fn bins(clip: &Path) -> Vec<PathBuf> {
             roots.push(root.to_owned());
         }
     }
-    // Each user has a folder of their own in a drive's bin, and only theirs can be read.
+    // skip inaccessible user sid folders
     roots
         .iter()
         .filter_map(|root| fs::read_dir(root.join(BIN)).ok())
@@ -119,12 +102,11 @@ fn bins(clip: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Two paths name the same file as Windows records them: its case does not count.
 fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-/// Every item in the bin that was put there from `clip`'s path, the first to go first.
+// bin entries deleted from clip path, oldest first
 fn binned_from(clip: &Path) -> Vec<Binned> {
     let mut found: Vec<Binned> = bins(clip)
         .iter()
@@ -139,18 +121,13 @@ fn binned_from(clip: &Path) -> Vec<Binned> {
     found
 }
 
-/// The item the clip at `clip` says is its original, if that is still in the bin and is
-/// the same one.
 fn named(clip: &Path, said: &Original) -> Option<Binned> {
     binned(&said.record)
         .filter(|item| same_path(&item.from, clip))
         .filter(|item| item.deleted == said.deleted && item.size == said.size)
 }
 
-/// Where the clip at `clip` as it was recorded is, if it is in the bin. A clip that says
-/// is taken at its word. One edited before clips said, or whose word is out of date, is
-/// taken to be the first item put in the bin from its path: every edit is saved over the
-/// clip under its own name, so they are the clip as it was before each.
+// finds original in bin via clip metadata, falling back to oldest matching entry
 pub fn of(clip: &Path) -> Option<Binned> {
     let about = mp4::about(clip);
     if !about.edited() {
@@ -164,11 +141,7 @@ pub fn of(clip: &Path) -> Option<Binned> {
     binned_from(clip).into_iter().next()
 }
 
-/// After `clip` went to the bin to be written over by `partial`: has `partial` say where
-/// the clip as it was recorded is. That is `kept`, the original of the clip that went, if
-/// it had one in the bin; otherwise the clip that went is the original, the last item put
-/// in the bin from its path, of `size` bytes. Nothing is said if neither is there: the
-/// clip was deleted outright (too big for the bin), and nothing can bring it back.
+// tags edited clip with original bin record so restore can find it
 pub fn remember(clip: &Path, kept: Option<Binned>, size: u64, partial: &Path) {
     let original = kept.or_else(|| {
         binned_from(clip)
@@ -183,12 +156,7 @@ pub fn remember(clip: &Path, kept: Option<Binned>, size: u64, partial: &Path) {
     }
 }
 
-/// Puts the clip at `clip` back as it was recorded, from the Recycle Bin, and the clip
-/// as it is in the bin in its place, so nothing is lost. Nothing must hold the clip open.
-/// If the original cannot be put back, the clip stays as it is and the bin as it was.
-///
-/// An original a restore that was cut short had already taken out of the bin is beside the
-/// clip, and is what is put back: it is in no bin to be found.
+// swaps clip with original from bin, resuming interrupted restores from sidecar
 pub fn restore(clip: &Path) -> Result<(), trim::Problem> {
     let _work = work::begin();
     let aside = aside(clip);
@@ -201,12 +169,11 @@ pub fn restore(clip: &Path) -> Result<(), trim::Problem> {
     put_back(clip, &original)
 }
 
-/// Where a clip's original is between leaving the bin and being given the clip's name.
+// staging path while swapping original back
 fn aside(clip: &Path) -> PathBuf {
     clip.with_extension("mp4.restoring")
 }
 
-/// Gives the original at `aside` the name of `clip`, which has gone to the bin.
 fn name_again(aside: &Path, clip: &Path) -> Result<(), trim::Problem> {
     fs::rename(aside, clip).map_err(|e| {
         format!(
@@ -218,10 +185,8 @@ fn name_again(aside: &Path, clip: &Path) -> Result<(), trim::Problem> {
     })
 }
 
-/// Puts the item `original` back at `clip`, sending what is there to the bin.
 fn put_back(clip: &Path, original: &Binned) -> Result<(), trim::Problem> {
-    // Out of the bin first, beside the clip under a name no clip has, so that nothing is
-    // in the bin's way and nothing waits on the clip's name.
+    // stage outside bin before recycling current clip
     let aside = aside(clip);
     if aside.exists() {
         return Err(format!("{} is in the way", aside.display()).into());
@@ -240,14 +205,14 @@ fn put_back(clip: &Path, original: &Binned) -> Result<(), trim::Problem> {
         .into());
     }
     name_again(&aside, clip)?;
-    // The item is out of the bin: its record goes, as Explorer's Restore does.
+    // remove $i metadata after restoring $r file
     if let Err(e) = fs::remove_file(&original.record) {
         eprintln!("the Recycle Bin's record of the original stays: {e}");
     }
     Ok(())
 }
 
-/// A record as Windows 10 and later writes one, for the tests.
+// builds v2 $i record
 #[cfg(test)]
 fn record(from: &Path, size: u64, deleted: u64) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
@@ -271,7 +236,7 @@ mod tests {
             read_record(&record(from, 1234, 99)),
             Some((from.to_owned(), 1234, 99))
         );
-        // Version 1 keeps the path in 260 characters, ended by a zero.
+        // v1 fixed 260-char null-terminated path
         let mut old = 1u64.to_le_bytes().to_vec();
         old.extend(1234u64.to_le_bytes());
         old.extend(99u64.to_le_bytes());
@@ -279,7 +244,6 @@ mod tests {
         path.resize(260, 0);
         old.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
         assert_eq!(read_record(&old), Some((from.to_owned(), 1234, 99)));
-        // Anything else is not one.
         assert_eq!(read_record(&old[..30]), None);
         assert_eq!(read_record(&[3; 600]), None);
     }
@@ -292,14 +256,12 @@ mod tests {
         let from = Path::new(r"D:\Echo\Clips\Wardogs\clip.mp4");
         let record_file = folder.join("$IAB12CD.mp4");
         fs::write(&record_file, record(from, 5, 7)).unwrap();
-        // Without its item it is no item.
         assert_eq!(binned(&record_file), None);
         fs::write(folder.join("$RAB12CD.mp4"), "12345").unwrap();
         let item = binned(&record_file).unwrap();
         assert_eq!(item.from, from);
         assert_eq!(item.item, folder.join("$RAB12CD.mp4"));
         assert_eq!(item.said().record, record_file);
-        // What a clip says of it names it only while it is the same one.
         let mut said = item.said();
         assert_eq!(named(from, &said), Some(item.clone()));
         assert_eq!(
@@ -311,7 +273,6 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
-    /// Leaves one item in the Recycle Bin (`echo-cut-short-test.mp4`).
     #[test]
     #[ignore = "puts a file in the Recycle Bin"]
     fn a_restore_cut_short_is_taken_up_by_the_next() {
@@ -327,14 +288,11 @@ mod tests {
         fs::remove_file(&clip).unwrap();
     }
 
-    /// Puts clips in the Recycle Bin and brings the first back, leaving two items there
-    /// (`echo-restore-test.mp4`): `cargo test -p echo-viewer restore -- --ignored`.
     #[test]
     #[ignore = "puts files in the Recycle Bin"]
     fn the_first_clip_comes_back_from_the_bin_and_the_last_goes_there() {
         let clip = std::env::temp_dir().join("echo-restore-test.mp4");
         let write = |text: &str| fs::write(&clip, format!("a test file from Echo: {text}"));
-        // Recorded, then two edits saved over it, each sending the one before to the bin.
         write("recorded").unwrap();
         let size = fs::metadata(&clip).unwrap().len();
         crate::files::recycle(&clip).unwrap();
@@ -347,8 +305,6 @@ mod tests {
         crate::files::recycle(&clip).unwrap();
         write("cut again").unwrap();
 
-        // The cut said which: the first, of the two from this path (a run before may have
-        // left more).
         assert!(binned_from(&clip).len() >= 2);
         let original = named(&clip, &first).expect("the original is in the bin");
         put_back(&clip, &original).unwrap();

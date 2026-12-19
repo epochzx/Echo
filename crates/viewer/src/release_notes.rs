@@ -1,7 +1,3 @@
-//! The notes of Echo's releases, as GitHub has them: fetching and reading them, and the box
-//! over the window that shows them. Opened from the settings it holds every release's; once
-//! after an update, that release's and those of the ones it passed over.
-
 use std::time::Instant;
 
 use gpui::{
@@ -18,32 +14,25 @@ use crate::widgets::{
 };
 use crate::{format, theme, web};
 
-/// Where GitHub lists Echo's releases. ⚠️ Asked without a token, so it answers only while
-/// the repository is public.
+// unauthenticated github api, requires public repo
 const RELEASES: &str = "https://api.github.com/repos/epochzx/Echo/releases?per_page=100";
-/// The most taken of its answer: a release is about 8 KB of it.
+// response cap, ~8 kb per release
 const MOST: usize = 8 * 1024 * 1024;
 
-/// How wide the box is.
 const WIDTH: f32 = 460.;
-/// How much of the window's height the notes in it take: every release's always, one
-/// release's at the most.
+// max viewport height fraction for notes
 const SHARE: f32 = 0.6;
-/// Windows' cross.
 const CLOSE: &str = "\u{e8bb}";
-/// The heading of the box that holds every release's notes.
 const EVERY: &str = "Release notes";
 
-/// A release with notes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub version: VersionKey,
-    /// The day it was published, worded.
+    // formatted publish date
     day: SharedString,
     lines: Vec<Line>,
 }
 
-/// One line of a release's notes.
 #[derive(Debug, Clone, PartialEq)]
 enum Line {
     Heading(SharedString),
@@ -53,7 +42,6 @@ enum Line {
 
 #[cfg(test)]
 impl Release {
-    /// A release of `version` with one line of notes.
     pub fn for_test(version: VersionKey) -> Self {
         Self {
             version,
@@ -63,12 +51,11 @@ impl Release {
     }
 }
 
-/// A version as it is shown: `v0.9.2`.
 pub fn named((major, minor, patch, _): VersionKey) -> String {
     format!("v{major}.{minor}.{patch}")
 }
 
-/// Every release with notes, the newest first. Goes online, and blocks while it does.
+// blocking network fetch, newest first
 pub fn fetch() -> Result<Vec<Release>, String> {
     let answer = web::get(RELEASES, None, MOST)?;
     if answer.status != 200 {
@@ -78,8 +65,7 @@ pub fn fetch() -> Result<Vec<Release>, String> {
         .ok_or_else(|| "GitHub's answer could not be read".to_owned())
 }
 
-/// The releases in GitHub's list, the newest version first. One with no notes is left
-/// out: a release can be published before its notes are there.
+// newest first, skips drafts, prereleases, and empty bodies
 fn releases(json: &str) -> Option<Vec<Release>> {
     let listed: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     let mut releases: Vec<Release> = listed
@@ -102,8 +88,7 @@ fn releases(json: &str) -> Option<Vec<Release>> {
     Some(releases)
 }
 
-/// A release's notes as lines. They are bullets; a heading and a plain line are told apart
-/// too, and nothing else of Markdown is.
+// parses bullets, headings, and plain lines only
 fn lines(body: &str) -> Vec<Line> {
     body.lines()
         .map(str::trim)
@@ -126,7 +111,7 @@ fn lines(body: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Markdown's words without its marks for bold and code, and a link as its words alone.
+// strips bold, code, and link markdown
 fn plain(words: &str) -> String {
     let words = words.replace("**", "").replace('`', "");
     let mut plain = String::with_capacity(words.len());
@@ -147,8 +132,7 @@ fn plain(words: &str) -> String {
     plain.trim().to_owned()
 }
 
-/// Made-up notes, for a window opened to be looked at (`ECHO_SHOW`), which goes online for
-/// nothing.
+// offline placeholder notes for preview mode
 pub fn made_up() -> Vec<Release> {
     (0..14)
         .rev()
@@ -164,17 +148,12 @@ pub fn made_up() -> Vec<Release> {
         .collect()
 }
 
-/// Releases' notes, one under another, scrolling where they do not fit.
 struct NotesList {
     releases: Vec<Release>,
-    /// Every release, filling what it is in. Otherwise What's new's, as tall as their
-    /// notes up to [`SHARE`]. Each is under its version but for What's new's one alone,
-    /// which the box's heading names.
+    // true for full list, false for whats-new popup
     every: bool,
     scroll: ScrollHandle,
-    /// The scrollbar's handle being dragged.
     drag: Option<ScrollDrag>,
-    /// The middle button held over the notes, moving them.
     autoscroll: Option<Autoscroll>,
 }
 
@@ -189,7 +168,6 @@ impl NotesList {
         }
     }
 
-    /// The bar, as the notes were last laid out. `None` when they all fit.
     fn scrollbar(&self) -> Option<Scrollbar> {
         Scrollbar::new(
             self.scroll.bounds().size.height,
@@ -198,13 +176,12 @@ impl NotesList {
         )
     }
 
-    /// Moves the notes with the scrollbar's handle.
     fn drag_scrollbar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            // Let go somewhere the window did not see.
+            // button released outside window
             self.drag = None;
             return;
         }
@@ -217,7 +194,6 @@ impl NotesList {
         }
     }
 
-    /// Moves the notes while the middle button is held, by the time since the last frame.
     fn autoscroll(&mut self, window: &mut Window) {
         let Some(held) = self.autoscroll.as_mut() else {
             return;
@@ -269,7 +245,7 @@ impl Render for NotesList {
                     })
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    // The bar follows the wheel.
+                    // redraw scrollbar on wheel scroll
                     .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                     .on_mouse_down(
                         MouseButton::Middle,
@@ -287,11 +263,11 @@ impl Render for NotesList {
                         } else {
                             notes(&release.lines)
                         };
-                        // Clear of the bar, which lies over the right edge.
+                        // inset for overlay scrollbar
                         div().pr_5().child(notes)
                     })),
             )
-            // After the scrolling box, so it is laid out by the time this looks.
+            // must follow scroll container so layout bounds are ready
             .child(moved)
             .when_some(bar, |list, bar| {
                 let offset = bar.offset;
@@ -308,8 +284,6 @@ impl Render for NotesList {
     }
 }
 
-/// A release among the others: its version, its day and its notes, under a line that sets
-/// it off from the one before it.
 fn under_its_version(release: &Release, first: bool) -> gpui::Div {
     div()
         .pb_4()
@@ -339,7 +313,6 @@ fn under_its_version(release: &Release, first: bool) -> gpui::Div {
         .child(notes(&release.lines))
 }
 
-/// A release's notes, a line under another.
 fn notes(lines: &[Line]) -> gpui::Div {
     div()
         .flex()
@@ -366,10 +339,8 @@ fn notes(lines: &[Line]) -> gpui::Div {
         }))
 }
 
-/// The box is to go.
 pub struct Closed;
 
-/// What the box holds.
 enum Holds {
     Loading,
     Failed(SharedString),
@@ -377,7 +348,6 @@ enum Holds {
     One(Entity<NotesList>),
 }
 
-/// The box over the window that shows notes.
 pub struct NotesBox {
     heading: SharedString,
     holds: Holds,
@@ -388,15 +358,12 @@ pub struct NotesBox {
 impl EventEmitter<Closed> for NotesBox {}
 
 impl NotesBox {
-    /// Every release's notes, fetched as the box opens.
     pub fn every(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut every = Self::holding(EVERY.into(), Holds::Loading, window, cx);
         every.fetch(cx);
         every
     }
 
-    /// What's new: the notes of the release Echo was updated to, and of those it passed
-    /// over, each under its version where there are several.
     pub fn whats_new(news: News, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let heading = match news.releases.as_slice() {
             [release] => format!("What's new in {}", named(release.version)),
@@ -422,7 +389,6 @@ impl NotesBox {
         }
     }
 
-    /// Turns the box into the one of every release's notes, where it is.
     fn show_every(&mut self, cx: &mut Context<Self>) {
         self.heading = EVERY.into();
         self.fetch(cx);
@@ -451,7 +417,7 @@ impl NotesBox {
 
 impl Render for NotesBox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // As tall before the notes come as with them, so the box does not jump.
+        // fixed height while loading to prevent layout jump
         let tall = div().h(window.viewport_size().height * SHARE);
         let middle = || {
             div()
@@ -481,7 +447,6 @@ impl Render for NotesBox {
                 )
                 .into_any_element(),
         };
-        // Under one release's notes, a link that turns the box into every release's.
         let foot = matches!(self.holds, Holds::One(_)).then(|| {
             div().flex().child(
                 div()
@@ -494,7 +459,6 @@ impl Render for NotesBox {
                     .child("Full release notes"),
             )
         });
-        // Everything under the box is dimmed and out of the mouse's reach.
         div()
             .id("notes-box")
             .occlude()
@@ -514,7 +478,6 @@ impl Render for NotesBox {
             })
             .child(
                 box_frame(WIDTH)
-                    // A press anywhere else in the window closes the box.
                     .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(Closed)))
                     .child(
                         div()
@@ -554,7 +517,6 @@ mod tests {
         Line::Point(words.into())
     }
 
-    /// Notes as they have been written: either bullet, either line ending.
     #[test]
     fn notes_read_as_bullets() {
         assert_eq!(
@@ -585,7 +547,6 @@ mod tests {
                 point("See the page and this")
             ]
         );
-        // What only looks like a mark is left as it was written.
         assert_eq!(plain("a [note] on (this"), "a [note] on (this");
         assert_eq!(lines("#1 fix"), [Line::Words("#1 fix".into())]);
     }
@@ -615,7 +576,6 @@ mod tests {
         assert!(super::releases("{\"message\": \"Not Found\"}").is_none());
     }
 
-    /// The real list, with no key and nothing of the user's: prints each release.
     #[test]
     #[ignore = "goes online"]
     fn fetches_the_real_notes() {

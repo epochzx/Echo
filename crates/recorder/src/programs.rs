@@ -1,16 +1,3 @@
-//! Which programs' sound makes up the PC's while more than one Discord is running.
-//!
-//! Windows gives everything but one program's sound, never everything but two. So with
-//! more Discords than one the PC's sound is put together from the other programs instead,
-//! each singled out. The programs are those in Windows' volume mixer, on every playback
-//! device: one is listed from when it readies its sound, which is mostly well before it
-//! plays any, and Windows tells of a new one as it comes.
-//!
-//! A program singled out brings the programs it started with it, so one that started
-//! another heard here is heard for both, and one that started a Discord is left out.
-//!
-//! Windows' own sounds belong to no program in the mixer, and are not heard this way.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,21 +12,17 @@ use windows::core::{Interface, Ref, Result, implement};
 
 use crate::foreground::{self, Listed};
 
-/// Windows' shell, which starts nearly every program. It is never singled out: what it
-/// started may hold a Discord whose own starter has gone, which no list shows.
+// never singled out since orphan discord children may fall under shell
 const SHELL: &str = "explorer";
 
-/// Windows' volume mixer, watched for programs that play sound.
 pub struct Mixer {
     devices: Vec<Watched>,
-    /// Set by Windows when a program readies a sound.
+    // set on new audio session
     changed: Arc<AtomicBool>,
-    /// The programs seen in the mixer and still running. One that has let its sound go is
-    /// kept, as it may ready another for every sound it plays.
+    // live pids seen in mixer, kept across transient sessions
     seen: Vec<u32>,
 }
 
-/// One playback device's part of the mixer.
 struct Watched {
     id: String,
     sessions: IAudioSessionManager2,
@@ -71,14 +54,11 @@ impl Mixer {
         }
     }
 
-    /// Whether a program has readied a sound since this was last asked.
     pub fn changed(&self) -> bool {
         self.changed.swap(false, Ordering::AcqRel)
     }
 
-    /// The programs to single out, in order of id, for everything the PC plays but
-    /// `discords`. `None` if no device's part of the mixer can be read. Nothing is opened:
-    /// the mixer names the programs.
+    // sorted pids to capture excluding discords, none if mixer unreadable
     pub fn programs(
         &mut self,
         devices: &IMMDeviceEnumerator,
@@ -86,7 +66,7 @@ impl Mixer {
         discords: &[u32],
     ) -> Option<Vec<u32>> {
         let _ = unsafe { self.watch(devices) };
-        // A device whose part cannot be read is let go of, and tried again the next time.
+        // drop unreadable device to retry next call
         self.devices
             .retain(|device| match unsafe { playing(&device.sessions) } {
                 Ok(playing) => {
@@ -105,7 +85,6 @@ impl Mixer {
         Some(apart(listed, &foreground::started(), discords, &self.seen))
     }
 
-    /// Watches every playback device there now is, and lets go of those that have gone.
     unsafe fn watch(&mut self, devices: &IMMDeviceEnumerator) -> Result<()> {
         unsafe {
             let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -141,14 +120,13 @@ impl Mixer {
     }
 }
 
-/// The programs with a sound ready on one device, playing this moment or not. ⚠️ Windows
-/// tells of new ones only once it has been asked for this list.
+// must enumerate sessions once before windows sends session notifications
 unsafe fn playing(sessions: &IAudioSessionManager2) -> Result<Vec<u32>> {
     unsafe {
         let all = sessions.GetSessionEnumerator()?;
         let mut programs = Vec::new();
         for n in 0..all.GetCount()? {
-            // One that goes while it is asked about is no reason to miss the rest.
+            // skip sessions that vanish mid-enumeration
             let Ok(session) = all.GetSession(n) else {
                 continue;
             };
@@ -167,9 +145,7 @@ unsafe fn playing(sessions: &IAudioSessionManager2) -> Result<Vec<u32>> {
     }
 }
 
-/// Of the programs `playing`, the ones to single out so that each is heard once and no
-/// Discord is: none that a Discord started or that started one, and none started by
-/// another that is singled out.
+// filter playing pids to exclude discords, their ancestors/descendants, and covered children
 fn apart(
     listed: &[Listed],
     started: &HashMap<u32, i64>,
@@ -180,8 +156,7 @@ fn apart(
         .iter()
         .map(|(id, parent, _)| (*id, *parent))
         .collect();
-    // The processes above this one, nearest first. Windows gives a process that has ended
-    // its id away again, so a parent younger than its child is another program.
+    // ancestors nearest first, stop if parent is younger due to pid reuse
     let above = |process: u32| {
         let mut above = Vec::new();
         let mut child = process;
@@ -224,7 +199,6 @@ fn apart(
 mod tests {
     use super::*;
 
-    /// The programs singled out of `playing` with Discord at 10 and Discord PTB at 20.
     fn singled_out(rows: &[(u32, u32, &str)], started: &[(u32, i64)], playing: &[u32]) -> Vec<u32> {
         let mut listed: Vec<Listed> = vec![
             (4, 1, "explorer".into()),
@@ -287,7 +261,6 @@ mod tests {
             began.elapsed()
         );
         assert!(!before.contains(&std::process::id()));
-        // Itself, or a program above it that is in the mixer too.
         assert!(mixer.seen.contains(&std::process::id()), "{after:?}");
     }
 
@@ -329,7 +302,7 @@ mod tests {
 
     #[test]
     fn an_id_given_to_a_younger_program_is_not_the_one_that_started_it() {
-        // The game's starter has ended and the browser has its id now.
+        // reused pid now belongs to younger browser
         let rows = [(40, 4, "browser"), (30, 40, "Game")];
         assert_eq!(singled_out(&rows, &[(40, 9), (30, 5)], &[30, 40]), [30, 40]);
         assert_eq!(singled_out(&rows, &[(40, 5), (30, 9)], &[30, 40]), [40]);

@@ -1,23 +1,3 @@
-//! A clip's sound tracks: which sounds each holds, and which one plays.
-//!
-//! A clip holds its default mix first, for players that play only a file's first track,
-//! then each sound alone. When both all PC audio and the game's own sound are recorded
-//! (All mode while a game is open), the mix holds all PC audio (which already includes
-//! the game) alongside the microphone and Discord, and the game's own sound sits on its
-//! own track beside it so the viewer can switch to game-only audio without doubling the
-//! game. Muting or switching is playing the track that holds exactly what is wanted, or
-//! else each wanted sound's lone track together. Clips made before 13 Dec 2026 hold seven,
-//! one for every way of hearing three sounds together. Every track but the first is marked
-//! off in the file: Windows' writer marks them all on, and some players then play them all
-//! at once. Windows' own players go by neither mark: they play the track that says it is
-//! the most sound a second, the last of those alike, so every track but the first is made
-//! to say it is less. Nothing moves in the file for either; a few bytes per track change.
-//!
-//! So that a clip with sounds muted plays without them everywhere, the track holding
-//! exactly what is left is made the first (`lead`): the tracks' descriptions change places
-//! and the frames stay where they are. A clip with no such track is given one by the
-//! viewer, and one with every sound muted a silent one, whose byte is 0.
-
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -26,21 +6,13 @@ use std::path::Path;
 
 use crate::mp4;
 
-/// The sounds a track can hold, one bit each, together in a byte: all PC audio (or, in
-/// older clips, the single desktop/game track), the microphone, Discord, and the game's
-/// own sound alone. The same bits are used in `crate::mp4::Muted` (where `PC` mutes all
-/// desktop/game audio and `GAME` switches a clip holding both `PC` and `GAME` to game
-/// only).
+// audio source bitmask, also used in mute byte (pc mutes desktop/game, game selects game-only)
 pub const PC: u8 = 1;
 pub const MIC: u8 = 2;
 pub const DISCORD: u8 = 4;
 pub const GAME: u8 = 8;
 
-/// The tracks a clip of these sounds holds, each as the sounds in it, in the order the
-/// recorder writes them: the default mix first, which other players play, then each sound
-/// alone. When both `PC` and `GAME` are present, the mix holds `PC` (which already
-/// contains the game) and never `GAME` too; if the mix is a single sound, no extra mix
-/// track is written because the first lone track already is the mix.
+// default mix first (pc excludes game when both present), then each sound alone
 pub fn layout(sounds: u8) -> Vec<u8> {
     let alone = [PC, GAME, MIC, DISCORD]
         .into_iter()
@@ -57,19 +29,14 @@ pub fn layout(sounds: u8) -> Vec<u8> {
     }
 }
 
-/// The tracks clips held before 13 Dec 2026, which are still read: every way of hearing
-/// these sounds together, most sounds first, ties by the bits.
+// legacy 7-track layout: all non-empty subsets, largest first
 fn every_way(sounds: u8) -> Vec<u8> {
     let mut tracks: Vec<u8> = (1..=sounds).filter(|held| held & !sounds == 0).collect();
     tracks.sort_by_key(|held| (std::cmp::Reverse(held.count_ones()), *held));
     tracks
 }
 
-/// What each of a clip's `count` sound tracks holds: as its file says (`marked`). For a
-/// file that does not say, three are PC audio and the microphone, as clips were before
-/// files said, four are all three sounds as the recorder laid them out, and seven all
-/// three as it did before. `None` when it cannot be told, which a single track never
-/// needs.
+// infer track bitmasks from legacy track counts when unmarked
 pub fn held(count: usize, marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
     match marked {
         Some(marked) if marked.len() == count => Some(marked),
@@ -80,10 +47,7 @@ pub fn held(count: usize, marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
     }
 }
 
-/// Which sounds of `available` are wanted given a `muted` byte (`crate::mp4::Muted::byte`):
-/// `PC` mutes desktop/game audio completely, `MIC` and `DISCORD` mute those voices, and
-/// `GAME` selects the isolated game track instead of all PC audio when `available` holds
-/// both `PC` and `GAME`.
+// resolve active sound bits from available tracks and mute byte
 pub fn wanted(available: u8, muted: u8) -> u8 {
     let voices = (available & (MIC | DISCORD)) & !muted;
     let desktop = if muted & PC != 0 {
@@ -96,9 +60,7 @@ pub fn wanted(available: u8, muted: u8) -> u8 {
     desktop | voices
 }
 
-/// The tracks, counted among the sound tracks, that play together to produce `wanted` and
-/// nothing else: the one holding exactly `wanted`, or else each sound of `wanted` on its
-/// own track. `None` when `wanted` is 0 or cannot be made of `held`.
+// audio track indices matching exact mix, or individual tracks to mix
 pub fn tracks_for(held: &[u8], wanted: u8) -> Option<Vec<usize>> {
     if wanted == 0 {
         return None;
@@ -114,46 +76,29 @@ pub fn tracks_for(held: &[u8], wanted: u8) -> Option<Vec<usize>> {
     Some(alone)
 }
 
-/// The tracks, counted among the sound tracks, that play together for a `muted` byte
-/// (`crate::mp4::Muted::byte`). `None` when every sound the clip has is muted, or when
-/// what is wanted cannot be made of its tracks.
 pub fn heard(held: &[u8], muted: u8) -> Option<Vec<usize>> {
     tracks_for(held, wanted(sounds(held), muted))
 }
 
-/// Every sound in any of these tracks.
 pub fn sounds(held: &[u8]) -> u8 {
     held.iter().fold(0, |all, held| all | held)
 }
 
-/// What came of `lead`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lead {
-    /// The first sound track holds exactly what is heard with the clip's mutes.
     First,
-    /// No track does. These, counted among the sound tracks, make it together; none of
-    /// them when every sound is muted, and what is missing is a silent track.
+    // audio track indices needed to build missing mix, empty means silent track
     Missing(Vec<usize>),
-    /// The file does not say what its tracks hold, or they cannot make what is wanted.
     Unknown,
 }
 
-/// Makes the sound track that holds what is heard of the clip at `path`, with the sounds
-/// its file says are muted left out, the first, which is the one other players play. No
-/// frame moves: the tracks' descriptions change places, and the file keeps its length
-/// (but for a box saying what each track holds, where it had none) and its date.
-///
-/// ⚠️ The file is held alone from the first look to the last byte: a clip something has
-/// open is a sharing violation and left as it was, and nothing can open one whose tracks
-/// have moved and which does not say so yet.
+// moves active audio track to first position in moov in place, keeping mtime
+// holds exclusive file lock to prevent reading half-reordered tracks
 pub fn lead(path: &Path) -> io::Result<Lead> {
     lead_sharing(path, 0)
 }
 
-/// As [`lead`], of a clip that is open to play in a way that lets it be written. Others
-/// can go on reading it meanwhile, though one opened in the millisecond its tracks take
-/// to move may find them half moved. Still a sharing violation where anything has it open
-/// in a way that does not let it be written, as most programs reading it do.
+// like lead, allows concurrent readers while clip is playing
 pub fn lead_while_played(path: &Path) -> io::Result<Lead> {
     const FILE_SHARE_READ: u32 = 1;
     lead_sharing(path, FILE_SHARE_READ)
@@ -185,8 +130,7 @@ fn lead_sharing(path: &Path, share: u32) -> io::Result<Lead> {
     if at == 0 {
         return Ok(Lead::First);
     }
-    // Said before anything moves: what the tracks hold is guessed by their usual order
-    // in a file that does not say.
+    // write track layout box before reordering unmarked files
     if !said {
         mp4::sounds_mark_in(&mut file, length, &held)?;
     }
@@ -203,8 +147,7 @@ fn lead_sharing(path: &Path, share: u32) -> io::Result<Lead> {
     Ok(Lead::First)
 }
 
-/// Marks the first sound track of a file just written as the one to play, however the
-/// others were marked, and the rest off, as `lead` leaves them.
+// enable first audio track and disable extras in moov
 pub fn play_first(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let length = file.metadata()?.len();
@@ -216,18 +159,14 @@ pub fn play_first(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// As `play_first_sound_track_only`, of a file just written: it is whole and plays
-/// either way, so a failure is said and is not a failure of whatever wrote the file.
+// best-effort post-write track flag fixup
 pub fn settle(path: &Path) {
     if let Err(e) = play_first_sound_track_only(path) {
         eprintln!("every sound track is marked to play at once: {e}");
     }
 }
 
-/// Marks every sound track after the first as off by default, and as less sound a second
-/// than the first, which is what Windows' own players choose by. True when the file
-/// changed. The file keeps its date: a clip's place among the others is by when it was
-/// saved.
+// disable extra audio tracks and lower their stated bitrate for windows players, keeping mtime
 pub fn play_first_sound_track_only(path: &Path) -> io::Result<bool> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let details = file.metadata()?;
@@ -241,16 +180,13 @@ pub fn play_first_sound_track_only(path: &Path) -> io::Result<bool> {
     Ok(changed)
 }
 
-/// Puts the contents of the file's `moov` box through `change`, which leaves them as long
-/// as they were, and writes them back where they are. True when they changed.
+// patches moov box in place without changing its length
 fn edit_moov(
     file: &mut File,
     length: u64,
     change: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<bool> {
     let mut at = 0;
-    // The file is a row of boxes. The one named `moov` describes the tracks; the rest,
-    // nearly all of the file, is the frames themselves and is stepped over unread.
     while at + 8 <= length {
         let mut header = [0; 16];
         file.seek(SeekFrom::Start(at))?;
@@ -264,7 +200,7 @@ fn edit_moov(
         } else if size == 0 {
             size = length - at;
         }
-        // Never `at + size`: a 64-bit size near its largest would wrap past the end.
+        // avoid u64 overflow on malformed 64-bit box size
         if size < start || size > length - at {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not an MP4"));
         }
@@ -288,14 +224,13 @@ fn edit_moov(
     Ok(false)
 }
 
-/// The contents of each sound track's box in the contents of a `moov` box.
 fn sound_tracks(moov: &[u8]) -> Vec<Range<usize>> {
     boxes(moov, b"trak")
         .filter(|track| {
             let inside = &moov[track.clone()];
             boxes(inside, b"mdia").any(|media| {
                 boxes(&inside[media.clone()], b"hdlr").any(|handler| {
-                    // Version and flags, four unused bytes, then what the track holds.
+                    // hdlr: 4 version/flags + 4 pre_defined + 4 handler_type
                     inside[media.clone()][handler].get(8..12) == Some(b"soun")
                 })
             })
@@ -303,20 +238,18 @@ fn sound_tracks(moov: &[u8]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Moves the `at`th sound track of a `moov` box's contents before the other sound tracks,
-/// which keep their order. Everything else stays in its place among the boxes.
+// rotate audio track at index to first audio slot, leaving non-audio boxes untouched
 fn bring_first(moov: &mut Vec<u8>, at: usize) -> io::Result<()> {
     let wrong = |what| io::Error::new(io::ErrorKind::InvalidData, what);
     let mut tracks = Vec::new();
     for track in sound_tracks(moov) {
-        // The box with its header: its length and its name, 8 bytes, or 16 for a box that
-        // says its length in the longer way.
+        // include 8-byte or 16-byte trak box header
         let start = if &moov[track.start - 4..track.start] == b"trak" {
             track.start - 8
         } else {
             track.start - 16
         };
-        // One that runs "to the end" could be nowhere but last.
+        // size-0 box cannot be reordered
         if moov[start..start + 4] == [0; 4] {
             return Err(wrong("a track does not say its length"));
         }
@@ -339,9 +272,7 @@ fn bring_first(moov: &mut Vec<u8>, at: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Marks the first sound track in a `moov` box's contents on, and has it say it holds as
-/// much sound a second as any other says: a microphone's track says half what a mix does,
-/// and Windows' own players would pass it over.
+// enable first audio track and raise its stated bitrate to max so windows players pick it
 fn turn_on_first_sound_track(moov: &mut [u8]) {
     let tracks = sound_tracks(moov);
     let Some(first) = tracks.first().cloned() else {
@@ -366,11 +297,10 @@ fn turn_on_first_sound_track(moov: &mut [u8]) {
     }
 }
 
-/// Works on the contents of a `moov` box. Returns how many tracks it turned off.
 fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
     let mut seen = 0;
     let mut turned_off = 0;
-    // What the first sound track says it holds a second: at most, and on average.
+    // max and avg bitrate of first audio track
     let mut first = None;
     for track in sound_tracks(moov) {
         let inside = &moov[track.clone()];
@@ -387,7 +317,7 @@ fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
         }
         let inside = &moov[track.clone()];
         let header = boxes(inside, b"tkhd").next();
-        // One byte of version, three of flags; "on" is the lowest bit of the last.
+        // tkhd: 1 version + 3 flags, bit 0 is track_enabled
         if let Some(flags) = header.and_then(|header| moov[track][header].get_mut(3)) {
             *flags &= !1;
             turned_off += 1;
@@ -396,9 +326,7 @@ fn turn_off_extra_sound_tracks(moov: &mut [u8]) -> usize {
     turned_off
 }
 
-/// Where in a sound track's contents it says how much sound it holds a second, as the
-/// two numbers that follow each other there: at most, then on average. The `esds` box's
-/// first, then any `btrt` box's. Empty for a track that says nowhere we know.
+// byte offsets of (max, avg) bitrate pairs in esds and btrt
 fn stated_rates(track: &[u8]) -> Vec<usize> {
     let mut found = Vec::new();
     let mut esds = None;
@@ -413,7 +341,7 @@ fn stated_rates(track: &[u8]) -> Vec<usize> {
                 let table = within(information.clone(), table);
                 for described in boxes(&track[table.clone()], b"stsd") {
                     let described = within(table.clone(), described);
-                    // Version and flags, then how many descriptions follow.
+                    // stsd: 4 version/flags + 4 entry_count
                     let Some(entries) = described.start.checked_add(8) else {
                         continue;
                     };
@@ -422,8 +350,7 @@ fn stated_rates(track: &[u8]) -> Vec<usize> {
                     }
                     for entry in boxes(&track[entries..described.end], b"mp4a") {
                         let entry = within(entries..described.end, entry);
-                        // Six unused bytes, a reference, then the version of what follows
-                        // and its 20 bytes, 16 more for version 1 and 36 for version 2.
+                        // mp4a sample entry: 8 header + 20 body (+16 v1, +36 v2) before child boxes
                         let Some(version) = track.get(entry.start + 8..entry.start + 10) else {
                             continue;
                         };
@@ -452,7 +379,7 @@ fn stated_rates(track: &[u8]) -> Vec<usize> {
     {
         found.push(esds.start + at);
     }
-    // Its room for what the decoder may keep, then the two.
+    // btrt: 4 buffer_size_db + 4 max_bitrate + 4 avg_bitrate
     if let Some(btrt) = btrt
         && btrt.len() >= 12
     {
@@ -461,12 +388,9 @@ fn stated_rates(track: &[u8]) -> Vec<usize> {
     found
 }
 
-/// Where in an `esds` box's contents its two numbers of sound a second are: past its
-/// version and flags, inside the description of the stream (tag 3), inside the
-/// description of its decoder (tag 4), past what kind of sound it is and the room the
-/// decoder needs.
+// offset of (max, avg) bitrate in esds tag 3 -> tag 4 decoder config
 fn rates_in_esds(esds: &[u8]) -> Option<usize> {
-    // A tag, then its length in one to four bytes, each but the last with its top bit set.
+    // mpeg-4 descriptor: 1-byte tag + 1..4-byte base-128 length
     let past_tag = |at: usize, tag: u8| -> Option<usize> {
         if *esds.get(at)? != tag {
             return None;
@@ -482,7 +406,7 @@ fn rates_in_esds(esds: &[u8]) -> Option<usize> {
         None
     };
     let mut at = past_tag(4, 3)?;
-    // The stream's number, then what more it says, each by a bit.
+    // es_descriptor: 2 es_id + 1 flags, skip optional fields
     let flags = *esds.get(at + 2)?;
     at += 3;
     if flags & 0x80 != 0 {
@@ -503,9 +427,7 @@ fn read_rates(at: &[u8]) -> [u32; 2] {
     [number(0), number(4)]
 }
 
-/// Has the two numbers at the start of `at` say less than `first`'s, by a whole
-/// thousand: Windows compares them in thousands, so 192001 is no more than 192000. A
-/// number already less, and one where the first says nothing (0), is left as it is.
+// lower bitrates by at least 1000 bps since windows players compare in kbps
 fn say_less_than(at: &mut [u8], first: [u32; 2]) {
     let now = read_rates(at);
     for (n, (now, first)) in now.into_iter().zip(first).enumerate() {
@@ -518,7 +440,7 @@ fn say_less_than(at: &mut [u8], first: [u32; 2]) {
     }
 }
 
-/// The contents of each box named `kind` directly inside `data`, as ranges of `data`.
+// payload byte ranges of direct child boxes matching kind
 pub(crate) fn boxes<'a>(
     data: &'a [u8],
     kind: &'a [u8; 4],
@@ -535,7 +457,6 @@ pub(crate) fn boxes<'a>(
                 size = data.len() - at;
             }
             if size < start || size > data.len() - at {
-                // Not a box. Stop here and leave the rest alone.
                 at = data.len();
                 return None;
             }
@@ -560,7 +481,6 @@ mod tests {
         made
     }
 
-    /// A track of the given kind (`vide`, `soun`) that is on.
     fn track(holds: &[u8; 4]) -> Vec<u8> {
         let header = make(b"tkhd", &[0, 0, 0, 7, 9, 9, 9, 9]);
         let mut handler = vec![0; 8];
@@ -569,7 +489,6 @@ mod tests {
         make(b"trak", &[header, media].concat())
     }
 
-    /// Whether each track in a `moov`'s contents is on, in order.
     fn on(moov: &[u8]) -> Vec<bool> {
         boxes(moov, b"trak")
             .map(|track| {
@@ -604,7 +523,6 @@ mod tests {
 
     #[test]
     fn all_pc_and_game_only_never_mix_together() {
-        // The default mix holds PC (which already contains the game), never PC | GAME.
         assert_eq!(
             layout(PC | GAME | MIC | DISCORD),
             [PC | MIC | DISCORD, PC, GAME, MIC, DISCORD]
@@ -614,7 +532,6 @@ mod tests {
             layout(PC | GAME | DISCORD),
             [PC | DISCORD, PC, GAME, DISCORD]
         );
-        // With neither mic nor Discord, PC alone is already the default mix.
         assert_eq!(layout(PC | GAME), [PC, GAME]);
     }
 
@@ -624,7 +541,6 @@ mod tests {
         assert_eq!(held(1, None), None);
         let marked = layout(PC | DISCORD);
         assert_eq!(held(3, Some(marked.clone())), Some(marked));
-        // Four or seven can only be all three, should a file not say.
         let all = PC | MIC | DISCORD;
         assert_eq!(held(4, None), Some(layout(all)));
         assert_eq!(
@@ -639,7 +555,6 @@ mod tests {
                 DISCORD
             ])
         );
-        // A mark that does not fit the file is not believed.
         assert_eq!(held(5, Some(layout(PC | MIC))), None);
     }
 
@@ -650,17 +565,14 @@ mod tests {
         };
         let four = layout(PC | MIC | DISCORD);
         assert_eq!(heard(&four, 0), Some(vec![0]));
-        // Two left are their own tracks played together.
         assert_eq!(what(&four, DISCORD), Some(vec![PC, MIC]));
         assert_eq!(what(&four, PC), Some(vec![MIC, DISCORD]));
         assert_eq!(what(&four, PC | MIC), Some(vec![DISCORD]));
         assert_eq!(heard(&four, PC | MIC | DISCORD), None);
-        // A clip of seven has every choice ready made, and plays it alone.
         let seven = every_way(PC | MIC | DISCORD);
         assert_eq!(what(&seven, DISCORD), Some(vec![PC | MIC]));
         assert_eq!(what(&seven, PC), Some(vec![MIC | DISCORD]));
         assert_eq!(what(&seven, PC | MIC), Some(vec![DISCORD]));
-        // A clip of five (All audio + Game only + Mic + Discord).
         let five = layout(PC | GAME | MIC | DISCORD);
         assert_eq!(heard(&five, 0), Some(vec![0]));
         assert_eq!(what(&five, GAME), Some(vec![GAME, MIC, DISCORD]));
@@ -669,23 +581,19 @@ mod tests {
         assert_eq!(what(&five, PC), Some(vec![MIC, DISCORD]));
         assert_eq!(heard(&five, PC | MIC | DISCORD), None);
         assert_eq!(what(&five, MIC | DISCORD), Some(vec![PC]));
-        // A clip of two (All audio + Game only, no mic or Discord).
         let two = layout(PC | GAME);
         assert_eq!(what(&two, 0), Some(vec![PC]));
         assert_eq!(what(&two, GAME), Some(vec![GAME]));
         assert_eq!(heard(&two, PC), None);
-        // A clip recorded in Game Only mode (only GAME, no PC): muting PC mutes game.
         let game_only = layout(GAME | MIC | DISCORD);
         assert_eq!(heard(&game_only, 0), Some(vec![0]));
         assert_eq!(what(&game_only, PC), Some(vec![MIC, DISCORD]));
         assert_eq!(what(&game_only, MIC | DISCORD), Some(vec![GAME]));
-        // Muting a sound the clip does not have changes nothing.
         let three = layout(PC | MIC);
         assert_eq!(heard(&three, DISCORD), Some(vec![0]));
         assert_eq!(heard(&three, MIC | DISCORD), Some(vec![1]));
         assert_eq!(heard(&three, PC | MIC), None);
         assert_eq!(sounds(&three), PC | MIC);
-        // What cannot be made of the tracks is not guessed at.
         assert_eq!(
             heard(&[PC | MIC | DISCORD, PC | MIC], DISCORD),
             Some(vec![1])
@@ -715,8 +623,6 @@ mod tests {
         assert_eq!(moov, before);
     }
 
-    /// An `esds` box's contents saying these two numbers, its lengths in one byte or, as
-    /// some writers do, in four.
     fn esds(rates: [u32; 2], long: bool) -> Vec<u8> {
         let tagged = |tag: u8, inside: Vec<u8>| {
             let mut made = vec![tag];
@@ -737,8 +643,6 @@ mod tests {
         [vec![0; 4], tagged(3, stream)].concat()
     }
 
-    /// A sound track that is on and says these numbers in its `esds`, and in a `btrt` too
-    /// when given one.
     fn rated(rates: [u32; 2], btrt: Option<[u32; 2]>, long: bool) -> Vec<u8> {
         let header = make(b"tkhd", &[0, 0, 0, 7, 9, 9, 9, 9]);
         let mut handler = vec![0; 8];
@@ -758,7 +662,6 @@ mod tests {
         make(b"trak", &[header, make(b"mdia", &media)].concat())
     }
 
-    /// What each track in a `moov`'s contents says it holds a second, every place it says.
     fn rates(moov: &[u8]) -> Vec<Vec<[u32; 2]>> {
         boxes(moov, b"trak")
             .map(|track| {
@@ -773,7 +676,6 @@ mod tests {
 
     #[test]
     fn every_track_but_the_first_says_it_holds_less_a_second() {
-        // As Windows' writer leaves a clip of four: the mix and the game's sound alike.
         let mut moov = [
             track(b"vide"),
             rated([192_000; 2], None, false),
@@ -794,7 +696,6 @@ mod tests {
             ]
         );
         assert_eq!(on(&moov), [true, true, false, false, false]);
-        // A second time changes nothing.
         let once = moov.clone();
         turn_off_extra_sound_tracks(&mut moov);
         assert_eq!(moov, once);
@@ -802,7 +703,6 @@ mod tests {
 
     #[test]
     fn a_track_that_says_more_than_the_first_is_brought_under_it_everywhere_it_says() {
-        // As ffmpeg writes: what was measured, in both boxes, and in the long lengths.
         let first = [192_000, 190_522];
         let mut moov = [
             rated(first, Some(first), true),
@@ -834,7 +734,6 @@ mod tests {
         let whole = esds([192_000; 2], false);
         assert!(rates_in_esds(&whole).is_some());
         for length in 0..whole.len() - 4 {
-            // Cut before the second number ends, there are not two numbers to read.
             let cut = &whole[..length];
             if let Some(at) = rates_in_esds(cut) {
                 assert!(at + 8 <= cut.len());
@@ -842,10 +741,6 @@ mod tests {
         }
     }
 
-    /// Makes every clip and recording under `ECHO_SETTLE_FOLDER` play its first sound
-    /// track in other players, as a clip saved now does: a library from before that.
-    /// Each file keeps its length and its date; one being written (`.partial`) is skipped.
-    /// `ECHO_SETTLE_FOLDER=<folder> cargo test -p echo-core settle_a_folder -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn settle_a_folder() {
@@ -923,8 +818,6 @@ mod tests {
         assert_eq!(after[..moov_at], file[..moov_at]);
     }
 
-    /// A clip of four sound tracks, each saying what it holds a second, as the recorder
-    /// leaves one: the mix on, the rest off, and what each holds listed if `said`.
     fn four(name: &str, said: bool) -> std::path::PathBuf {
         let moov = [
             track(b"vide"),
@@ -950,7 +843,6 @@ mod tests {
         path
     }
 
-    /// What each track of the file says it holds a second, and which are on.
     fn says(path: &Path) -> (Vec<u32>, Vec<bool>) {
         let file = std::fs::read(path).unwrap();
         let moov = &file[12 + 108 + 8..];
@@ -972,11 +864,9 @@ mod tests {
             drop(file);
             let mute = |byte| mp4::mark_muted(&path, mp4::Muted::from_byte(byte)).unwrap();
 
-            // Nothing muted: the mix is first as it is.
             assert_eq!(lead(&path).unwrap(), Lead::First);
             assert!(!mp4::about(&path).out_of_place);
 
-            // The microphone and Discord muted leave the PC's own track.
             mute(MIC | DISCORD);
             assert!(mp4::about(&path).out_of_place);
             assert_eq!(lead(&path).unwrap(), Lead::First);
@@ -988,14 +878,12 @@ mod tests {
             assert_eq!(on, [true, true, false, false, false]);
             assert_eq!(date(&path), then);
 
-            // A microphone's track says as much as the mix did, once it is the first.
             mute(PC | DISCORD);
             assert_eq!(lead(&path).unwrap(), Lead::First);
             assert_eq!(mp4::sounds(&path), Some(vec![MIC, PC, all, DISCORD]));
             assert_eq!(says(&path).0, [192_000, 191_000, 191_000, 95_000]);
             assert_eq!(says(&path).1, [true, true, false, false, false]);
 
-            // Heard again, the mix is the first again, however often it changes.
             for _ in 0..5 {
                 mute(PC | DISCORD);
                 assert_eq!(lead(&path).unwrap(), Lead::First);
@@ -1015,7 +903,7 @@ mod tests {
         mp4::mark_muted(&path, mp4::Muted::from_byte(MIC | DISCORD)).unwrap();
         let before = std::fs::read(&path).unwrap();
         let open = File::open(&path).unwrap();
-        // Windows' error for a file something else holds open.
+        // win32 sharing violation
         assert_eq!(lead(&path).unwrap_err().raw_os_error(), Some(32));
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(open);
@@ -1033,7 +921,6 @@ mod tests {
         mp4::mark_muted(&path, mp4::Muted::from_byte(PC | MIC | DISCORD)).unwrap();
         assert_eq!(lead(&path).unwrap(), Lead::Missing(vec![]));
         assert!(mp4::about(&path).out_of_place);
-        // Neither moved anything.
         assert_eq!(std::fs::read(&path).unwrap()[..before.len()], before);
         std::fs::remove_file(&path).unwrap();
     }
@@ -1077,8 +964,6 @@ mod tests {
 
     #[test]
     fn a_box_that_says_it_is_nearly_as_long_as_can_be_is_not_an_mp4() {
-        // Past the first box, a 64-bit size near its largest: added to where the box is,
-        // it would wrap round to before the end.
         let mut file = make(b"ftyp", b"isom");
         file.extend(1u32.to_be_bytes());
         file.extend(b"free");

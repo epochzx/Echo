@@ -1,8 +1,3 @@
-//! How the running recorder is told to do things from outside, and how it says what it is
-//! doing: named Windows events and a block of shared memory. `echo-recorder clip`,
-//! `record` and `stop` set the events, the viewer sets them too, and the hotkeys set the
-//! clip and record events, so there is one path for every trigger.
-
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use echo_core::control::{CLIP, RECORD, STOP};
@@ -23,24 +18,23 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{HSTRING, Result};
 
-/// Held by the one running recorder for as long as it lives.
 pub struct Control {
     pub clip: HANDLE,
     pub stop: HANDLE,
     pub reload: HANDLE,
     pub switch: HANDLE,
     pub record: HANDLE,
-    /// The shared memory the status is written to. It goes when the process does.
+    // shared status memory, freed on exit
     status: *mut u8,
-    /// The shared memory a game asked for with `switch` is named in.
+    // shared memory for requested switch pid
     wanted: *mut u8,
-    /// Held once the recorder leaves its run loop, until the process exits.
+    // held during shutdown until exit
     stopping: Option<HANDLE>,
     _instance: HANDLE,
 }
 
 impl Control {
-    /// Becomes the running recorder. `None` if one is running already.
+    // none if recorder already running
     pub fn claim() -> Result<Option<Self>> {
         unsafe {
             let instance = CreateMutexW(None, true, &HSTRING::from(INSTANCE))?;
@@ -51,12 +45,7 @@ impl Control {
         }
     }
 
-    /// Takes the running recorder's place (`echo-recorder replace`): asks it to stop, waits
-    /// for as long as it takes to go, and becomes the running recorder the moment it has,
-    /// so there is never a moment with none. Becomes it at once when none runs. `None` when
-    /// called off while waiting, by whoever set [`REPLACE_CALLED_OFF`], or when another is
-    /// already waiting to take the place ([`REPLACING`]): only one waits, or a second
-    /// would take over from the first when it stopped, and Exit would seem not to work.
+    // stops running recorder and takes over, none if cancelled or another already waiting
     pub fn replace() -> Result<Option<Self>> {
         match take_place(INSTANCE, REPLACE_CALLED_OFF, STOP, REPLACING)? {
             Some(instance) => unsafe { Self::hold(instance) },
@@ -64,7 +53,6 @@ impl Control {
         }
     }
 
-    /// Becomes the running recorder, holding `instance`: what anyone talks to it through.
     unsafe fn hold(instance: HANDLE) -> Result<Option<Self>> {
         unsafe {
             let memory = CreateFileMappingW(
@@ -91,7 +79,7 @@ impl Control {
             if wanted.is_null() {
                 return Err(windows::core::Error::from_thread());
             }
-            // Auto-reset: each signal is one request.
+            // auto-reset, one signal per request
             Ok(Some(Self {
                 clip: CreateEventW(None, false, false, &HSTRING::from(CLIP))?,
                 stop: CreateEventW(None, false, false, &HSTRING::from(STOP))?,
@@ -106,8 +94,7 @@ impl Control {
         }
     }
 
-    /// Marks this recorder as shutting down until its process exits, so a viewer opened
-    /// straight after Exit waits for it to finish instead of skipping a cold start.
+    // lets viewer opened after exit wait for teardown
     pub fn mark_stopping(&mut self) {
         if self.stopping.is_some() {
             return;
@@ -121,8 +108,7 @@ impl Control {
 impl Drop for Control {
     fn drop(&mut self) {
         unsafe {
-            // Release the instance mutex before the stopping marker so a viewer waiting on
-            // `STOPPING` always sees no recorder running the moment its wait ends.
+            // drop instance mutex before stopping marker so viewer sees recorder gone
             let _ = CloseHandle(self._instance);
             if let Some(stopping) = self.stopping.take() {
                 let _ = CloseHandle(stopping);
@@ -132,14 +118,12 @@ impl Drop for Control {
 }
 
 impl Control {
-    /// The process id of the game last asked for with the switch event.
+    // pid last requested by switch event
     pub fn wanted(&self) -> u32 {
         unsafe { (*self.wanted.cast::<AtomicU32>()).load(Ordering::Acquire) }
     }
 
-    /// Replaces the status anyone can read. The counter at the front is odd while the text
-    /// is being changed, so a reader that catches it mid-write knows to look again. One too
-    /// long for its memory is shortened, which is said once.
+    // seqlock write, odd counter while updating
     pub fn publish(&self, status: &Status) {
         static SAID: AtomicBool = AtomicBool::new(false);
         let text = status.encode().or_else(|| {
@@ -171,14 +155,11 @@ impl Control {
             length.store(text.len() as u32, Ordering::Release);
             counter.fetch_add(1, Ordering::AcqRel);
         }
-        // The open viewer reads it now rather than at its next look. None open, none told.
+        // wake open viewer immediately
         let _ = signal(VIEWER_LOOK);
     }
 }
 
-/// [`Control::replace`]'s wait, by name: the mutex named `instance` held, once the one
-/// holding it has ended after `stop` was set; `None` when `called_off` was set first, or
-/// when another waits already (holds `waiting`).
 fn take_place(
     instance: &str,
     called_off: &str,
@@ -199,14 +180,12 @@ fn take_place(
 
 fn wait_for_place(instance: &str, called_off: &str, stop: &str) -> Result<Option<HANDLE>> {
     unsafe {
-        // Manual-reset, so a call made before this looks still reads as made, and held
-        // until the place is taken.
+        // manual-reset so early cancel stays visible
         let called_off = CreateEventW(None, true, false, &HSTRING::from(called_off))?;
         let instance = CreateMutexW(None, true, &HSTRING::from(instance))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             signal(stop)?;
-            // The mutex is the old recorder's until its process ends, and then this one's:
-            // abandoned is how a mutex whose holder ended without letting go is had.
+            // abandoned means prior process exited without releasing mutex
             let woken = WaitForMultipleObjects(&[instance, called_off], false, INFINITE);
             if woken != WAIT_OBJECT_0 && woken != WAIT_ABANDONED_0 {
                 let _ = CloseHandle(called_off);
@@ -224,8 +203,7 @@ fn wait_for_place(instance: &str, called_off: &str, stop: &str) -> Result<Option
     }
 }
 
-/// Sets a named event: the running recorder's, or the open viewer's. False if nothing has
-/// made one by that name, which is the recorder not running or the viewer not open.
+// false if named event does not exist
 pub fn signal(event: &str) -> Result<bool> {
     unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(event)) {
@@ -248,16 +226,12 @@ mod tests {
 
     use super::*;
 
-    /// Names of this test's own, never the running recorder's.
     fn names(test: &str) -> [String; 4] {
         let id = std::process::id();
         ["Instance", "CalledOff", "Stop", "Waiting"]
             .map(|name| format!("Local\\Echo.Test.{test}.{name}.{id}"))
     }
 
-    /// A recorder already running, on a thread: holds `instance` and ends without letting
-    /// go, as a process does, once `stop` is set, or after `deaf` if it does not listen.
-    /// Returns once it holds it.
     fn running(instance: &str, stop: &str, deaf: Option<Duration>) -> JoinHandle<()> {
         let (held, holding) = mpsc::channel();
         let (instance, stop) = (HSTRING::from(instance), HSTRING::from(stop));
@@ -311,7 +285,6 @@ mod tests {
                 .is_some()
         });
         thread::sleep(Duration::from_millis(200));
-        // A second, while the first waits: it takes nothing, at once.
         let started = Instant::now();
         assert!(
             take_place(&instance, &called_off, &stop, &waiting)
@@ -340,7 +313,6 @@ mod tests {
             "the waiting one made the event"
         );
         assert!(!waiting.join().unwrap());
-        // Called off, not let in when the running one ended.
         assert!(started.elapsed() < Duration::from_secs(2));
         old.join().unwrap();
     }

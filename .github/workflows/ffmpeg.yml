@@ -1,14 +1,3 @@
-# Builds the ffmpeg.exe Echo carries for Compress, crop, muting and Save audio: FFmpeg with
-# only the parts the viewer uses, from pinned sources, then run through every call the
-# viewer makes on Windows. It publishes nothing: the result is the `ffmpeg` artifact of
-# the run.
-#
-# The release workflow calls it for the file it packs, without the checks: two builds of
-# these sources are the same file, which the release holds to one SHA-256, so what it
-# packs is the very file the checks passed here.
-#
-# It holds no secret and uses no action outside GitHub's own.
-
 name: ffmpeg
 
 on:
@@ -29,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    # One release of Ubuntu, for one compiler: mingw-w64's gcc 13.
+    # pinned ubuntu for reproducible mingw gcc 13
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -37,15 +26,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # What an unchanged build script built before is used again: the same file, at once.
       - uses: actions/cache@v4
         id: built
         with:
           path: out
           key: ffmpeg-${{ hashFiles('.github/ffmpeg/build.sh') }}
 
-      # The posix-threads compilers alone, so the plain names are theirs too. Ubuntu's own
-      # cmake (3.28) goes to /usr/bin, beside the runner's newer one.
+      # ubuntu cmake 3.28 installs to /usr/bin, avoiding runner cmake 4
       - name: Install the compilers
         if: steps.built.outputs.cache-hit != 'true'
         run: |
@@ -74,10 +61,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # On Windows Server 2022, which is Windows 10 underneath, and 2025, which is Windows 11.
+  # server 2022 = win10 kernel, server 2025 = win11 kernel
   check:
     needs: build
-    # Always, but when the release workflow asks for the file alone.
     if: ${{ format('{0}', inputs.check) != 'false' }}
     strategy:
       fail-fast: false
@@ -95,8 +81,6 @@ jobs:
           name: ffmpeg
           path: out
 
-      # The test patterns are made, and the results read, by a full build, pinned to one
-      # file.
       - name: Fetch a full ffmpeg
         shell: pwsh
         env:

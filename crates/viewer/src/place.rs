@@ -1,11 +1,3 @@
-//! Where the window was and how big, kept from one opening to the next in a file of the
-//! viewer's own (`%APPDATA%\Echo\window.json`), not the settings file: it is not a
-//! setting, and the settings file refuses keys an older recorder does not know.
-//!
-//! The size is what the user chose and is kept in every case; where the window was is
-//! kept only while that display is still there and the window's middle is still on it.
-//! A window opened to be looked at (`ECHO_SHOW`) neither reads the file nor writes it.
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,13 +5,12 @@ use echo_core::config::Config;
 use gpui::{App, Bounds, DisplayId, Pixels, Size, Window, WindowBounds, point, px, size};
 use serde_json::{Value, json};
 
-/// The size the window opens at the first time, and whenever the file cannot be read.
+// default window size
 pub const FIRST_SIZE: (f32, f32) = (1280., 820.);
-/// The smallest the window can be made.
+// minimum window size
 pub const SMALLEST: (f32, f32) = (760., 480.);
 
-/// The window as it was last closed: its bounds when not maximized, in the logical pixels
-/// GPUI gives them in, and the display it was on.
+// saved window bounds in logical pixels when unmaximized
 #[derive(Clone, Debug, PartialEq)]
 struct Place {
     display: Option<String>,
@@ -27,12 +18,10 @@ struct Place {
     maximized: bool,
 }
 
-/// What the window opens at: on which of the displays, if a particular one, and where.
 #[derive(Debug, PartialEq)]
 enum Opening {
-    /// Where it was, on the display it was on (an index into the displays given).
+    // index into display list
     There(usize, Bounds<Pixels>),
-    /// The size it was, in the middle of that display, or of the main one.
     Centred(Option<usize>, Size<Pixels>),
 }
 
@@ -40,13 +29,11 @@ fn path() -> PathBuf {
     Config::folder().join("window.json")
 }
 
-/// Whether this window takes part: one opened to be looked at by a test does not.
+// preview windows skip reading and writing saved placement
 fn kept() -> bool {
     std::env::var_os("ECHO_SHOW").is_none()
 }
 
-/// What the window opens at: where it was last closed, or the first size in the middle of
-/// the main display.
 pub fn opening(cx: &App) -> (Option<DisplayId>, WindowBounds) {
     let first = || {
         let bounds = Bounds::centered(None, size(px(FIRST_SIZE.0), px(FIRST_SIZE.1)), cx);
@@ -85,8 +72,6 @@ pub fn opening(cx: &App) -> (Option<DisplayId>, WindowBounds) {
     (display, bounds)
 }
 
-/// Keeps where the window is and how big, for the next time it opens. Called as it is
-/// closed, and before the viewer quits with it still open.
 pub fn keep(window: &Window, cx: &App) {
     if !kept() {
         return;
@@ -95,8 +80,7 @@ pub fn keep(window: &Window, cx: &App) {
         WindowBounds::Windowed(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, false),
         WindowBounds::Maximized(bounds) => (bounds, true),
     };
-    // The display the window's middle is on, as GPUI's own record of the window's display
-    // is the one it opened on.
+    // find display containing center since gpui tracks initial display only
     let display = cx
         .displays()
         .iter()
@@ -113,7 +97,6 @@ pub fn keep(window: &Window, cx: &App) {
     }
 }
 
-/// Keeps where every open window is, before the viewer quits with them open.
 pub fn keep_all(cx: &mut App) {
     for window in cx.windows() {
         let _ = window.update(cx, |_, window, cx| keep(window, cx));
@@ -125,7 +108,7 @@ fn write(place: &Place) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
-    // Written aside and moved over, so a viewer ended mid-write leaves the last good one.
+    // write temp then rename for atomic update
     let aside = file.with_extension("json.new");
     fs::write(&aside, text(place))?;
     fs::rename(&aside, &file)
@@ -143,7 +126,6 @@ fn text(place: &Place) -> String {
     serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
-/// The file read back. None for one that is not whole or holds a size no window has.
 fn read(text: &str) -> Option<Place> {
     let value: Value = serde_json::from_str(text).ok()?;
     let number = |key: &str| {
@@ -167,10 +149,7 @@ fn read(text: &str) -> Option<Place> {
     })
 }
 
-/// Where the window opens, given the displays connected now (their ids and bounds). It
-/// goes back where it was while its display is there and its middle is still on that
-/// display; otherwise it opens the size it was in the middle of that display, or of the
-/// main one if that display is gone. Never smaller than the window can be made.
+// restore exact position if display exists and center stays on it, else center with saved size
 fn choose(place: &Place, screens: &[(String, Bounds<Pixels>)]) -> Opening {
     let size = size(
         place.bounds.size.width.max(px(SMALLEST.0)),
@@ -254,7 +233,6 @@ mod tests {
 
     #[test]
     fn a_window_off_its_display_keeps_the_size_in_its_middle() {
-        // The left display is there, but the window's middle is no longer on it.
         let was = bounds(-200., 100., 1600., 900.);
         assert_eq!(
             choose(&place("left", was), &screens()),

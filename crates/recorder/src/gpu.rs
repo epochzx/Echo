@@ -1,6 +1,3 @@
-//! The one Direct3D device every stage shares, in the three forms its users want: plain
-//! for the converter, a device manager for Media Foundation, a WinRT wrapper for capture.
-
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
@@ -19,8 +16,7 @@ pub struct Gpu {
     pub context: ID3D11DeviceContext,
     pub manager: IMFDXGIDeviceManager,
     pub winrt: IDirect3DDevice,
-    /// The graphics card the device is on. The encoder has to be that card's: on a PC
-    /// with two, Windows lists both cards' encoders.
+    // adapter luid for matching hardware encoder
     pub adapter: LUID,
 }
 
@@ -29,11 +25,10 @@ impl Gpu {
         Self::on_adapter(None)
     }
 
-    /// Creates the device on `adapter`, or Windows' default card when `None`. Desktop
-    /// Duplication must run on the card that owns the display being recorded.
+    // desktop duplication requires device on monitor adapter
     pub fn on_adapter(adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let driver = if adapter.is_some() {
-            // Direct3D rejects `HARDWARE` when a specific adapter is named.
+            // d3d11 rejects hardware driver type with explicit adapter
             D3D_DRIVER_TYPE_UNKNOWN
         } else {
             D3D_DRIVER_TYPE_HARDWARE
@@ -55,8 +50,7 @@ impl Gpu {
             let device = device.expect("D3D11CreateDevice succeeded without a device");
             let context = context.expect("D3D11CreateDevice succeeded without a context");
 
-            // Capture callbacks, the converter and the encoder all drive this one context
-            // from their own threads.
+            // capture, convert, and encode share context across threads
             let _ = context
                 .cast::<ID3D11Multithread>()?
                 .SetMultithreadProtected(true);
@@ -65,8 +59,7 @@ impl Gpu {
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager = manager.expect("MFCreateDXGIDeviceManager succeeded without a manager");
-            // The binding types this parameter as a Direct3D 9 device; the function takes
-            // any device as IUnknown.
+            // binding types param as d3d9 device, accepts any iunknown
             let raw = device.as_raw();
             let as_unknown = IDirect3DDevice9::from_raw_borrowed(&raw)
                 .expect("a live device has a non-null pointer");

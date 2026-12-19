@@ -1,6 +1,3 @@
-//! The settings file, `%APPDATA%\Echo\config.toml`. Every key is optional; a missing
-//! file or key means the default.
-
 use std::path::{Path, PathBuf};
 use std::{env, fmt, fs, io};
 
@@ -9,31 +6,23 @@ use serde::{Deserialize, Serialize};
 use crate::displays;
 use crate::hotkey::Hotkey;
 
-/// The most seconds of the replay buffer held in memory. A clip length past it keeps the
-/// older part on the drive of the capture folder.
+// max seconds kept in memory, older part spills to disk
 pub const MEMORY_SECONDS: u32 = 30;
 
-/// The layout of the settings file this build writes: 1, and one more for each step in
-/// [`UPGRADES`].
+// config schema version
 pub const LAYOUT: u32 = 1 + UPGRADES.len() as u32;
 
-/// A step that brings a settings file of one layout up to the next, before it is read.
 type Upgrade = fn(&mut toml::Table);
 
-/// The steps that bring an older settings file up to [`LAYOUT`], the first from layout 1
-/// to 2. ⚠️ A key renamed, moved or taken away needs one, with a test: the file rejects
-/// keys it does not know, so without one an older file stops loading on an update.
+// migrations from layout 1 upward, required for any renamed or removed key
 const UPGRADES: &[Upgrade] = &[];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// The layout the file is written in ([`LAYOUT`]), so that a newer Echo can bring an
-    /// older file up to date. Not a setting. A file without it is layout 1, and layout 1
-    /// is written without it: a recorder from before there was a version rejects the key.
+    // omitted at layout 1 so older builds still load file
     #[serde(default = "first_layout", skip_serializing_if = "is_first_layout")]
     pub version: u32,
-    /// Root of the clip library. See [`crate::library::Library`] for what goes under it.
     pub library_dir: PathBuf,
     pub capture: Capture,
     pub audio: Audio,
@@ -42,50 +31,39 @@ pub struct Config {
     pub sounds: Sounds,
     pub system: System,
     pub games: Games,
-    /// Left out of the file while there is no limit, so a recorder or viewer from before
-    /// there was one still reads it, and the recorder's note.
+    // omitted when unlimited for older build compatibility
     #[serde(skip_serializing_if = "Storage::is_unlimited")]
     pub storage: Storage,
 }
 
-/// How much room the clip folder's clips may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
-    /// Gigabytes (a thousand million bytes, as sizes are shown) every clip and recording
-    /// may take together. Past it, the oldest are deleted for good each time one is saved
-    /// (`Library::make_room`). None for no limit, which is what a file that says nothing
-    /// has.
+    // decimal gb cap across all clips and recordings, none for unlimited
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_gb: Option<u32>,
 }
 
 impl Storage {
-    /// The most a limit may be: a thousand terabytes.
     pub const MOST_GB: u32 = 1_000_000;
 
     pub fn is_unlimited(&self) -> bool {
         self.limit_gb.is_none()
     }
 
-    /// The limit in bytes, if there is one.
     pub fn limit_bytes(&self) -> Option<u64> {
         self.limit_gb.map(|gb| u64::from(gb) * 1_000_000_000)
     }
 }
 
-/// How the app starts and ends. Whether Windows starts it as the user signs in is not
-/// here: that is Windows' own list of what it starts, which the viewer reads and writes.
+// startup registration lives in windows registry, not here
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct System {
-    /// Started by Windows as the user signs in, only the recorder starts: no window opens.
+    // sign-in launch starts only recorder
     pub start_minimized: bool,
-    /// Closing the viewer's window stops the recorder too.
     pub quit_on_close: bool,
-    /// The viewer looks for Echo's updates and applies them on its own. Off, it never looks
-    /// until asked in the settings. Left out of the file while on, so a viewer or recorder
-    /// from before there was one still reads it.
+    // omitted when on for older build compatibility
     #[serde(skip_serializing_if = "is_on")]
     pub auto_update: bool,
 }
@@ -104,14 +82,12 @@ fn is_on(on: &bool) -> bool {
     *on
 }
 
-/// Recording a whole session to one file, in the clip folder's `Recordings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recording {
-    /// Start recording a game's session when the game starts being played.
+    // start session recording when game starts
     pub auto: bool,
-    /// Another game that is opened, or brought to the front, becomes the game recorded.
-    /// Off, the game recorded stays the one it is until that game ends.
+    // follow newly opened or focused game
     pub switch: bool,
 }
 
@@ -127,34 +103,26 @@ impl Default for Recording {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Audio {
-    /// Which of the PC's sound is recorded: `"all"`, `"game"` or `"off"`.
     pub pc: PcAudio,
-    /// The playback device whose sound is recorded: Windows' own id for it, or nothing for
-    /// whichever is Windows' default.
+    // windows device id, empty for default
     pub output_device: String,
-    /// Record the microphone.
     pub mic: bool,
-    /// The microphone recorded: Windows' own id for it, or nothing for Windows' default.
+    // windows device id, empty for default
     pub input_device: String,
-    /// How loud the microphone is in every track that holds it, its own too, in percent
-    /// of what the device delivers.
+    // percent gain applied across all tracks
     pub mic_volume: u32,
 }
 
-/// Which of the PC's sound goes into a clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PcAudio {
-    /// Everything played through the default output device.
     All,
-    /// Only what the game being recorded plays.
     Game,
     Off,
 }
 
 impl<'de> Deserialize<'de> for PcAudio {
-    /// Read as one of the three words. `true` and `false` are read as well, as "all" and
-    /// "off": the key was an on/off switch before it had three settings.
+    // accepts legacy bool values as all or off
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "lowercase")]
@@ -180,44 +148,34 @@ impl<'de> Deserialize<'de> for PcAudio {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Hotkeys {
-    /// Saves the last [`Capture::clip_seconds`] as a clip.
     pub clip: Hotkey,
-    /// Starts recording the whole session to a file, and stops it. Not listened for while
-    /// it is the same key as `clip`.
+    // ignored when equal to clip hotkey
     pub record: Hotkey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Capture {
-    /// The picture's height: `"source"`, what is recorded at its own size, or a number of
-    /// lines (720, 1080 or 1440) it is scaled down to, the width following its shape.
-    /// What has fewer lines than that is recorded at its own size, never enlarged.
+    // source or max vertical lines, never upscaled
     pub height: Height,
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: Codec,
-    /// Seconds of gameplay the clip hotkey saves.
     pub clip_seconds: u32,
-    /// Where those seconds are kept until they are saved: `"memory"` or `"disk"`. Left out
-    /// of the file at memory, so that an Echo from before the key still reads it.
+    // omitted when memory for older build compatibility
     #[serde(skip_serializing_if = "Buffer::is_memory")]
     pub buffer: Buffer,
-    /// What is recorded: `"game"`, `"hybrid"` or `"desktop"`.
     pub target: ClipTarget,
-    /// Which display is recorded when it is a display and not a game's window: Windows'
-    /// number for it, or 0 for the primary one, whichever that is.
+    // windows display number, 0 for primary
     pub monitor: u32,
 }
 
-/// Where the replay buffer is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Buffer {
-    /// The newest [`MEMORY_SECONDS`] in memory, and the rest of a longer clip length on
-    /// the drive of the capture folder.
+    // newest frames in memory, overflow on capture drive
     Memory,
-    /// All of it on the drive of the capture folder, but for the moment being recorded.
+    // all completed segments on capture drive
     Disk,
 }
 
@@ -227,29 +185,24 @@ impl Buffer {
     }
 }
 
-/// What the recorder records, and so what a clip shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClipTarget {
-    /// The game's own window, and only while a game is open.
+    // game window only
     Game,
-    /// The game's own window while a game is open, and the whole display while none is.
+    // game window when open, display otherwise
     Hybrid,
-    /// The whole display at all times, game or no game.
+    // whole display always
     Desktop,
 }
 
-/// How many lines the recorded picture has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Height {
-    /// As many as the window or display recorded has: it is never scaled.
     Source,
-    /// That many at most.
     Lines(u32),
 }
 
 impl Serialize for Height {
-    /// Written as the word `"source"` or as the number of lines.
     fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
         match self {
             Height::Source => to.serialize_str("source"),
@@ -279,7 +232,6 @@ impl<'de> Deserialize<'de> for Height {
 }
 
 impl fmt::Display for Height {
-    /// As the settings name it: `Source`, `1440p`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Height::Source => f.write_str("Source"),
@@ -295,28 +247,21 @@ pub enum Codec {
     H265,
 }
 
-/// The sounds the recorder plays to say what it has just done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sounds {
-    /// A clip was written to its file.
     pub clip_saved: bool,
-    /// The record key started writing the session to a file.
     pub recording_started: bool,
-    /// A session's file started by itself, as every game's does with automatic
-    /// recording: the same sound, off unless asked for.
     pub auto_recording_started: bool,
     pub recording_ended: bool,
-    /// How loud they are, in percent. At 0 none is played.
+    // percent, 0 mutes
     pub volume: u32,
 }
 
-/// Which programs the recorder does not take for games.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Games {
-    /// The games that are never the game played, each by its title or by its program's
-    /// file name without `.exe`. See [`crate::games::excluded`].
+    // matched by game title or exe stem
     pub excluded: Vec<String>,
 }
 
@@ -359,15 +304,12 @@ impl Default for Hotkeys {
 }
 
 impl Default for Capture {
-    /// What the primary display starts with, or a 1440p one where Windows names none.
     fn default() -> Self {
         Self::for_display(Self::primary_lines())
     }
 }
 
 impl Capture {
-    /// The settings a display of this many lines starts with: Source, at 25 Mbps on one of
-    /// up to 1080 lines and 50 Mbps on a taller one. The rest is the same for every display.
     pub fn for_display(lines: u32) -> Self {
         Self {
             height: Height::Source,
@@ -381,10 +323,7 @@ impl Capture {
         }
     }
 
-    /// The bitrate that goes with a quality, in megabits per second: 10 for 720p, 25 for
-    /// 1080p, 50 for 1440p, Source's by the primary display, and none for any other
-    /// height. It is what choosing that quality in the settings sets; the file's two keys
-    /// stay each its own.
+    // default mbps for preset height
     pub fn bitrate_for(height: Height) -> Option<u32> {
         match height {
             Height::Source => Some(Self::source_bitrate(Self::primary_lines())),
@@ -395,20 +334,15 @@ impl Capture {
         }
     }
 
-    /// Source's bitrate on a display of this many lines: 1080p's up to 1080 lines, and
-    /// 1440p's on a taller one.
     fn source_bitrate(lines: u32) -> u32 {
         if lines > 1080 { 50 } else { 25 }
     }
 
-    /// The primary display's lines, or 1440 where Windows names none.
     fn primary_lines() -> u32 {
         displays::primary_lines().unwrap_or(1440)
     }
 
-    /// Changes the picture's height, and the bitrate to the one that goes with it. The
-    /// height it has already changes nothing, so a bitrate set by hand stays, and a height
-    /// with no bitrate of its own leaves the bitrate as it is.
+    // updates height and preset bitrate, preserves custom bitrate if height unchanged
     pub fn set_quality(&mut self, height: Height) {
         if height == self.height {
             return;
@@ -442,7 +376,6 @@ impl fmt::Display for Codec {
 }
 
 impl Config {
-    /// The app's own folder, where the settings file is and what else it keeps for itself.
     pub fn folder() -> PathBuf {
         let app_data = env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -454,7 +387,7 @@ impl Config {
         Self::folder().join("config.toml")
     }
 
-    /// Reads the settings file. A file that does not exist gives the defaults.
+    // missing file returns defaults
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|source| ConfigError::Parse {
@@ -473,8 +406,6 @@ impl Config {
         Self::parse_with(text, UPGRADES)
     }
 
-    /// Reads a settings file of any layout up to the one `upgrades` bring a file to,
-    /// running the steps its own layout needs first.
     fn parse_with(text: &str, upgrades: &[Upgrade]) -> Result<Self, Problem> {
         let newest = 1 + upgrades.len() as u32;
         let mut file: toml::Table = text.parse().map_err(Problem::Syntax)?;
@@ -493,7 +424,7 @@ impl Config {
             )));
         }
         let config: Self = if layout == newest {
-            // From the text, so that a mistake in it is told with where it is.
+            // parse raw text to preserve error locations
             toml::from_str(text).map_err(Problem::Syntax)?
         } else {
             for upgrade in &upgrades[layout as usize - 1..] {
@@ -508,7 +439,6 @@ impl Config {
         Ok(config)
     }
 
-    /// Refuses values the recorder cannot run with.
     fn check(&self) -> Result<(), String> {
         let within = |name: &str, value: u32, range: std::ops::RangeInclusive<u32>| {
             if range.contains(&value) {
@@ -534,9 +464,7 @@ impl Config {
         within("sounds.volume", self.sounds.volume, 0..=100)
     }
 
-    /// Writes the settings file, creating its folder. The file is replaced in one step, so
-    /// a reader never sees half of it, and only once the new one's contents are on the
-    /// drive: losing power then leaves the old file or the new, never an empty one.
+    // atomic write via temp file and fsync
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let text = toml::to_string(self).map_err(io::Error::other)?;
         if let Some(folder) = path.parent() {
@@ -552,9 +480,6 @@ impl Config {
 }
 
 impl Capture {
-    /// Seconds of the replay buffer held in memory, beyond the moment being recorded: no
-    /// more than [`MEMORY_SECONDS`], whatever the clip length, and none with the buffer
-    /// on the drive.
     pub fn memory_seconds(&self) -> u32 {
         match self.buffer {
             Buffer::Memory => self.clip_seconds.min(MEMORY_SECONDS),
@@ -562,21 +487,15 @@ impl Capture {
         }
     }
 
-    /// Whether any of the replay buffer is kept on the drive of the capture folder.
     pub fn buffers_on_drive(&self) -> bool {
         self.memory_seconds() < self.clip_seconds
     }
 
-    /// Memory the replay buffer needs for the picture at these settings, in megabytes,
-    /// beyond the moment being recorded.
     pub fn buffer_megabytes(&self) -> u32 {
         self.bitrate_mbps * self.memory_seconds() / 8
     }
 
-    /// The size of the recorded picture for a window or display of this size: scaled down
-    /// to `height` lines in its shape, or its own size at Source or when it has no more
-    /// lines than that. Both numbers are even, which the encoder needs, and never under 2:
-    /// a window one pixel across would otherwise be a picture of none.
+    // even dimensions >= 2 for encoder, downscaled only
     pub fn picture_size(&self, display_width: u32, display_height: u32) -> (u32, u32) {
         let even = |side: u32| (side & !1).max(2);
         let lines = match self.height {
@@ -584,7 +503,7 @@ impl Capture {
             _ => return (even(display_width), even(display_height)),
         };
         let width = u64::from(display_width) * u64::from(lines) / u64::from(display_height);
-        // To the nearest even number.
+        // round to nearest even
         ((((width + 1) & !1) as u32).max(2), even(lines))
     }
 }
@@ -595,12 +514,9 @@ pub enum ConfigError {
     Parse { path: PathBuf, source: Problem },
 }
 
-/// What is wrong with a settings file that could be read.
 #[derive(Debug)]
 pub enum Problem {
-    /// Not TOML, or a key or value of the wrong kind.
     Syntax(toml::de::Error),
-    /// A number the recorder cannot run with.
     Value(String),
 }
 
@@ -637,8 +553,6 @@ impl std::error::Error for ConfigError {
     }
 }
 
-/// The layout of a settings file that does not say: every file written before there was
-/// a version.
 fn first_layout() -> u32 {
     1
 }
@@ -673,7 +587,6 @@ mod tests {
 
     #[test]
     fn an_older_file_is_brought_up_to_date() {
-        // A made-up step 1 to 2: `capture.framerate` became `capture.fps`.
         fn renamed_framerate(file: &mut toml::Table) {
             if let Some(toml::Value::Table(capture)) = file.get_mut("capture")
                 && let Some(fps) = capture.remove("framerate")
@@ -682,7 +595,6 @@ mod tests {
             }
         }
         let upgrades: &[Upgrade] = &[renamed_framerate];
-        // Layout 1, said or not.
         for old in [
             "[capture]\nframerate = 30\n",
             "version = 1\n[capture]\nframerate = 30\n",
@@ -690,11 +602,9 @@ mod tests {
             let config = Config::parse_with(old, upgrades).unwrap();
             assert_eq!((config.version, config.capture.fps), (2, 30), "{old}");
         }
-        // A file of layout 2 runs no step, and the old name is unknown to it.
         let new = Config::parse_with("version = 2\n[capture]\nfps = 30\n", upgrades).unwrap();
         assert_eq!(new.capture.fps, 30);
         assert!(Config::parse_with("version = 2\n[capture]\nframerate = 30\n", upgrades).is_err());
-        // What a step leaves is checked as any file is.
         assert!(Config::parse_with("[capture]\nframerate = 0\n", upgrades).is_err());
     }
 
@@ -732,7 +642,6 @@ mod tests {
         let config = Config::default();
         assert!(!config.recording.auto);
         assert_eq!(config.hotkeys.record.to_string(), "Alt+F7");
-        // A file written before there was such a thing still reads, and says neither.
         let old = Config::parse("[hotkeys]\nclip = \"F9\"\n").unwrap();
         assert_eq!(old.hotkeys.record, config.hotkeys.record);
         assert_eq!(old.recording, config.recording);
@@ -742,11 +651,9 @@ mod tests {
         assert_eq!(set.hotkeys.record.to_string(), "Ctrl+F8");
         assert_eq!(set.hotkeys.clip, config.hotkeys.clip);
         assert!(Config::parse("[recording]\nautomatic = true\n").is_err());
-        // Another game opened is the one recorded, unless the file says to stay.
         assert!(config.recording.switch && old.recording.switch && set.recording.switch);
         let stays = Config::parse("[recording]\nswitch = false\n").unwrap();
         assert!(!stays.recording.switch && !stays.recording.auto);
-        // The same key for both is not an error: a file that has it must still read.
         assert!(Config::parse("[hotkeys]\nclip = \"F8\"\nrecord = \"F8\"\n").is_ok());
     }
 
@@ -824,7 +731,6 @@ mod tests {
         assert_eq!(at(720).picture_size(1920, 1080), (1280, 720));
         assert_eq!(at(720).picture_size(3440, 1440), (1720, 720));
         assert!(Config::parse("[capture]\nheight = 100\n").is_err());
-        // Source is whatever is recorded, at its own size.
         let source = Capture {
             height: Height::Source,
             ..Capture::default()
@@ -832,8 +738,6 @@ mod tests {
         assert_eq!(source.picture_size(2560, 1440), (2560, 1440));
         assert_eq!(source.picture_size(3840, 2160), (3840, 2160));
         assert_eq!(source.picture_size(1279, 721), (1278, 720));
-        // A window one pixel wide or high, or one that scales to nothing across, is still
-        // a picture: 2 is the least either way.
         assert_eq!(source.picture_size(1, 1), (2, 2));
         assert_eq!(source.picture_size(0, 1080), (2, 1080));
         assert_eq!(at(720).picture_size(1, 1440), (2, 720));
@@ -848,7 +752,6 @@ mod tests {
         };
         assert_eq!(height("\"source\"").unwrap(), Height::Source);
         assert_eq!(height("1080").unwrap(), Height::Lines(1080));
-        // A height written by hand is kept.
         assert_eq!(height("900").unwrap(), Height::Lines(900));
         assert!(height("\"native\"").is_err());
         assert!(height("\"1080\"").is_err());
@@ -887,7 +790,6 @@ mod tests {
 
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
-        // Saving again replaces the file that is there.
         config.capture.fps = 30;
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
@@ -900,11 +802,9 @@ mod tests {
         let sounds = Config::default().sounds;
         assert!(sounds.clip_saved && sounds.recording_started && sounds.recording_ended);
         assert_eq!(sounds.volume, 50);
-        // All but the one for a recording that starts by itself, which is asked for.
         assert!(!sounds.auto_recording_started);
         let heard = Config::parse("[sounds]\nauto_recording_started = true\n").unwrap();
         assert!(heard.sounds.auto_recording_started && heard.sounds.recording_started);
-        // A file written before there were any still reads.
         assert_eq!(
             Config::parse("[audio]\nmic = false\n").unwrap().sounds,
             sounds
@@ -925,7 +825,6 @@ mod tests {
     fn it_starts_unseen_and_outlives_its_window_until_told_otherwise() {
         let system = Config::default().system;
         assert!(system.start_minimized && !system.quit_on_close);
-        // A file written before there were such settings still reads.
         assert_eq!(
             Config::parse("[audio]\nmic = false\n").unwrap().system,
             system
@@ -936,14 +835,12 @@ mod tests {
         assert!(!set.start_minimized && set.quit_on_close);
         let text = toml::to_string(&Config::default()).unwrap();
         assert!(text.contains("[system]"), "{text}");
-        // Starting with Windows is not the file's to say.
         assert!(Config::parse("[system]\nstartup = true\n").is_err());
     }
 
     #[test]
     fn it_updates_itself_until_told_not_to() {
         assert!(Config::default().system.auto_update);
-        // Written only when off, so a copy from before the setting still reads the file.
         let text = toml::to_string(&Config::default()).unwrap();
         assert!(!text.contains("auto_update"), "{text}");
         let mut off = Config::default();
@@ -956,7 +853,6 @@ mod tests {
     #[test]
     fn no_game_is_excluded_until_one_is_named() {
         assert!(Config::default().games.excluded.is_empty());
-        // A file written before games could be excluded still reads.
         let old = Config::parse("[audio]\nmic = false\n").unwrap();
         assert!(old.games.excluded.is_empty());
         let named =
@@ -975,7 +871,6 @@ mod tests {
     fn there_is_no_storage_limit_until_one_is_set() {
         assert_eq!(Config::default().storage.limit_gb, None);
         assert_eq!(Config::default().storage.limit_bytes(), None);
-        // No limit is not written at all, so an Echo from before there was one reads it.
         let text = toml::to_string(&Config::default()).unwrap();
         assert!(!text.contains("storage"), "{text}");
         let set = Config::parse("[storage]\nlimit_gb = 500\n").unwrap();
@@ -1010,7 +905,6 @@ mod tests {
         let capture = |written: &str| {
             Config::parse(&format!("[capture]\n{written}\n")).map(|config| config.capture)
         };
-        // A file written before there was such a setting still reads.
         let old = capture("clip_seconds = 30").unwrap();
         assert_eq!(old.buffer, Buffer::Memory);
         assert!(!old.buffers_on_drive());
@@ -1022,7 +916,6 @@ mod tests {
         }
         assert!(capture("buffer = \"drive\"").is_err());
 
-        // An Echo from before the setting reads the file until disk is chosen.
         let mut config = Config::default();
         let text = toml::to_string(&config).unwrap();
         assert!(!text.contains("buffer"), "{text}");
@@ -1038,14 +931,11 @@ mod tests {
             let capture = Capture::for_display(lines);
             (capture.height, capture.bitrate_mbps)
         };
-        // Every display starts at Source, at the bitrate of its own lines.
         assert_eq!(starts(1080), (Height::Source, 25));
         assert_eq!(starts(1440), (Height::Source, 50));
         assert_eq!(starts(768), (Height::Source, 25));
         assert_eq!(starts(2160), (Height::Source, 50));
-        // One between the two has the taller one's.
         assert_eq!(starts(1200), (Height::Source, 50));
-        // Nothing else follows the display.
         let small = Capture::for_display(1080);
         assert_eq!(
             Capture::for_display(1440),
@@ -1055,7 +945,6 @@ mod tests {
             }
         );
         assert_eq!((small.fps, small.clip_seconds), (60, 30));
-        // A file that names neither gets this PC's, and one it names is kept.
         let here = Capture::for_display(Capture::primary_lines());
         assert_eq!(Config::parse("").unwrap().capture, here);
         let text = toml::to_string(&Config::default()).unwrap();
@@ -1074,7 +963,6 @@ mod tests {
         assert_eq!(Capture::bitrate_for(lines(1080)), Some(25));
         assert_eq!(Capture::bitrate_for(lines(1440)), Some(50));
         assert_eq!(Capture::bitrate_for(lines(900)), None);
-        // Source's is the one this PC's display starts with.
         assert_eq!(
             Capture::bitrate_for(Height::Source),
             Some(Capture::default().bitrate_mbps)
@@ -1090,13 +978,10 @@ mod tests {
         capture.set_quality(lines(720));
         assert_eq!((capture.height, capture.bitrate_mbps), (lines(720), 10));
         capture.set_quality(lines(1440));
-        // Nothing but the two changes.
         assert_eq!(capture, rest);
-        // The quality it has already keeps a bitrate set by hand.
         capture.bitrate_mbps = 70;
         capture.set_quality(lines(1440));
         assert_eq!((capture.height, capture.bitrate_mbps), (lines(1440), 70));
-        // And so does a height with no bitrate of its own.
         capture.set_quality(lines(900));
         assert_eq!((capture.height, capture.bitrate_mbps), (lines(900), 70));
         capture.set_quality(lines(1080));

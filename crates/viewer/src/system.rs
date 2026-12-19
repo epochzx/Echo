@@ -1,10 +1,3 @@
-//! The System settings: starting with Windows, what a viewer Windows started does, and
-//! whether the recorder goes when the window closes.
-//!
-//! Starting with Windows is an entry in Windows' own list of what it starts as the user
-//! signs in, in the user's part of the registry. That entry is the setting: nothing of it
-//! is in the settings file, so the two cannot disagree.
-
 use std::io;
 use std::path::Path;
 
@@ -16,18 +9,14 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::HSTRING;
 
-/// What Windows starts the viewer with, so the viewer knows it was Windows at sign-in and
-/// not the user.
+// arg passed by windows startup entry
 pub const AT_SIGN_IN: &str = "startup";
 
-/// Where an entry is kept, under the user's part of the registry.
+// hkcu registry keys for startup entry
 struct List<'a> {
-    /// The key of what Windows starts as the user signs in: a name and a command each.
     run: &'a str,
-    /// The key where Windows notes the entries the user has switched off in its own
-    /// settings (Task Manager's Startup apps). The entry itself stays where it is.
+    // windows startup disabled overrides, entry stays in run key
     approved: &'a str,
-    /// The entry's name, which is what Windows' settings show it as.
     name: &'a str,
 }
 
@@ -37,26 +26,22 @@ const WINDOWS: List = List {
     name: "Echo",
 };
 
-/// Whether Windows starts this viewer as the user signs in.
 pub fn starts_with_windows() -> bool {
     std::env::current_exe().is_ok_and(|viewer| is_on(&WINDOWS, &command(&viewer)))
 }
 
-/// Has Windows start this viewer as the user signs in, or no longer.
 pub fn start_with_windows(on: bool) -> io::Result<()> {
     let viewer = std::env::current_exe()?;
     turn(&WINDOWS, on.then(|| command(&viewer)).as_deref())
 }
 
-/// Has Windows start this viewer as the user signs in, as this copy is installed. An entry
-/// already there stays as it is, whichever copy it starts and switched off or not.
+// register startup on install only when no entry exists
 pub fn start_with_windows_unless_set() -> io::Result<()> {
     let viewer = std::env::current_exe()?;
     turn_on_unless_set(&WINDOWS, &command(&viewer))
 }
 
-/// Takes Windows' entry away if it starts this viewer, as this copy is uninstalled. One
-/// that starts a copy somewhere else is that copy's, and stays.
+// remove startup entry on uninstall only if it points to this exe
 pub fn forget_this_viewer() -> io::Result<()> {
     let viewer = std::env::current_exe()?;
     if starts(&WINDOWS, &command(&viewer)) {
@@ -65,41 +50,34 @@ pub fn forget_this_viewer() -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the entry is there and runs `command`, switched off in Windows' settings or not.
+// ignores startup approved disabled flag
 fn starts(list: &List, command: &str) -> bool {
     text(list.run, list.name).is_some_and(|runs| runs.eq_ignore_ascii_case(command))
 }
 
-/// Whether a viewer Windows started as the user signed in starts the recorder and ends
-/// there, with no window. With settings that cannot be read it opens the window, which
-/// says why: the recorder does not start with those either.
+// false on unreadable config so window opens to show error
 pub fn starts_unseen(settings: &Result<Config, ConfigError>) -> bool {
     settings
         .as_ref()
         .is_ok_and(|config| config.system.start_minimized)
 }
 
-/// Whether the recorder is stopped when the viewer's window closes.
 pub fn quits_on_close(settings: &Result<Config, ConfigError>) -> bool {
     settings
         .as_ref()
         .is_ok_and(|config| config.system.quit_on_close)
 }
 
-/// What Windows runs: the viewer, told that it was Windows that started it. The viewer
-/// and not the recorder, which is a console program and would come up with a console.
+// launch viewer not recorder so no console window flashes
 fn command(viewer: &Path) -> String {
     format!("\"{}\" {AT_SIGN_IN}", viewer.display())
 }
 
-/// Whether the entry is there, runs `command`, and has not been switched off in Windows'
-/// own settings. An entry for a copy of the viewer somewhere else is not this one's.
 fn is_on(list: &List, command: &str) -> bool {
     starts(list, command) && !switched_off(list)
 }
 
-/// Writes the entry, or takes it away. Windows' note that the user switched it off goes
-/// either way: on, it would keep the entry from being run, and off, it is about nothing.
+// clear disabled override either way so re-enabling takes effect
 fn turn(list: &List, command: Option<&str>) -> io::Result<()> {
     forget(list.approved, list.name)?;
     let Some(command) = command else {
@@ -118,8 +96,7 @@ fn turn(list: &List, command: Option<&str>) -> io::Result<()> {
     })
 }
 
-/// Writes the entry only where there is none. Windows' note is left alone with an entry
-/// there, so one switched off stays off.
+// keep existing entry and any disabled override intact
 fn turn_on_unless_set(list: &List, command: &str) -> io::Result<()> {
     if text(list.run, list.name).is_some() {
         return Ok(());
@@ -127,8 +104,7 @@ fn turn_on_unless_set(list: &List, command: &str) -> io::Result<()> {
     turn(list, Some(command))
 }
 
-/// Windows notes an entry switched off as a few bytes under its name, the first of them
-/// odd. No note, or an even first byte, is an entry that runs.
+// odd first byte in startup approved binary value means disabled
 fn switched_off(list: &List) -> bool {
     let mut note = [0u8; 16];
     let mut size = note.len() as u32;
@@ -146,7 +122,6 @@ fn switched_off(list: &List) -> bool {
     read == ERROR_SUCCESS && size > 0 && note[0] % 2 == 1
 }
 
-/// The text kept under `name` in `key`. `None` where there is none.
 fn text(key: &str, name: &str) -> Option<String> {
     let (key, name) = (HSTRING::from(key), HSTRING::from(name));
     let mut size = 0u32;
@@ -176,7 +151,7 @@ fn text(key: &str, name: &str) -> Option<String> {
         if read != ERROR_SUCCESS {
             return None;
         }
-        // The size counts the zero the text ends with.
+        // returned byte count includes null terminator
         letters.truncate(size as usize / 2);
         while letters.last() == Some(&0) {
             letters.pop();
@@ -185,7 +160,7 @@ fn text(key: &str, name: &str) -> Option<String> {
     }
 }
 
-/// Takes away what is kept under `name` in `key`. Nothing there is no error.
+// missing value is not an error
 fn forget(key: &str, name: &str) -> io::Result<()> {
     let gone =
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name)) };
@@ -221,7 +196,7 @@ mod tests {
         );
     }
 
-    /// Against scratch keys of the test's own, never Windows' list: that is the user's.
+    // uses isolated test registry keys
     #[test]
     fn an_entry_is_written_read_and_taken_away() {
         let scratch = format!("Software\\Echo-test-{}", std::process::id());
@@ -233,7 +208,6 @@ mod tests {
         };
         let ours = command(Path::new("Z:\\Echo\\echo-viewer.exe"));
 
-        // Nothing there, not even the keys: off, and turning it off is no error.
         assert!(!is_on(&list, &ours));
         turn(&list, None).unwrap();
 
@@ -241,12 +215,10 @@ mod tests {
         assert_eq!(text(&run, "Echo test").as_deref(), Some(ours.as_str()));
         assert!(is_on(&list, &ours));
         assert!(is_on(&list, &ours.to_uppercase()));
-        // An entry for a viewer somewhere else is not this one's.
         let theirs = command(Path::new("C:\\Elsewhere\\echo-viewer.exe"));
         assert!(!is_on(&list, &theirs));
 
-        // Switched off in Windows' settings, the entry stays and does not run. Turning
-        // it on again takes Windows' note away with it.
+        // disabled override blocks run until cleared
         let note = |first: u8| {
             let bytes = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             let wrote = unsafe {
@@ -263,7 +235,6 @@ mod tests {
         };
         note(3);
         assert!(!is_on(&list, &ours));
-        // Switched off, it still starts this viewer's command: an uninstall takes it away.
         assert!(starts(&list, &ours) && !starts(&list, &theirs));
         note(2);
         assert!(is_on(&list, &ours));
@@ -277,8 +248,6 @@ mod tests {
         assert!(!switched_off(&list));
         assert!(!is_on(&list, &ours));
 
-        // Installed: on where there is no entry. One there stays as it is, switched off
-        // or another viewer's.
         turn_on_unless_set(&list, &ours).unwrap();
         assert!(is_on(&list, &ours));
         note(3);
@@ -316,8 +285,6 @@ mod tests {
         assert!(starts_unseen(&unset) && !quits_on_close(&unset));
         let set = settings("[system]\nstart_minimized = false\nquit_on_close = true\n");
         assert!(!starts_unseen(&set) && quits_on_close(&set));
-        // Settings that cannot be read: the window opens to say so, and closing it stops
-        // nothing.
         let broken = settings("[system]\nstart_minimised = 1\n");
         assert!(broken.is_err());
         assert!(!starts_unseen(&broken) && !quits_on_close(&broken));

@@ -1,6 +1,3 @@
-//! One clip, played in the window, over the bar that trims it: two handles for where the
-//! clip should start and end, and the place play has reached between them.
-
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -34,71 +31,57 @@ use crate::widgets::{
 use crate::zoom::Zoom;
 use crate::{compress, favourites, files, filmstrip, format, mutes, theme, trim, work};
 
-/// Height of the trim bar, and width of each of its two handles.
+// trim bar height and handle width
 const BAR: f32 = 56.;
 const GRIP: f32 = 10.;
-/// Height of the row of times over the bar, and the gap between the two.
+// time ruler height and gap
 const RULER: f32 = 18.;
 const RULER_GAP: f32 = 4.;
-/// Width and height of the tab on top of the line where play is.
+// playhead tab (width, height)
 const TAB: (f32, f32) = (12., 15.);
-/// Width of the line where a clip was saved in a recording, and of the dot on top of it.
+// bookmark marker (line width, dot diameter)
 const BOOKMARK: (f32, f32) = (2., 8.);
-/// How much narrower than the window the bar's track is: the player's edges and the two
-/// handles' room.
+// track horizontal inset, padding plus both handles
 const BAR_INSET: f32 = 2. * 16. + 2. * GRIP;
-/// The shape pictures along the bar are taken to have until the clip's own is known.
+// fallback aspect ratio before metadata loads
 const USUAL_SHAPE: f32 = 16. / 9.;
-/// A press this close to a handle takes hold of it.
+// handle grab hit slop in px
 const REACH: f32 = 4.;
-/// The two handles are never closer together than this many seconds.
+// min trim span in seconds
 const SHORTEST: f64 = 0.5;
-/// Handles this close to the clip's ends count as not moved.
+// edge snap epsilon in seconds
 const UNMOVED: f64 = 0.05;
-/// A seek the engine has not answered after this long is taken as done.
+// timeout before treating pending seek as complete
 const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 
-/// Windows' icons for play, pause and back.
 const PLAY: &str = "\u{e768}";
 const PAUSE: &str = "\u{e769}";
 const BACK: &str = "\u{e72b}";
-/// Windows' magnifying glass with a plus in it, before how far the picture is zoomed,
-/// and how far under the middle of the header it is drawn to sit level with the text.
+// zoom glyph and baseline alignment offset
 const ZOOM: &str = "\u{e8a3}";
 const ZOOM_DROP: f32 = 1.5;
-/// The full screen button's corners: the side of the square they mark, how long each
-/// arm is and how thick.
+// fullscreen icon (size, arm, stroke)
 const CORNERS: (f32, f32, f32) = (14., 5., 1.5);
-/// The crop button's icon: its whole size, how far each line runs past the square, and
-/// how thick, as the corners are.
+// crop icon (size, overhang, stroke)
 const CROP_ICON: (f32, f32, f32) = (17., 3., 1.5);
-/// How tall the full screen bar is, how long it stays after the mouse last moved while
-/// the clip plays, and the side of the knob on its line.
+// fullscreen bar height, idle hide delay, seek knob size
 const FULL_BAR: f32 = 48.;
 const BAR_STAYS: Duration = Duration::from_millis(2500);
 const SEEK_KNOB: f32 = 12.;
-/// A press this close to the crop's frame, in the window's pixels, takes hold of its edge.
+// crop edge grab slop in window px
 const CROP_REACH: f32 = 10.;
-/// A press on the zoomed picture that moves this many of the window's pixels drags it,
-/// and plays nothing.
+// min drag distance in px before click becomes pan
 const DRAG_FROM: f32 = 3.;
-/// A list that drops up.
 const CHEVRON_UP: &str = "\u{e70e}";
-/// A speaker and a microphone, and each crossed out.
 pub const SPEAKER: &str = "\u{e767}";
 pub const SPEAKER_OFF: &str = "\u{e74f}";
 pub const MICROPHONE: &str = "\u{e720}";
 pub const MICROPHONE_OFF: &str = "\u{ec54}";
-/// A game controller outline, for a clip's isolated game audio.
 const CONTROLLER: &[u8] = include_bytes!("../assets/controller.svg");
-/// Discord's mark, one colour, for what Discord played (Simple Icons' drawing of it). It
-/// names Discord's sound, beside the font's own icons for the others.
 const DISCORD: &[u8] = include_bytes!("../assets/discord.svg");
-/// A circle crossed through, laid over the mark's corner when Discord is muted, as the
-/// microphone's own crossed-out icon has it.
+// crossed-circle overlay glyph for muted discord
 const CROSSED: &str = "\u{e733}";
 
-/// A game controller icon, `size` a side, in `color`.
 pub fn controller_icon(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
     gpui::svg()
         .data(CONTROLLER)
@@ -107,8 +90,6 @@ pub fn controller_icon(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
         .text_color(color)
 }
 
-/// Discord's mark, `size` a side, in `color`: a drawing takes no colour from what it is
-/// in.
 pub fn discord_logo(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
     gpui::svg()
         .data(DISCORD)
@@ -117,8 +98,7 @@ pub fn discord_logo(size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
         .text_color(color)
 }
 
-/// Discord's mark crossed out, `size` a side, in `color`: a smaller crossed circle over
-/// its lower right corner, on `behind` so the mark stops short of it.
+// behind masks logo corner under crossed badge
 pub fn discord_off(
     size: f32,
     color: impl Into<gpui::Hsla>,
@@ -140,25 +120,19 @@ pub fn discord_off(
                 .child(icon(CROSSED).text_size(px(size * 0.55))),
         )
 }
-/// How many times a mute is written into a clip's file, and how long between: whatever
-/// was reading the clip may take a moment to have let go of it.
+// retries for writing mute metadata while file handle closes
 const WRITE_TRIES: u32 = 10;
 const WRITE_WAIT: Duration = Duration::from_millis(50);
-/// How many times, and how far apart, a clip that was open here is looked at for whether
-/// it has been let go of, before it is sent to the Recycle Bin: a thread making a
-/// picture of it finishes that one first.
+// retries waiting for file unlock before recycling
 const FREE_TRIES: u32 = 10;
 const FREE_WAIT: Duration = Duration::from_millis(100);
-/// How long after the engine says a clip is ready its picture is shown, should the
-/// engine never say its first picture is: that usually comes well within this.
+// fallback delay to reveal video if first-frame event never fires
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(250);
-/// How long the card's picture stays drawn under the engine's once that is on the window.
+// poster overlap delay after video hwnd appears
 const POSTER_STAYS: Duration = Duration::from_millis(100);
-/// How long until a clip another program is reading is tried again, to write what was
-/// muted in it here.
+// retry delay when another process locks clip during mute write
 const HELD_WAIT: Duration = Duration::from_secs(1);
 
-/// The sounds a clip can hold apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     All,
@@ -168,7 +142,6 @@ enum Source {
 }
 
 impl Source {
-    /// Its bit in what a sound track holds and in what is muted.
     fn bit(self) -> u8 {
         match self {
             Source::All => tracks::PC,
@@ -179,9 +152,7 @@ impl Source {
     }
 }
 
-/// What `muted` becomes when `source` is clicked in a clip holding `available` sounds.
-/// When a clip holds both all PC audio and the game's own sound, clicking either ticks it
-/// and unticks the other; clicking the one already ticked unticks both.
+// toggles source; pc audio and game-only are mutually exclusive when both exist
 fn switched(mut muted: Muted, available: u8, source: Source) -> Muted {
     let both = available & (tracks::PC | tracks::GAME) == (tracks::PC | tracks::GAME);
     match source {
@@ -211,65 +182,44 @@ fn switched(mut muted: Muted, available: u8, source: Source) -> Muted {
     muted
 }
 
-/// What of a clip's sound plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Heard {
-    /// Some of its sound tracks, counted from 0, together.
+    // 0-based audio track indices
     Tracks(Vec<usize>),
     Nothing,
 }
 
-/// What plays with `muted` sounds left out of a clip whose sound tracks hold these: the
-/// track ready mixed of what is left, or the tracks of each sound left alone, which the
-/// engine mixes as it plays them.
 fn heard(held: &[u8], muted: u8) -> Heard {
     tracks::heard(held, muted).map_or(Heard::Nothing, Heard::Tracks)
 }
 
-/// What each sound track of a clip holds, when it holds sounds that can be muted apart:
-/// more than one track. `tracks` are the clip's tracks as `Video::tracks` gives them (each:
-/// is it sound), and `marked` what its file says they hold.
+// per-track source masks if clip has multiple audio tracks
 fn held_apart(tracks: &[(bool, bool)], marked: Option<Vec<u8>>) -> Option<Vec<u8>> {
     let count = tracks.iter().filter(|(sound, _)| *sound).count();
     tracks::held(count, marked).filter(|held| held.len() > 1)
 }
 
-/// What the player tells the window.
 pub enum Event {
-    /// The player was left.
     Closed,
-    /// The clip at this path was written (a new one, or one cut down under its old name)
-    /// or was deleted.
+    // clip written, replaced, or deleted
     Changed(PathBuf),
-    /// The player has let go of the clip at this path for another, and this is to be
-    /// written into its file (`write_muted`): which of its sounds are muted.
+    // clip closed with unwritten mute state
     Left(PathBuf, Muted),
-    /// Which of the clip's sounds are muted was written into its file as it plays.
+    // mute state flushed to file while playing
     Muted(PathBuf),
-    /// Compress was picked from the clip's menu. What comes of it is to be muted as the
-    /// clip is here.
     Compress(ClipFile, Muted),
-    /// Save audio was picked from the clip's menu: the box opens with the sounds heard
-    /// here ticked, and saves the part kept between the handles if they were moved.
+    // clip, active mute state, and optional trim range
     SaveAudio(ClipFile, Muted, Option<(Duration, Duration)>),
-    /// The clip was made a favourite, or no longer one, from its menu.
     Favourited,
-    /// Save or Save copy was pressed with a crop asked for. The window crops the clip, so
-    /// that it goes on with the player left, and tells the player how far along it is
-    /// (`crop_progress`) and when it is done (`crop_ended`); the stop is the player's
-    /// Cancel.
+    // handled by root so crop survives closing player
     Crop(ClipFile, crop::Asked, compress::Stop),
-    /// Save or Save copy was pressed with the handles moved and no crop asked for. The
-    /// window cuts the clip down, for the same reason, and says when it is done
-    /// (`save_ended`).
+    // handled by root so trim survives closing player
     Save(ClipFile, trim::Asked),
-    /// Restore original was picked from the clip's menu. The window does it, for the same
-    /// reason, and says when it is done (`restore_ended`).
+    // handled by root so restore survives closing player
     Restore(PathBuf),
 }
 
-/// Where the handles of a clip opened again go: where they were, in a clip that is as it
-/// was, and at its ends with none kept.
+// restore saved trim handles if they still fit duration
 fn handles_in(kept: Option<(f64, f64)>, length: f64) -> (f64, f64) {
     match kept {
         Some((start, end)) if start < end && end <= length + UNMOVED => (start, end.min(length)),
@@ -277,7 +227,6 @@ fn handles_in(kept: Option<(f64, f64)>, length: f64) -> (f64, f64) {
     }
 }
 
-/// What on the trim bar the mouse has hold of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grip {
     Start,
@@ -289,138 +238,102 @@ pub struct Player {
     clip: ClipFile,
     library: Library,
     video: Option<Rc<Video>>,
-    /// Whether the clip starts playing as soon as it is ready.
     plays_when_ready: bool,
-    /// The clip's length in seconds; nothing until the engine has read it.
+    // seconds, 0 until engine loads
     length: f64,
-    /// Where the trimmed clip starts and ends, in seconds from the start of this one.
+    // trim bounds in seconds
     start: f64,
     end: f64,
-    /// Where the handles go once the clip, opened again as it was, says how long it is.
+    // pending trim handles to restore after reopen
     handles: Option<(f64, f64)>,
-    /// Where play is, or is on its way to.
+    // playhead position in seconds
     at: f64,
     playing: bool,
-    /// What each of the clip's sound tracks holds, when it holds its sounds apart so that
-    /// any can be muted; not known until the engine has read the clip.
+    // per-track source bitmasks once loaded
     apart: Option<Vec<u8>>,
-    /// Which sounds are muted or switched to game only: as the clip's file says when it is
-    /// opened, then as the Audio tracks list leaves it.
+    // active mute state
     muted: Muted,
-    /// Which of them the clip's file says are muted.
+    // mute state last confirmed on disk
     said: Muted,
-    /// One was muted or let be heard here, and that is not yet all written into the
-    /// clip's file, whatever `said` is: it is, as it plays (`write_sounds`).
+    // pending live flush of mute state to file
     unwritten: bool,
-    /// The clip's file, kept from being deleted or replaced while it is open here.
+    // file lock preventing delete or replace while open
     kept: Option<mutes::Kept>,
-    /// Leave to write into it, while that is being done.
+    // active mute-write lease
     writing: Option<mutes::Leave>,
-    /// What the clip's tracks hold (`apart`) was read of the file the engine has open.
-    /// Until then their places in it are not to change.
+    // true once track layout read from engine's open file
     mapped: bool,
-    /// The clip's file says it was compressed already, and its menu does not offer it.
     compressed: bool,
-    /// The viewer has cut, compressed or cropped the clip, and its menu offers its
-    /// original back.
+    // true if trimmed, compressed, or cropped
     edited: bool,
-    /// The window is compressing the clip, or waiting to: its menu brings the box back.
     compressing: bool,
-    /// The window is compressing another clip, or waiting to: this one's menu does not
-    /// offer it until that is over.
     compressing_elsewhere: bool,
-    /// Where in a recording each clip saved during it starts, in seconds. None in a clip.
+    // clip-save timestamps in seconds for session recordings
     bookmarks: Vec<f64>,
-    /// The engine has said it is playing, and not since that it stopped.
+    // engine confirmed playback active
     rolling: bool,
-    /// One of them was muted or let be heard while the clip stood still, and the engine
-    /// has yet to be told.
+    // deferred track switch waiting for playback to start
     sound_due: bool,
-    /// When the seek still in flight was asked for. The engine takes one at a time.
+    // timestamp of in-flight seek, engine handles one at a time
     seeking: Option<Instant>,
-    /// The place to seek to once the one in flight lands.
+    // queued seek target while one is in flight
     wanted: Option<f64>,
     holding: Option<Grip>,
-    /// The clip was playing when the line where play is was taken hold of, and plays on
-    /// from where the line is let go.
+    // resume playback after releasing playhead drag
     plays_on: bool,
-    /// Where the trim bar's track is on the window.
     track: Rc<Cell<Bounds<Pixels>>>,
-    /// Pictures of the clip along its length, each there once it has been made.
+    // filmstrip thumbnails along trim bar
     strip: Vec<Option<Arc<RenderImage>>>,
-    /// Holds the clip's file open while they are being made.
+    // active filmstrip decoder holding file handle
     making: Option<filmstrip::Making>,
     saving: bool,
-    /// The clip is on its way to the Recycle Bin, or is there.
     deleting: bool,
-    /// The picture is off the window, for something of the window's own to show there.
+    // video hwnd hidden while overlay covers it
     covered: bool,
-    /// The engine has the clip's first picture. Its window is kept off this one until
-    /// then: it has nothing of the clip to show.
+    // video hwnd stays hidden until first frame renders
     first_frame: bool,
-    /// The clip's picture as its card showed it, drawn where the clip will show until
-    /// the engine's own is there, so that opening a clip is never a black space. The
-    /// gallery's own picture: never dropped from GPUI here.
+    // gallery thumbnail shown until first frame, owned by gallery so never dropped here
     poster: Option<Arc<RenderImage>>,
-    /// How long the clip's file says it is, in seconds: what the time reads until the
-    /// engine has read the clip. Nothing in a file that does not say.
+    // mp4 metadata duration in seconds, shown until engine loads
     said_length: f64,
-    /// Shows the picture if the engine never says its first one is ready.
+    // fallback timer to show video if first frame never arrives
     _first_frame: Task<()>,
-    /// Stops drawing the card's picture once the engine's is over it.
+    // clears poster shortly after video hwnd appears
     _poster: Task<()>,
-    /// The clip's menu is open, and shows through a hole cut in the picture.
     menu: bool,
-    /// Where the button that opens the menu is on the window.
     menu_button: Rc<Cell<Bounds<Pixels>>>,
-    /// The list of the clip's sounds to tick, dropped up from its button, is open, and
-    /// shows through a hole cut in the picture as the menu does. Never both at once: the
-    /// picture has one hole.
+    // mutually exclusive with menu, video hwnd supports one cutout
     sounds_list: bool,
-    /// Where the button that opens that list is on the window.
     sounds_button: Rc<Cell<Bounds<Pixels>>>,
-    /// How loud the clip plays here. No part of the clip: its file is never told.
+    // playback-only volume, never written to clip
     volume: Volume,
-    /// The mouse is over the volume's icon or its slider, which shows the slider.
     over_volume: bool,
-    /// The mouse has hold of the volume's slider.
     sliding: bool,
-    /// Where the volume's slider is on the window.
     slider: Rc<Cell<Bounds<Pixels>>>,
-    /// The part of the picture kept, in the picture's own pixels: nothing until the crop
-    /// is first opened, then all of it until its frame is moved.
+    // crop rect in source pixels
     crop: Option<Area>,
-    /// The picture's size as the clip's file says, read when it is opened: the engine's
-    /// can count rows the picture does not show.
+    // display dimensions from mp4 metadata, avoids coded padding rows
     picture_size: Option<(u32, u32)>,
-    /// The crop is open: its frame is drawn over the clip, to be moved.
     cropping: bool,
-    /// What on the crop's frame the mouse has hold of, the frame then, and where it was
-    /// taken.
+    // active crop drag: grip, initial area, mouse start
     crop_hold: Option<(CropGrip, Area, Point<Pixels>)>,
-    /// What on the crop's frame the mouse is over, for the cursor.
     crop_over: Option<CropGrip>,
-    /// Where the space kept for the picture is on the window.
+    // video viewport bounds
     space: Rc<Cell<Bounds<Pixels>>>,
-    /// How far along a crop being saved is, from 0 to 1, and what stops it.
+    // 0..1 progress and cancel token
     crop_saving: Option<(f32, compress::Stop)>,
-    /// How far in the picture is zoomed, by the wheel, and where.
     zoom: Zoom,
-    /// The zoomed picture is held to be dragged: the zoom then, and where it was taken.
+    // active pan drag: initial zoom, mouse start
     pan_hold: Option<(Zoom, Point<Pixels>)>,
-    /// The last press on the picture dragged it, so its click plays nothing.
+    // suppresses play toggle after pan drag
     panned: bool,
     problem: Option<SharedString>,
-    /// The window is full screen, as last drawn: only the picture shows, with a bar over
-    /// its foot while the mouse moves or the clip stands still.
     full: bool,
-    /// Where the mouse last moved to over the window, and when.
+    // last mouse position and time for fullscreen bar auto-hide
     moved: Option<(Point<Pixels>, Instant)>,
-    /// The mouse is over the full screen bar.
     over_bar: bool,
-    /// Where the full screen bar's line is on the window.
     seek_line: Rc<Cell<Bounds<Pixels>>>,
-    /// A box (Compress, Save audio) stands over the player, and has the picture's hole.
+    // modal dialog owns video cutout
     under_box: bool,
     keys: FocusHandle,
     _events: Task<()>,
@@ -432,8 +345,7 @@ pub struct Player {
 impl EventEmitter<Event> for Player {}
 
 impl Player {
-    /// Opens `clip` to be played. `poster` is its picture as its card showed it, if the
-    /// gallery had it: it is drawn where the clip will show until the clip does.
+    // poster shown until first video frame renders
     pub fn new(
         clip: ClipFile,
         library: Library,
@@ -441,14 +353,13 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // A clip is opened as it was left: with what was muted in it still muted.
         let about = echo_core::mp4::about(&clip.path);
         let said = about.muted;
         let mut player = Self {
             clip,
             library,
             video: None,
-            // A window opened to be looked at plays only if asked to.
+            // preview mode stays paused unless playing requested
             plays_when_ready: !looked_at() || crate::shown("playing"),
             length: 0.,
             start: 0.,
@@ -485,15 +396,11 @@ impl Player {
             said_length: 0.,
             _first_frame: Task::ready(()),
             _poster: Task::ready(()),
-            // `ECHO_SHOW=player,menu` opens with the menu showing, for a look.
             menu: crate::shown("menu"),
             menu_button: Default::default(),
-            // `ECHO_SHOW=player,tracks` opens with the sounds' list showing, for a look.
             sounds_list: crate::shown("tracks") && !crate::shown("menu"),
             sounds_button: Default::default(),
-            // As the last clip left it, or the last opening of the window.
             volume: volume::now(),
-            // `ECHO_SHOW=player,volume` opens with the slider showing, for a look.
             over_volume: crate::shown("volume"),
             sliding: false,
             slider: Default::default(),
@@ -518,12 +425,12 @@ impl Player {
             _pictures: Task::ready(()),
             _writing: Task::ready(()),
             _released: cx.on_release(|this: &mut Self, cx| {
-                // Closed with the window and not left: what was muted is written here.
+                // flush unwritten mutes if window closes directly
                 if let Some((clip, muted)) = this.leave() {
                     write_muted(&clip, muted);
                     mutes::settle_on_closing(&clip);
                 }
-                // GPUI keeps a drawn picture until told to drop it.
+                // gpui retains images until explicitly dropped
                 for picture in this.strip.drain(..).flatten() {
                     cx.drop_image(picture, None);
                 }
@@ -534,18 +441,15 @@ impl Player {
         player
     }
 
-    /// Opens the clip's file afresh, paused at its start with the handles at its ends.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A clip opened again is another file, or this one changed: the card's picture
-        // is of the file as it was.
+        // reopened file may differ, skip stale poster
         self.open_on(None, window, cx);
     }
 
-    /// Opens the clip's file again after it was let go of to be written over and was not:
-    /// it is as it was, so the handles and the crop asked for stand.
+    // reopen unchanged file preserving crop and trim handles
     fn open_as_it_was(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let crop = self.crop;
-        // Opened again before it had loaded, they are where they were still to go.
+        // preserve pending handles if previous open had not loaded yet
         let handles = self
             .handles
             .or_else(|| self.trimmed().then_some((self.start, self.end)));
@@ -553,11 +457,7 @@ impl Player {
         (self.crop, self.handles) = (crop, handles);
     }
 
-    /// Opens the clip's file as `open` does. With `poster`, the clip's picture as its
-    /// card showed it, that is drawn where the clip will show until the engine has the
-    /// clip's first picture, and the engine's window is kept off this one until then.
-    /// With none there is nothing to show meanwhile, and the window is on this one from
-    /// the start.
+    // keeps video hwnd hidden over poster until first frame
     fn open_on(
         &mut self,
         poster: Option<Arc<RenderImage>>,
@@ -570,35 +470,26 @@ impl Player {
         self.handles = None;
         (self.playing, self.seeking, self.wanted, self.holding) = (false, None, None, None);
         self.plays_on = false;
-        // The clip's sound is set as it loads, whatever was waiting to be.
         (self.rolling, self.sound_due) = (false, false);
-        // The pictures along the bar are of the file as it was.
         self.making = None;
         self._pictures = Task::ready(());
         for picture in self.strip.drain(..).flatten() {
             cx.drop_image(picture, Some(window));
         }
-        // A crop is of the file as it was: a saved one is the whole of the new picture.
         self.close_crop(cx);
         self.crop = None;
-        // A new engine shows the whole picture.
         (self.zoom, self.pan_hold, self.panned) = (Zoom::default(), None, false);
-        // Over the card's picture, the engine's window waits for the clip's first one.
         (self.first_frame, self.poster) = (poster.is_none(), poster);
         (self._first_frame, self._poster) = (Task::ready(()), Task::ready(()));
         self.picture_size = echo_core::mp4::streams(&self.clip.path).and_then(|holds| holds.size);
-        // Read each time: the file may be another, compressed since or a cut of this one.
         let about = echo_core::mp4::about(&self.clip.path);
         self.compressed = about.compressed;
         self.edited = about.edited();
-        // And a cut saved over the file has only the bookmarks still in it.
         self.bookmarks = echo_core::mp4::bookmarks(&self.clip.path)
             .iter()
             .map(|bookmark| bookmark.start.as_secs_f64())
             .collect();
-        // Started here, not when the engine has loaded the clip: the file says how long
-        // it is at once. The bar has not been drawn the first time, so its width is
-        // taken from the window's; it only decides which pictures are made first.
+        // start filmstrip early using mp4 duration and viewport width fallback
         self.said_length = about.duration.map_or(0., |length| length.as_secs_f64());
         if let Some(length) = about.duration {
             let drawn = f32::from(self.track.get().size.width);
@@ -621,14 +512,12 @@ impl Player {
                 }
             }
         });
-        // Without sound from before the clip is given: a window opened to be looked at
-        // makes none, nor does a clip opened again after a save with both sounds muted.
+        // start muted in preview mode or when all tracks are muted
         let muted = looked_at() || self.heard() == Heard::Nothing;
         let opened = own_window(window)
             .ok_or_else(|| "the window has no handle".to_owned())
             .and_then(|parent| {
-                // Kept first: nothing can take the file's place from here on, so what is
-                // read of it later is of the file the engine has.
+                // lock file before opening so later metadata reads match engine's file
                 let kept = mutes::Kept::new(&self.clip.path).map_err(|e| e.to_string())?;
                 Video::open(parent, &self.clip.path, muted, self.volume.heard(), events)
                     .map(|video| (kept, video))
@@ -638,8 +527,6 @@ impl Player {
             Ok((kept, video)) => {
                 self.kept = Some(kept);
                 self.video = Some(Rc::new(video));
-                // Made hidden: on this window now, unless it waits for its first picture
-                // or something of the window's own shows where it is.
                 self.show_picture();
             }
             Err(e) => {
@@ -655,23 +542,19 @@ impl Player {
         };
         match happened {
             Happened::Loaded => {
-                // Read now that the clip is held open, and once: its tracks change places
-                // when what is muted in it does, which nothing but this player can do from
-                // here on, and the engine goes on counting them as they were when it
-                // opened it.
+                // read track map once while locked; engine keeps initial track indices after live rewrites
                 let marked = echo_core::mp4::sounds(&self.clip.path);
                 self.apart = held_apart(&video.tracks(), marked);
                 self.mapped = true;
                 self.sound(&video);
-                // Muted before the clip was this far, or as it was being saved.
+                // flush mutes queued before load
                 self.write_sounds(cx);
                 if let Some(length) = video.length() {
                     self.length = length;
                     (self.start, self.end) = handles_in(self.handles.take(), length);
-                    // Only for a clip whose file did not say how long it is.
+                    // fallback if mp4 metadata lacked duration
                     let width = f32::from(self.track.get().size.width);
                     self.picture_the_clip(length, width, cx);
-                    // `ECHO_SHOW=trimmed` opens with the handles moved in, for a look.
                     if crate::shown("trimmed") {
                         self.start = length * 0.25;
                         self.end = length * 0.75;
@@ -684,15 +567,13 @@ impl Player {
                     video.play();
                     self.playing = true;
                 }
-                // The engine says its first picture is ready a few hundredths of a
-                // second after this. Should it never, the picture is shown all the same.
+                // fallback if first-frame callback never fires
                 if !self.first_frame {
                     self._first_frame = cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(FIRST_FRAME_WAIT).await;
                         let _ = this.update(cx, |this: &mut Self, cx| this.picture_came(cx));
                     });
                 }
-                // `ECHO_SHOW=crop` opens with the crop's frame moved in, for a look.
                 if crate::shown("crop")
                     && self.crop.is_none()
                     && let Some(size) = self.crop_size()
@@ -713,7 +594,7 @@ impl Player {
             Happened::Playing => {
                 self.playing = true;
                 self.rolling = true;
-                // A mute made while the clip stood still is made now.
+                // apply track switch deferred while paused
                 if std::mem::take(&mut self.sound_due) {
                     self.sound(&video);
                 }
@@ -748,8 +629,7 @@ impl Player {
         cx.notify();
     }
 
-    /// What of the clip's sound plays. A clip that does not hold its sounds apart plays
-    /// its first track whatever was muted in it before a save.
+    // single-track clips always play track 0
     fn heard(&self) -> Heard {
         match &self.apart {
             Some(held) => heard(held, self.muted().byte()),
@@ -757,8 +637,7 @@ impl Player {
         }
     }
 
-    /// Which of the clip's sounds are muted now. A clip that does not hold them apart has
-    /// no buttons to change what its file says.
+    // single-track clips reflect file metadata unchanged
     fn muted(&self) -> Muted {
         if self.apart.is_some() {
             self.muted
@@ -767,18 +646,13 @@ impl Player {
         }
     }
 
-    /// Takes the keyboard back, after something over the player had it.
     pub fn take_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.keys, cx);
     }
 
-    /// Lets go of the clip's file for good, and gives what is then to be written into it
-    /// (`write_muted`): which of its sounds are muted, if that was not all written as it
-    /// played. Nothing while a save is under way: the cut is written muted as the clip is
-    /// here.
+    // releases file and returns pending mute state, none while saving or deleting
     pub fn leave(&mut self) -> Option<(PathBuf, Muted)> {
         let muted = self.muted();
-        // Nor for a clip that is being deleted: there is no file left to write it into.
         if (muted == self.said && !self.unwritten) || self.busy() {
             return None;
         }
@@ -787,13 +661,9 @@ impl Player {
         Some((self.clip.path.clone(), muted))
     }
 
-    /// Writes into the clip's file which of its sounds are muted, as it plays, and has
-    /// other players play it without them (`mutes::settle_played`): it can be sent
-    /// somewhere or opened elsewhere with the player still open. What cannot be done as
-    /// it plays is done once it is left (`leave`).
+    // flushes mute state to file while playing so external apps see updated tracks
     fn write_sounds(&mut self, cx: &mut Context<Self>) {
-        // Not a clip something of ours is reading, or about to: its tracks would change
-        // places under it.
+        // skip while busy or modal reading track layout
         let spoken_for = self.busy() || self.compressing || self.under_box;
         if !self.unwritten || !self.mapped || spoken_for || self.writing.is_some() {
             return;
@@ -812,7 +682,7 @@ impl Player {
                         mutes::settle_played(&file, muted, &given).map_err(|e| e.to_string())
                     })
                     .await;
-                // Another program is reading it: again once it may have done.
+                // external reader holds file, retry
                 if matches!(settled, Ok(Settled::Held)) && !leave.taken_back() {
                     cx.background_executor().timer(HELD_WAIT).await;
                     continue;
@@ -843,16 +713,13 @@ impl Player {
         });
     }
 
-    /// Stops what is muted being written into the clip's file. Whatever is left of it is
-    /// still to be written. Nothing changes the file after this.
+    // revokes write lease, cancels live mute flush
     fn stop_writing(&mut self) {
         if let Some(leave) = self.writing.take() {
             leave.take_back();
         }
     }
 
-    /// Lets go of the clip's file: it cannot be moved or replaced while it is held open
-    /// to play.
     fn release_file(&mut self) {
         self.stop_writing();
         if let Some(video) = self.video.take() {
@@ -865,8 +732,7 @@ impl Player {
         self.playing = false;
     }
 
-    /// Stands still while the clip is saved or compressed, letting go of its file if
-    /// that is to replace it.
+    // pauses for save or compress, releasing file if overwriting
     fn stand_still(&mut self, let_go: bool) {
         self.stop_writing();
         if let Some(video) = &self.video {
@@ -880,8 +746,6 @@ impl Player {
         self.problem = None;
     }
 
-    /// Has the engine play that, once the clip is loaded. A window opened to be looked at
-    /// stays without sound.
     fn sound(&self, video: &Video) {
         match self.heard() {
             Heard::Tracks(tracks) => {
@@ -892,7 +756,6 @@ impl Player {
         }
     }
 
-    /// Mutes a sound, lets it be heard again, or switches between all audio and game only.
     fn switch(&mut self, source: Source, cx: &mut Context<Self>) {
         let available = self.apart.as_deref().map_or(0, tracks::sounds);
         self.muted = switched(self.muted, available, source);
@@ -900,24 +763,18 @@ impl Player {
             if self.playing && self.rolling {
                 self.sound(video);
             } else {
-                // ⚠️ Not while the clip stands still: the engine changes track, and then
-                // drops the moves asked of it (it answers, and stays where it was). The
-                // change waits for play, without sound until it is made, so nothing of
-                // what was muted is heard first.
+                // switching tracks while paused breaks engine seeks, defer until playback
                 video.mute(true);
                 self.sound_due = true;
             }
         }
-        // What was being written is of the sounds as they were before this.
         self.stop_writing();
         self.unwritten = true;
         self.write_sounds(cx);
         cx.notify();
     }
 
-    /// Plays this loud from here on, this clip and the ones after it. The engine's own
-    /// mute is left to which of the clip's sounds play: a volume muted is a level of
-    /// nothing, which no change of track undoes.
+    // volume mute uses zero gain so engine mute stays reserved for track selection
     fn turn(&mut self, volume: Volume, cx: &mut Context<Self>) {
         if volume == self.volume {
             return;
@@ -930,19 +787,16 @@ impl Player {
         cx.notify();
     }
 
-    /// Mutes the clip with the volume's icon, or lets it be heard again.
     fn mute(&mut self, cx: &mut Context<Self>) {
         self.turn(self.volume.clicked(), cx);
         self.keep_volume(cx);
     }
 
-    /// Takes the volume's slider to where the mouse is along it.
     fn slide_to(&mut self, x: Pixels, cx: &mut Context<Self>) {
         let along = volume::fraction_at(f32::from(x - self.slider.get().origin.x));
         self.turn(self.volume.slid(along), cx);
     }
 
-    /// Lets go of the volume's slider, if the mouse had hold of it.
     fn stop_sliding(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.sliding) {
             self.keep_volume(cx);
@@ -950,8 +804,7 @@ impl Player {
         }
     }
 
-    /// Writes the volume down for the next opening of the window: once when the slider
-    /// is let go, not along the way.
+    // persists volume on release rather than during drag
     fn keep_volume(&self, cx: &mut Context<Self>) {
         let volume = self.volume;
         cx.background_spawn(async move {
@@ -962,9 +815,7 @@ impl Player {
         .detach();
     }
 
-    /// Starts making the pictures shown along the trim bar of a clip `length` seconds
-    /// long, if they are not made or being made already. The ones that fit a bar `width`
-    /// wide are made first; each shows as it arrives.
+    // starts background filmstrip decoding, visible slots prioritized
     fn picture_the_clip(&mut self, length: f64, width: f32, cx: &mut Context<Self>) {
         if self.making.is_some() || !self.strip.is_empty() {
             return;
@@ -987,13 +838,12 @@ impl Player {
                     return;
                 }
             }
-            // All made: the clip's file is no longer held for them.
+            // release decoder file handle once done
             let _ = this.update(cx, |this: &mut Self, _| this.making = None);
         });
     }
 
-    /// Moves to `seconds` into the clip. The engine is asked for one place at a time, and
-    /// for the latest one wanted when that lands, so dragging never queues up seeks.
+    // coalesces seeks to one in flight so dragging never queues
     fn seek(&mut self, seconds: f64) {
         let seconds = seconds.clamp(0., self.length);
         self.at = seconds;
@@ -1003,10 +853,9 @@ impl Player {
         if self.seek_in_flight() {
             self.wanted = Some(seconds);
         } else {
-            // One wanted before this, while a seek that was waited out was in flight, is
-            // wanted no more.
+            // discard stale queued target after seek timeout
             self.wanted = None;
-            // Short of the very end, which would count as playing the clip out.
+            // stop short of eof so seek does not trigger ended
             video.seek(seconds.min((self.length - UNMOVED).max(0.)));
             self.seeking = Some(Instant::now());
         }
@@ -1019,8 +868,7 @@ impl Player {
         if self.length <= 0. {
             return;
         }
-        // While the line is held the clip stands still, to play on when it is let go:
-        // the button shows that as playing, and stops it.
+        // cancel pending resume if paused while scrubbing
         if std::mem::take(&mut self.plays_on) {
             cx.notify();
             return;
@@ -1029,7 +877,6 @@ impl Player {
             video.pause();
             self.playing = false;
         } else {
-            // From where the line is, on the part kept or not.
             if let Some(start) = starts_again_at(self.at, self.start, self.end, self.length) {
                 self.seek(start);
             }
@@ -1039,8 +886,7 @@ impl Player {
         cx.notify();
     }
 
-    /// Follows play while it runs, and stops it at the end handle when it runs into it.
-    /// Play begun past the handle runs to the clip's end.
+    // syncs playhead and pauses on crossing end handle
     fn follow(&mut self) {
         let Some(video) = &self.video else {
             return;
@@ -1052,23 +898,18 @@ impl Player {
         if runs_into(before, self.at, self.end) {
             video.pause();
             self.playing = false;
-            // Play runs a few frames on before it hears the pause: back to the handle.
+            // snap back overshoot past end handle
             self.seek(self.end);
         }
     }
 
-    /// Takes the picture off the window while something of the window's own has to show
-    /// where it is (a list dropped down from the top bar), and puts it back after. The
-    /// picture is a window of its own, over anything drawn under it.
+    // hides video hwnd while top-bar dropdown covers it
     pub fn cover(&mut self, covered: bool) {
         self.covered = covered;
         self.show_picture();
     }
 
-    /// Says whether a box (Compress, Save audio) stands over the player. While it does,
-    /// the box cuts its own hole in the picture (`box_hole`), so the clip's menu and its
-    /// sounds list are closed, as the picture has one hole: a failed compress brings its
-    /// box back unasked. Once it has gone the picture is made whole again.
+    // modal owns single video cutout, so close menus while open and clear cutout after
     pub fn boxed(&mut self, boxed: bool, cx: &mut Context<Self>) {
         self.under_box = boxed;
         if boxed {
@@ -1081,30 +922,24 @@ impl Player {
             if let Some(video) = &self.video {
                 video.cut(None);
             }
-            // What was muted just before the box came up.
             self.write_sounds(cx);
         }
     }
 
-    /// Has the picture on the window unless a list of the top bar's shows where it is.
     fn show_picture(&self) {
         if let Some(video) = &self.video {
             video.show(self.first_frame && !self.covered);
         }
     }
 
-    /// The engine has the clip's first picture: its window, kept off this one while it
-    /// had nothing of the clip to show, goes on it. The card's picture stays drawn under
-    /// it for a moment more, so that the space is never empty between the two, and is
-    /// then let go of: left there, it would show wherever the picture is taken off or
-    /// has a hole.
+    // reveals video hwnd on first frame and clears poster after brief overlap
     fn picture_came(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.first_frame, true) {
             return;
         }
         self.show_picture();
         if let Some(video) = &self.video {
-            // A clip standing still is painted once, perhaps before its window showed.
+            // force repaint in case initial paused frame drew while hidden
             video.paint_again();
         }
         if self.poster.is_some() {
@@ -1119,13 +954,11 @@ impl Player {
         cx.notify();
     }
 
-    /// The size of the picture the crop's frame is in, once it is known.
     fn crop_size(&self) -> Option<(u32, u32)> {
         self.picture_size
             .or_else(|| self.video.as_ref().and_then(|video| video.size()))
     }
 
-    /// Whether a crop has been asked for: the frame moved off the picture's edges.
     fn cropped(&self) -> bool {
         match (self.crop, self.crop_size()) {
             (Some(crop), Some(size)) => !crop.is_whole(size),
@@ -1133,8 +966,6 @@ impl Player {
         }
     }
 
-    /// Opens the crop: its frame is drawn over the whole picture (`Video::frame`, once the
-    /// picture is laid out), playing or standing still as it was.
     fn open_crop(&mut self, cx: &mut Context<Self>) {
         let Some(size) = self.crop_size() else {
             return;
@@ -1146,7 +977,7 @@ impl Player {
         self.sounds_list = false;
         if let Some(video) = &self.video {
             video.cut(None);
-            // The frame is over all of the picture, zoomed in or not.
+            // show full frame while cropping
             if !self.zoom.is_whole() {
                 video.show_part(Zoom::default().part());
             }
@@ -1156,8 +987,7 @@ impl Player {
         cx.notify();
     }
 
-    /// Closes the crop, keeping what was asked for, which stands until it is saved or the
-    /// clip is opened again. The picture is zoomed in again if it was.
+    // closes crop overlay, keeping selection and restoring zoom
     fn close_crop(&mut self, cx: &mut Context<Self>) {
         self.cropping = false;
         (self.crop_hold, self.crop_over) = (None, None);
@@ -1170,7 +1000,6 @@ impl Player {
         cx.notify();
     }
 
-    /// Puts the crop's frame back round the whole picture.
     fn reset_crop(&mut self, cx: &mut Context<Self>) {
         if let Some(size) = self.crop_size() {
             self.crop = Some(Area::whole(size));
@@ -1178,14 +1007,12 @@ impl Player {
         cx.notify();
     }
 
-    /// Where the picture lies on the window, at its own shape in the middle of the space
-    /// kept for it, and the size of the picture the crop's frame is in.
+    // fitted video rect in window px and source dimensions
     fn framed(&self) -> Option<(Bounds<Pixels>, (u32, u32))> {
         let size = self.crop_size()?;
         Some((laid_out(self.space.get(), size), size))
     }
 
-    /// What on the crop's frame is at this place on the window.
     fn crop_grip_at(&self, at: Point<Pixels>) -> Option<CropGrip> {
         let (shown, size) = self.framed()?;
         let scale = size.0 as f32 / f32::from(shown.size.width).max(1.);
@@ -1194,7 +1021,6 @@ impl Player {
         crop::grip_at(self.crop?, (x, y), CROP_REACH * scale)
     }
 
-    /// Takes hold of the crop's frame where it is pressed, if it is.
     fn take_crop(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if !self.cropping {
             return;
@@ -1205,7 +1031,6 @@ impl Player {
         }
     }
 
-    /// Moves what of the crop's frame the mouse has hold of to follow it.
     fn drag_crop(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
         let (Some((grip, held, from)), Some((shown, size))) = (self.crop_hold, self.framed())
         else {
@@ -1223,7 +1048,6 @@ impl Player {
         }
     }
 
-    /// The cursor over the picture: what pressing there would take of the crop's frame.
     fn crop_cursor(&self) -> CursorStyle {
         let (grip, held) = match self.crop_hold {
             Some((grip, ..)) => (Some(grip), true),
@@ -1240,13 +1064,11 @@ impl Player {
         }
     }
 
-    /// Zooms the picture a notch in, or out, about the middle of what shows. Not while
-    /// the crop is open: its frame is drawn over the whole picture.
     fn zoom_by_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         if self.cropping || self.video.is_none() {
             return;
         }
-        // A notch at a time, whatever Windows says a notch scrolls.
+        // fixed step per event regardless of windows scroll multiplier
         let towards = match event.delta {
             ScrollDelta::Lines(lines) => lines.y,
             ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
@@ -1267,7 +1089,6 @@ impl Player {
         }
     }
 
-    /// Takes hold of the zoomed picture where it is pressed, to drag it.
     fn take_picture(&mut self, event: &MouseDownEvent) {
         self.panned = false;
         if !self.cropping && !self.zoom.is_whole() {
@@ -1275,8 +1096,6 @@ impl Player {
         }
     }
 
-    /// Moves the zoomed picture with the mouse. Moved more than a little, the press is a
-    /// drag and its click plays nothing.
     fn drag_picture(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
         let (Some((held, from)), Some((shown, _))) = (self.pan_hold, self.framed()) else {
             return;
@@ -1294,9 +1113,7 @@ impl Player {
         cx.notify();
     }
 
-    /// Opens the clip's menu, or closes it. ⚠️ It hangs over the picture, which is a
-    /// window of its own over anything drawn here: while the menu is open the picture has
-    /// a hole the menu's size cut in it (`menu_list`), and is made whole again here.
+    // menu uses video hwnd cutout, cleared on close
     fn show_menu(&mut self, open: bool, cx: &mut Context<Self>) {
         self.menu = open;
         if open {
@@ -1307,8 +1124,7 @@ impl Player {
         cx.notify();
     }
 
-    /// Opens the list of the clip's sounds, or closes it: cut out of the picture the way
-    /// the menu is (`show_menu`), and closing the menu, as the picture has one hole.
+    // sounds list shares single video cutout with menu
     fn show_sounds(&mut self, open: bool, cx: &mut Context<Self>) {
         self.sounds_list = open;
         if open {
@@ -1319,36 +1135,31 @@ impl Player {
         cx.notify();
     }
 
-    /// Does what a line of the clip's menu asks.
     fn asked(&mut self, action: ClipAction, window: &mut Window, cx: &mut Context<Self>) {
         self.show_menu(false, cx);
         match action {
-            // The window asks how, and does it.
-            // Asked again of a clip that is being compressed, its box comes back.
-            // Not while another clip is: they are done one at a time.
+            // compress runs one at a time, reopens modal if already compressing this clip
             ClipAction::Compress if self.compressing_elsewhere => {}
             ClipAction::Compress if !self.busy() || self.compressing => {
-                // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
                     video.pause();
                 }
                 self.playing = false;
-                // The box reads what the clip holds.
+                // stop live mute writes before modal reads file
                 self.stop_writing();
                 cx.emit(Event::Compress(self.clip.clone(), self.muted()));
             }
             ClipAction::Compress => {}
-            // Not while the clip is being written in its own place.
+            // blocked while in-place write running
             ClipAction::SaveAudio | ClipAction::Delete | ClipAction::Restore
                 if self.compressing || self.crop_saving.is_some() => {}
             ClipAction::Restore => self.restore(cx),
             ClipAction::SaveAudio => {
-                // The box lies where the picture is, so the clip stands still under it.
                 if let Some(video) = &self.video {
                     video.pause();
                 }
                 self.playing = false;
-                // The box reads what the clip's tracks hold, and then the tracks.
+                // stop live mute writes before modal reads tracks
                 self.stop_writing();
                 let kept = self.trimmed().then(|| {
                     (
@@ -1375,7 +1186,6 @@ impl Player {
         }
     }
 
-    /// Opens Explorer on the clip's folder with the clip selected.
     fn show_in_folder(&mut self, cx: &mut Context<Self>) {
         let clip = self.clip.path.clone();
         cx.spawn(async move |this, cx| {
@@ -1392,8 +1202,6 @@ impl Player {
         .detach();
     }
 
-    /// Sends the clip to the Recycle Bin and goes back to the clips. If it cannot be
-    /// sent, the clip is opened again and the reason shown.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -1407,11 +1215,8 @@ impl Player {
             let done = cx.background_spawn(async move { recycle(&file) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match done {
-                    // It stays `deleting`, so that leaving writes nothing into a file
-                    // that is gone. Told after the change: leaving is the last thing the
-                    // window hears from here.
+                    // keep deleting true so closing skips mute flush; emit changed before closed
                     Ok(()) => {
-                        // The clip is gone either way.
                         let _ = favourites::set(this.library.root(), &clip, false, cx);
                         cx.emit(Event::Changed(clip));
                         cx.emit(Event::Closed);
@@ -1429,20 +1234,16 @@ impl Player {
         cx.notify();
     }
 
-    /// Has the window put the clip back as it was recorded, from the Recycle Bin, with its
-    /// edit going there. It goes on with the player left.
     fn restore(&mut self, cx: &mut Context<Self>) {
         if self.busy() || !self.edited {
             return;
         }
-        // Saving, so leaving writes nothing of what is muted here into either file.
+        // mark saving so closing skips mute flush
         self.stand_still(true);
         cx.emit(Event::Restore(self.clip.path.clone()));
         cx.notify();
     }
 
-    /// The restore this player asked for has ended: the clip as it was recorded plays from
-    /// the start. It is opened again either way, and a failure says why.
     pub fn restore_ended(
         &mut self,
         done: Result<(), String>,
@@ -1453,7 +1254,7 @@ impl Player {
         match done {
             Ok(()) => {
                 let clip = self.clip.path.clone();
-                // It is muted as it was when it went to the bin.
+                // adopt mute state from restored file
                 let said = echo_core::mp4::about(&clip).muted;
                 self.said = said;
                 self.muted = said;
@@ -1473,7 +1274,6 @@ impl Player {
         cx.notify();
     }
 
-    /// A save or a deletion is under way, and the clip is not to be touched meanwhile.
     fn busy(&self) -> bool {
         self.saving || self.deleting
     }
@@ -1487,7 +1287,6 @@ impl Player {
         self.length > 0. && (self.start > UNMOVED || self.end < self.length - UNMOVED)
     }
 
-    /// Where on the bar a clip saved during this recording is marked, in seconds.
     fn marked(&self) -> Vec<f64> {
         marks(&self.bookmarks, self.length)
     }
@@ -1499,8 +1298,7 @@ impl Player {
         let track = self.track.get();
         let width = f32::from(track.size.width);
         let x = f32::from(event.position.x - track.origin.x);
-        // Over the bar, among the times, a press only ever moves play: that is where the
-        // tab on the line is taken hold of, handle under it or not.
+        // clicks above track in ruler always grab playhead
         let grip = if event.position.y < track.origin.y {
             Grip::Playhead
         } else {
@@ -1513,16 +1311,14 @@ impl Player {
         if self.playing
             && let Some(video) = &self.video
         {
-            // Still while it is held, so the picture is the one under the mouse and no
-            // sound comes between one place and the next.
+            // pause during drag to avoid audio stutter
             video.pause();
             self.playing = false;
-            // Moving play does not stop it; taking hold of a handle does.
+            // only playhead drag resumes playback on release
             self.plays_on = grip == Grip::Playhead;
         }
         self.holding = Some(grip);
-        // A press between the handles moves play there at once; a press on a handle moves
-        // nothing until it is dragged.
+        // playhead jumps immediately, handles wait for drag
         if grip == Grip::Playhead {
             self.drag_to(event.position.x, cx);
         }
@@ -1533,7 +1329,6 @@ impl Player {
         let Some(grip) = self.holding else {
             return;
         };
-        // Full screen, the trim bar is not drawn, and the line held is the bar's.
         let line = if self.full {
             self.seek_line.get()
         } else {
@@ -1554,8 +1349,6 @@ impl Player {
         cx.notify();
     }
 
-    /// Takes hold of the full screen bar's line: play moves there, and with the mouse as
-    /// it is dragged, as the trim bar's line does. Never a handle, which this bar has not.
     fn take_seek_line(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.length <= 0. || self.busy() {
             return;
@@ -1571,12 +1364,8 @@ impl Player {
         self.drag_to(event.position.x, cx);
     }
 
-    /// The mouse moved over the player: whatever it has hold of follows it. Heard on the
-    /// player and on the full screen bar, which keeps the mouse from what lies under it.
     fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        // Windows sends a move with the mouse still when a window's shape changes under
-        // it, as the bar's hole going does: only a move that went somewhere brings the
-        // bar back.
+        // ignore synthetic windows mouse-move when region changes without cursor movement
         if self.full && self.moved.is_none_or(|(at, _)| at != event.position) {
             let hidden = !self.bar_up();
             self.moved = Some((event.position, Instant::now()));
@@ -1585,7 +1374,7 @@ impl Player {
             }
         }
         let pressed = event.pressed_button == Some(MouseButton::Left);
-        // Each not pressed is let go somewhere the window did not see.
+        // release drags if mouse-up happened outside window
         if self.sliding {
             if pressed {
                 self.slide_to(event.position.x, cx);
@@ -1624,8 +1413,6 @@ impl Player {
         }
     }
 
-    /// The left button let go over the player or the full screen bar: whatever it had
-    /// hold of is let go.
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
         self.stop_sliding(cx);
         self.let_go(cx);
@@ -1634,9 +1421,6 @@ impl Player {
         }
     }
 
-    /// Whether the full screen bar shows: while the clip stands still or something of it
-    /// is held, the mouse is over it, there is a problem to read, or for a while after
-    /// the mouse last moved.
     fn bar_up(&self) -> bool {
         bar_shows(
             self.playing,
@@ -1645,10 +1429,9 @@ impl Player {
         )
     }
 
-    /// The window full screen with only the clip in it, or back.
     fn toggle_full_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_fullscreen() {
-            // The bar takes the picture's one hole, and has no crop button to close it.
+            // fullscreen bar needs single video cutout and has no crop control
             if self.menu {
                 self.show_menu(false, cx);
             }
@@ -1662,8 +1445,6 @@ impl Player {
         window.toggle_fullscreen();
     }
 
-    /// Lets go of whatever on the bar the mouse had hold of. A clip that was playing when
-    /// its line was taken plays on from where the line was left.
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.holding.take().is_none() {
             return;
@@ -1677,11 +1458,8 @@ impl Player {
         cx.notify();
     }
 
-    /// Has the window write the part between the handles, cropped if a crop was asked for:
-    /// over the clip itself, or as a new clip. It goes on with the player left.
     fn save(&mut self, over: bool, cx: &mut Context<Self>) {
-        // Not until handles that are to go back where they were have: the clip would be
-        // saved whole.
+        // wait for pending handles before saving
         if self.busy() || self.handles.is_some() {
             return;
         }
@@ -1695,7 +1473,6 @@ impl Player {
         let asked = trim::Asked {
             start: Duration::from_secs_f64(self.start),
             end: Duration::from_secs_f64(self.end),
-            // The cut is muted as the clip is here.
             muted: self.muted(),
             over,
         };
@@ -1704,8 +1481,6 @@ impl Player {
         cx.notify();
     }
 
-    /// The cut this player asked for has ended: what was written plays from here on.
-    /// `asked` is what was asked of it.
     pub fn save_ended(
         &mut self,
         asked: trim::Asked,
@@ -1716,10 +1491,6 @@ impl Player {
         self.saved(asked.over, asked.muted, written, window, cx);
     }
 
-    /// Has the window write the clip cropped, and cut down to the part between the handles
-    /// if they were moved: the picture is encoded again (`crop::save`), which takes a
-    /// while, so how far along it is shows beside the controls, with a button that stops
-    /// it. It goes on with the player left.
     fn save_cropped(&mut self, over: bool, cx: &mut Context<Self>) {
         let Some(area) = self.crop else {
             return;
@@ -1732,7 +1503,6 @@ impl Player {
         });
         self.close_crop(cx);
         self.stand_still(over);
-        // The saved clip is muted as the clip is here.
         let muted = self.muted();
         let asked = crop::Asked {
             area,
@@ -1746,7 +1516,6 @@ impl Player {
         cx.notify();
     }
 
-    /// How far along the crop this player asked for is, from 0 to 1.
     pub fn crop_progress(&mut self, share: f32, cx: &mut Context<Self>) {
         if let Some((done, _)) = &mut self.crop_saving {
             *done = share;
@@ -1754,8 +1523,6 @@ impl Player {
         }
     }
 
-    /// The crop this player asked for has ended: what was written plays from here on, as
-    /// after any save. `asked` is what was asked of it.
     pub fn crop_ended(
         &mut self,
         asked: crop::Asked,
@@ -1767,26 +1534,19 @@ impl Player {
         self.saved(asked.over, asked.muted, written, window, cx);
     }
 
-    /// Stops a crop being saved. The clip is as it was.
     fn stop_saving_crop(&mut self) {
         if let Some((_, stop)) = &self.crop_saving {
             stop.stop();
         }
     }
 
-    /// The window is to compress the clip. Nothing here touches the clip until that has
-    /// ended (`compressing_ended`). It is told once when Compress is pressed, with
-    /// `let_go` false, and again as the work begins on a clip that is to be replaced:
-    /// the clip is then let go of as for a Save, since it cannot be replaced while it is
-    /// held open to play or pictures are being made of it.
+    // called on open (let_go=false) and again when overwrite begins (let_go=true)
     pub fn compressing_began(&mut self, let_go: bool, cx: &mut Context<Self>) {
         self.stand_still(let_go);
         self.compressing = true;
         cx.notify();
     }
 
-    /// Says whether the window is compressing another clip than this one, which is then
-    /// not offered it.
     pub fn compressing_elsewhere(&mut self, is: bool, cx: &mut Context<Self>) {
         if self.compressing_elsewhere != is {
             self.compressing_elsewhere = is;
@@ -1794,10 +1554,6 @@ impl Player {
         }
     }
 
-    /// Compressing has ended. `written` is the compressed clip, which plays from here on
-    /// as a cut does after a save: the clip under its own name, or the new clip in place
-    /// of the one it was made of. With none written the clip is as it was, and the window
-    /// has said why. `let_go` is whether the clip was let go of for it.
     pub fn compressing_ended(
         &mut self,
         let_go: bool,
@@ -1820,9 +1576,6 @@ impl Player {
         }
     }
 
-    /// A save has ended. The cut is what plays from here on: the clip cut down under its
-    /// own name, or the copy in place of the clip it was made of. `muted` is what the cut
-    /// was written with.
     fn saved(
         &mut self,
         over: bool,
@@ -1835,12 +1588,11 @@ impl Player {
         match written {
             Ok(cut) => {
                 cx.emit(Event::Changed(cut.clone()));
-                // The clip a copy was made of is let go of as it is when the player is
-                // left: what was muted in it here is written into its file.
+                // flush pending mutes to original clip before switching to copy
                 if !over && let Some((clip, muted)) = self.leave() {
                     cx.emit(Event::Left(clip, muted));
                 }
-                // The cut's file says what the cut was given.
+                // sync saved mute state with newly written file
                 (self.said, self.unwritten) = (muted, self.muted() != muted);
                 let file = std::fs::metadata(&cut).ok();
                 self.clip = ClipFile {
@@ -1855,7 +1607,7 @@ impl Player {
             }
             Err(e) => {
                 self.problem = Some(format!("The clip was not saved: {e}").into());
-                // The clip was let go of to be written over, and a copy's is still open.
+                // overwrite released file handle, reopen it
                 if over {
                     self.open_as_it_was(window, cx);
                 }
@@ -1901,9 +1653,7 @@ impl Player {
                     .child(icon_by_words(BACK).text_size(px(12.)))
                     .child("Clips"),
             )
-            // ⚠️ The button's label, the game and the file's name are one size of text, so
-            // that all three sit on one line of writing: text of two sizes, each in the
-            // middle of the bar, does not.
+            // keep same font size across header items so baselines align
             .child(
                 div()
                     .flex_none()
@@ -1911,8 +1661,6 @@ impl Player {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(SharedString::from(self.clip.game.clone())),
             )
-            // The name takes the room left over, which puts the menu's button at the
-            // header's right end.
             .child(
                 div()
                     .flex_1()
@@ -1931,9 +1679,6 @@ impl Player {
             .when(self.menu, |header| header.child(self.menu_list(cx)))
     }
 
-    /// How far in the picture is zoomed, after a magnifying glass, always there so the
-    /// zoom is seen to be: `1x` muted, brighter once zoomed in, and dimmed while the crop
-    /// is open, which shows the whole picture.
     fn zoom_level(&self) -> impl IntoElement + use<> {
         let zoomed = !self.zoom.is_whole();
         div()
@@ -1948,13 +1693,11 @@ impl Player {
                 theme::muted()
             })
             .when(self.cropping, |level| level.opacity(0.4))
-            // Drawn high beside the letters, as the font's icons are, so moved down.
+            // nudge glyph down to match text baseline
             .child(icon(ZOOM).text_size(px(13.)).relative().top(px(ZOOM_DROP)))
             .child(format::zoom_level(self.zoom.scale()))
     }
 
-    /// Left of the zoom level while the picture is zoomed in: Reset zoom, which shows
-    /// all of it again. Not while the crop is open, which shows all of it anyway.
     fn zoom_reset(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         (!self.zoom.is_whole() && !self.cropping).then(|| {
             div()
@@ -1977,8 +1720,6 @@ impl Player {
         })
     }
 
-    /// The button that opens the crop and closes it again: filled while it is open, and
-    /// its icon blue while a crop is asked for and the crop is closed.
     fn crop_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let offered = !self.busy() && self.length > 0. && self.crop_size().is_some();
         let asked = self.cropped();
@@ -2013,9 +1754,6 @@ impl Player {
             }))
     }
 
-    /// Beside the crop's button while a crop is asked for or the crop is open: the size
-    /// the picture will be, and while it is open, Reset, which gives back the whole
-    /// picture.
     fn crop_controls(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let crop = self.crop?;
         let asked = self.cropped();
@@ -2053,7 +1791,6 @@ impl Player {
         )
     }
 
-    /// The button that opens the clip's menu: the one a card has.
     fn menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let place = self.menu_button.clone();
         let offered = !self.busy();
@@ -2082,7 +1819,6 @@ impl Player {
             .child(dots_in(theme::text()))
     }
 
-    /// The clip's menu, hung from its button's right end.
     fn menu_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = self.menu_button.get();
         let button_place = self.menu_button.clone();
@@ -2093,7 +1829,7 @@ impl Player {
                 .position(point(button.right(), button.bottom() + px(4.)))
                 .snap_to_window()
                 .child(
-                    // A box the menu's own size, with nothing round it to measure past.
+                    // tight wrapper so cutout canvas matches menu bounds
                     div()
                         .relative()
                         .child(
@@ -2112,7 +1848,7 @@ impl Player {
                             )
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
-                                    // A press on the button closes the menu itself.
+                                    // button click toggles closed itself
                                     if !button_place.get().contains(&event.position) {
                                         this.show_menu(false, cx);
                                     }
@@ -2125,7 +1861,6 @@ impl Player {
         .with_priority(1)
     }
 
-    /// The button that drops up the list of the clip's sounds.
     fn sounds_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let place = self.sounds_button.clone();
         div()
@@ -2160,11 +1895,6 @@ impl Player {
             .child(icon(CHEVRON_UP).text_size(px(10.)))
     }
 
-    /// The clip's sounds, `sounds` of `tracks`, each ticked while it is heard, hung
-    /// upwards from their button's left end. A click ticks or unticks one and leaves the
-    /// list open. When a clip has All audio, Game only sits right below it above a thin
-    /// divider — linked when the clip holds a game-only track, or grayed out when it does
-    /// not.
     fn sounds_list(&self, sounds: u8, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = self.sounds_button.get();
         let button_place = self.sounds_button.clone();
@@ -2220,7 +1950,7 @@ impl Player {
                                 .children(lines)
                                 .on_mouse_down_out(cx.listener(
                                     move |this, event: &MouseDownEvent, _, cx| {
-                                        // A press on the button closes the list itself.
+                                        // button click toggles closed itself
                                         if !button_place.get().contains(&event.position) {
                                             this.show_sounds(false, cx);
                                         }
@@ -2233,8 +1963,6 @@ impl Player {
         .with_priority(1)
     }
 
-    /// One of the clip's sounds in its list: a box ticked while it is heard, its icon and
-    /// its name. When not `available`, it is shown grayed out and takes no click.
     fn sound_line(
         &self,
         source: Source,
@@ -2290,7 +2018,6 @@ impl Player {
             .id("picture")
             .flex_1()
             .min_h_0()
-            // Full screen, it is the whole screen.
             .when(!self.full, |space| space.mx_4().rounded_md())
             .relative()
             .flex()
@@ -2299,8 +2026,6 @@ impl Player {
             .bg(gpui::black())
             .text_sm()
             .text_color(theme::muted())
-            // With the crop open a press moves its frame, and plays nothing; nor does a
-            // press that dragged the zoomed picture.
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.cropping && !this.panned {
                     this.toggle(cx);
@@ -2338,8 +2063,7 @@ impl Player {
                     .left_0()
                     .size_full(),
             )
-            // Until the engine's own picture is on the window, the card's, where that
-            // one will be and as big.
+            // poster aligned to exact video hwnd rect until first frame
             .when_some(self.poster.clone(), |space, poster| {
                 let own = poster.size(0);
                 let shape = self
@@ -2378,9 +2102,7 @@ impl Player {
                 space.child("Saving\u{2026}")
             })
             .when(self.deleting, |space| space.child("Deleting\u{2026}"))
-            // The picture itself is a window of the engine's, laid over this space and
-            // sized to the picture's own shape, and the crop's frame a window over it.
-            // This only says where, and where the frame is.
+            // sync video hwnd and crop overlay bounds to fitted rect
             .child(
                 canvas(
                     move |bounds, window, _| {
@@ -2402,9 +2124,7 @@ impl Player {
             )
     }
 
-    /// The volume: an icon that mutes, and beside it, while the mouse is over either or
-    /// has hold of it, a slider. One box holds both with nothing between them, so the
-    /// mouse stays over it on the way from the icon to the slider.
+    // single container avoids hover gap between icon and slider
     fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let along = self.volume.along();
         let place = self.slider.clone();
@@ -2414,8 +2134,7 @@ impl Player {
             .flex()
             .flex_none()
             .items_center()
-            // ⚠️ Hover is heard here and not on the icon: a box with a click of its own
-            // counts as not hovered while it is pressed.
+            // hover tracked on wrapper, clickable elements drop hover while pressed
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.over_volume = *over;
                 cx.notify();
@@ -2531,11 +2250,9 @@ impl Player {
                     ),
             )
             .child(div().flex_none().text_sm().child(times))
-            // Last on the left, so that the slider coming and going moves nothing but the
-            // room left over.
+            // last before spacer so expanding slider shifts nothing
             .child(self.volume_control(cx))
             .child(div().flex_1())
-            // A crop being saved: how far along, and a button that stops it.
             .when_some(self.crop_saving.as_ref(), |row, (done, _)| {
                 row.child(
                     div()
@@ -2550,7 +2267,6 @@ impl Player {
                     },
                 )))
             })
-            // On the right, a line between it and the saves.
             .when_some(self.apart.as_deref().map(tracks::sounds), |row, sounds| {
                 row.child(self.sounds_button(cx))
                     .when(self.sounds_list, |row| {
@@ -2574,9 +2290,7 @@ impl Player {
             })
     }
 
-    /// Full screen, over the foot of the picture: play, the time, a line to move play
-    /// along, and the way back to the window. The picture is a window of its own, so the
-    /// bar is cut out of it (`Video::cut`) and covers what it lies over.
+    // fullscreen bottom bar, cuts region out of video hwnd
     fn full_screen_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let video = self.video.clone();
         let place = self.seek_line.clone();
@@ -2604,9 +2318,7 @@ impl Player {
                 this.over_bar = *over;
                 cx.notify();
             }))
-            // ⚠️ The bar keeps the mouse from the picture under it, so a click on it plays
-            // nothing twice, and from the player round both: it hears the moves and the
-            // let go the player would.
+            // occlude blocks parent handlers too, so forward move and up events
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.mouse_moved(event, cx);
             }))
@@ -2686,7 +2398,6 @@ impl Player {
                                     .bg(theme::accent()),
                             ),
                     )
-                    // A knob where play is, while the line can be taken.
                     .when(held || self.over_bar, |line| {
                         line.child(
                             div()
@@ -2701,8 +2412,7 @@ impl Player {
                         )
                     }),
             )
-            // A problem has nowhere else to show: anything drawn outside the bar is under
-            // the picture. A click on it puts it away.
+            // inline error since video hwnd covers toasts in fullscreen
             .when_some(self.problem.clone(), |bar, problem| {
                 bar.child(
                     div()
@@ -2723,8 +2433,6 @@ impl Player {
             .child(full_screen_button(true, cx))
     }
 
-    /// The pictures of the clip that lie along the trim bar, side by side at the clip's
-    /// own shape, each showing where in the clip its place starts.
     fn pictures(&self) -> impl IntoElement {
         let track = self.track.get().size;
         let shape = self
@@ -2766,9 +2474,6 @@ impl Player {
             }))
     }
 
-    /// The times along the top of the trim bar, and under them the bar: pictures of the
-    /// clip along it, the part kept framed between its two handles, the rest dimmed, and
-    /// over both a line with a tab on top where play is.
     fn trim_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let length = self.length.max(f64::MIN_POSITIVE);
         let along = |seconds: f64| relative((seconds / length).clamp(0., 1.) as f32);
@@ -2823,12 +2528,9 @@ impl Player {
                                         .size_full(),
                                 )
                                 .child(self.pictures())
-                                // What is cut off at either end.
                                 .child(dimmed().left_0().w(from))
                                 .child(dimmed().left(to).right_0())
-                                // Where a clip was saved while this was recorded: a line
-                                // down the bar with a dot on its top edge. Over the
-                                // dimming, so one outside the part kept is still seen.
+                                // bookmarks drawn above dimming so markers outside trim stay visible
                                 .children(self.marked().into_iter().flat_map(|seconds| {
                                     [
                                         div()
@@ -2848,7 +2550,6 @@ impl Player {
                                             .bg(theme::bookmark()),
                                     ]
                                 }))
-                                // The part kept.
                                 .child(
                                     div()
                                         .absolute()
@@ -2859,7 +2560,6 @@ impl Player {
                                         .border_b_2()
                                         .border_color(theme::accent()),
                                 )
-                                // Its two handles, outside it at either end.
                                 .child(
                                     div()
                                         .absolute()
@@ -2883,8 +2583,6 @@ impl Player {
                                 ),
                         ),
                 )
-                // Where play is: a line down through the times and the bar, as wide a
-                // run as the bar's track, with a tab on top to take hold of.
                 .child(
                     div()
                         .absolute()
@@ -2918,10 +2616,7 @@ impl Player {
     }
 }
 
-/// Writes into a clip's file which of its sounds are muted, once nothing holds the clip
-/// open: it is tried again for half a second while something does. Where the clip has a
-/// track of just the sounds left, other players play that one from here on; a clip that
-/// has to be given one is left to the gallery (`mutes::settle`), as that takes longer.
+// writes mute metadata and promotes matching track, retrying while file unlocks
 pub fn write_muted(clip: &Path, muted: Muted) {
     let _work = work::begin();
     for attempt in 1..=WRITE_TRIES {
@@ -2943,21 +2638,17 @@ pub fn write_muted(clip: &Path, muted: Muted) {
     }
 }
 
-/// Sends a clip that was open in the player to the Recycle Bin, once whatever was
-/// reading it has let go, which is waited for up to a second. ⚠️ Windows is asked once
-/// only: where it asks the user itself before deleting (a clip too big for the bin), a
-/// "no" is an error like any other, and trying again would put the question again.
+// waits for unlock then recycles once; retrying would re-prompt oversized-file dialog
 fn recycle(clip: &Path) -> std::io::Result<()> {
     free(clip, FREE_TRIES, FREE_WAIT);
     files::recycle(clip)
 }
 
-/// Waits until nothing holds `file` open, looking `tries` times, `wait` apart. Whether
-/// it came free: not if it is still held at the last look, or cannot be opened at all.
+// polls exclusive open until file is no longer held
 fn free(file: &Path, tries: u32, wait: Duration) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     for attempt in 1..=tries {
-        // Opened sharing nothing, which Windows refuses while any other has it open.
+        // share_mode(0) fails while any handle is open
         match std::fs::File::options().read(true).share_mode(0).open(file) {
             Ok(_) => return true,
             Err(e) if e.raw_os_error() != Some(SHARING_VIOLATION) => return false,
@@ -2968,12 +2659,10 @@ fn free(file: &Path, tries: u32, wait: Duration) -> bool {
     false
 }
 
-/// Whether the window was opened to be looked at (`ECHO_SHOW`), not to be used.
 fn looked_at() -> bool {
     std::env::var_os("ECHO_SHOW").is_some()
 }
 
-/// The viewer's own window, as Windows knows it.
 pub fn own_window(window: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut c_void)),
@@ -2981,14 +2670,11 @@ pub fn own_window(window: &Window) -> Option<HWND> {
     }
 }
 
-/// How round a list box's corners are (`rounded_md`), and a box's (`rounded_lg`): a hole
-/// cut for one is as round, so the clip shows round its corners.
+// cutout corner radii matching rounded_md and rounded_lg
 const LIST_CORNER: f32 = 6.;
 const BOX_CORNER: f32 = 8.;
 
-/// Laid over a list that hangs over the picture, the size of the list. The picture is a
-/// window over this one, so the list shows only through a hole cut in it: where the list
-/// has come to lie.
+// cuts video hwnd region so popup list shows through
 fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
     canvas(
         move |bounds, window, _| {
@@ -3004,12 +2690,7 @@ fn hole(video: Option<Rc<Video>>) -> impl IntoElement {
     .size_full()
 }
 
-/// Laid over a box that stands over the player (Compress, Save audio), the box's size
-/// with its border: the picture has a hole cut where the box lies, so the clip still
-/// shows around it. A child laid out on its own goes inside its parent's border, so this
-/// reaches out over the box's (`border_1`). The picture is looked up as the box is drawn,
-/// as the clip is opened again under the box once a compressed one replaces it. `None`
-/// over the gallery or the settings.
+// cuts video hwnd region for modal, inset -1px to cover border, re-reads video on render
 pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
     canvas(
         move |bounds, window, cx| {
@@ -3029,9 +2710,7 @@ pub fn box_hole(player: Option<WeakEntity<Player>>) -> impl IntoElement {
     .bottom(px(-1.))
 }
 
-/// A box drawn in the window with corners `corner` round as left, top, right and bottom
-/// in the screen's own pixels, taking in every pixel the box touches, and its corners in
-/// them.
+// converts bounds and corner radius to outward-rounded physical pixels
 fn in_pixels(space: Bounds<Pixels>, corner: f32, scale: f32) -> crate::video::Hole {
     (
         (
@@ -3044,15 +2723,11 @@ fn in_pixels(space: Bounds<Pixels>, corner: f32, scale: f32) -> crate::video::Ho
     )
 }
 
-/// The length the time reads, in seconds: the engine's once it has read the clip
-/// (`length`), and until then what the clip's file says (`said`), so that a clip just
-/// opened does not read as no time long.
 fn shown_length(length: f64, said: f64) -> f64 {
     if length > 0. { length } else { said }
 }
 
-/// The largest box of the picture's shape inside `space`, in the middle of it, as left,
-/// top, width and height in the screen's own pixels.
+// aspect-fitted rect in physical pixels (left, top, width, height)
 fn fitted(space: Bounds<Pixels>, picture: (u32, u32), scale: f32) -> (i32, i32, i32, i32) {
     let (left, top) = (
         f32::from(space.origin.x) * scale,
@@ -3076,8 +2751,7 @@ fn fitted(space: Bounds<Pixels>, picture: (u32, u32), scale: f32) -> (i32, i32, 
     )
 }
 
-/// The largest box of the picture's shape inside `space`, in the middle of it, in the
-/// window's own pixels: where the picture shows, and the crop's frame is drawn over it.
+// aspect-fitted rect in logical window pixels
 fn laid_out(space: Bounds<Pixels>, picture: (u32, u32)) -> Bounds<Pixels> {
     let (wide, high) = (f32::from(space.size.width), f32::from(space.size.height));
     let shape = picture.0 as f32 / picture.1.max(1) as f32;
@@ -3095,14 +2769,12 @@ fn laid_out(space: Bounds<Pixels>, picture: (u32, u32)) -> Bounds<Pixels> {
     )
 }
 
-/// What a press at `x` along the track takes hold of, with the handles' inner edges at
-/// `start` and `end`. Each handle lies outside the part kept; a press anywhere else moves
-/// play.
+// hit-tests handles lying outside start..end, else playhead
 fn grip_at(x: f32, start: f32, end: f32) -> Grip {
     let on_start = x >= start - GRIP - REACH && x <= start + REACH;
     let on_end = x >= end - REACH && x <= end + GRIP + REACH;
     match (on_start, on_end) {
-        // With the handles together, the nearer one.
+        // pick nearer handle when hit areas overlap
         (true, true) if (x - start).abs() <= (x - end).abs() => Grip::Start,
         (true, true) | (false, true) => Grip::End,
         (true, false) => Grip::Start,
@@ -3110,23 +2782,17 @@ fn grip_at(x: f32, start: f32, end: f32) -> Grip {
     }
 }
 
-/// Where play goes back to before it starts, with the line at `at`: the start handle,
-/// when the line rests on the end handle (where play stopped, so the part kept plays
-/// again) or at the clip's end. From anywhere else, on the part kept or not, play starts
-/// where the line is.
+// restarts from start handle if resting at end handle or eof
 fn starts_again_at(at: f64, start: f64, end: f64, length: f64) -> Option<f64> {
     ((at - end).abs() < UNMOVED || at >= length - UNMOVED).then_some(start)
 }
 
-/// Whether play has run into the end handle since it was last looked at: it was before
-/// the handle and is now on or past it. Play that was past it already goes on.
+// true only on crossing end handle, not when already past
 fn runs_into(before: f64, now: f64, end: f64) -> bool {
     before < end && now >= end
 }
 
-/// Where along the bar the part kept starts and ends, each from 0 to 1. A clip whose
-/// length is not known yet is shown whole: its pictures come before the engine has
-/// loaded it, and must not come in dimmed.
+// normalized 0..1 trim span, full bar while duration unknown so filmstrip is undimmed
 fn kept(start: f64, end: f64, length: f64) -> (f32, f32) {
     if length <= 0. {
         return (0., 1.);
@@ -3135,8 +2801,6 @@ fn kept(start: f64, end: f64, length: f64) -> (f32, f32) {
     (along(start), along(end))
 }
 
-/// The bookmarks to draw on a bar for a recording of `length` seconds. None until the
-/// length is known, when there is nowhere to put them, and none past its end.
 fn marks(bookmarks: &[f64], length: f64) -> Vec<f64> {
     bookmarks
         .iter()
@@ -3145,8 +2809,7 @@ fn marks(bookmarks: &[f64], length: f64) -> Vec<f64> {
         .collect()
 }
 
-/// The times marked along a bar for a clip of `length` seconds: at most ten or so, at a
-/// round number of seconds apart, none so near the end that its label would run off.
+// ruler tick intervals up to ~10 ticks, omitting near-end overflow
 fn ticks(length: f64) -> Vec<f64> {
     const STEPS: [f64; 10] = [1., 2., 5., 10., 15., 30., 60., 120., 300., 600.];
     if length <= 0. {
@@ -3162,21 +2825,14 @@ fn ticks(length: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Whether the full screen bar shows: always while the clip stands still or `kept` up
-/// (something of it held, the mouse over it, a problem on it), and while it plays for
-/// `BAR_STAYS` after the mouse last moved.
 fn bar_shows(playing: bool, kept: bool, since_moved: Option<Duration>) -> bool {
     !playing || kept || since_moved.is_some_and(|since| since < BAR_STAYS)
 }
 
-/// How far along `line` the mouse at `x` is, from 0 at its left end to 1 at its right,
-/// and no further either way.
 fn along_line(x: Pixels, line: Bounds<Pixels>) -> f32 {
     (f32::from(x - line.origin.x) / f32::from(line.size.width).max(1.)).clamp(0., 1.)
 }
 
-/// Left of the menu's button, and at the right end of the full screen bar: the window full
-/// screen with only the clip in it, and back. Leaving the clip leaves it (`Viewer::show`).
 fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement {
     div()
         .id("full-screen-button")
@@ -3192,20 +2848,12 @@ fn full_screen_button(full: bool, cx: &mut Context<Player>) -> impl IntoElement 
         .child(corners(full))
 }
 
-/// Windows' crop icon drawn in the full screen button's lines, which sits beside it: the
-/// font's, made big enough to match, has thicker lines than the icons round it. Two
-/// angles, each running on past the square they make, in `colour`.
-///
-/// ⚠️ Each angle is one box with two of its borders drawn, as the corners are. Two boxes
-/// would each be put on whole pixels apart from the other, and at 1.5 px one can run a
-/// pixel past the corner they meet at.
+// two bordered boxes, a font glyph mismatches stroke weight and overshoots corners
 fn crop_icon(colour: gpui::Rgba) -> impl IntoElement {
     let (side, arm, thick) = CROP_ICON;
     crop_icon_sized(side, arm, thick, colour)
 }
 
-/// Crop icon drawn as two angled borders of equal thickness, `side` square, with each line
-/// running `arm` past the square in `colour`.
 pub fn crop_icon_sized(side: f32, arm: f32, thick: f32, colour: gpui::Rgba) -> gpui::Div {
     let angle = |left: f32, top: f32| {
         div()
@@ -3219,18 +2867,14 @@ pub fn crop_icon_sized(side: f32, arm: f32, thick: f32, colour: gpui::Rgba) -> g
         .relative()
         .flex_none()
         .size(px(side))
-        // Down the left from above the square, then along its foot and on past it.
         .child(angle(arm, 0.).border_l(px(thick)).border_b(px(thick)))
-        // Along the top from left of the square, then down its right and on below it.
         .child(angle(0., arm).border_t(px(thick)).border_r(px(thick)))
 }
 
-/// Four corners of a square, drawn: Windows' icon font has none without a box round them.
-/// Turned in, for full screen, they are the way back to a window.
+// custom fullscreen icon, font lacks borderless corners
 fn corners(turned_in: bool) -> impl IntoElement {
     let (side, arm, thick) = CORNERS;
     let corner = |top: bool, left: bool| {
-        // Turned in, each corner's arms run along the far sides of its own little square.
         let (top_arm, left_arm) = (top != turned_in, left != turned_in);
         div()
             .absolute()
@@ -3258,25 +2902,23 @@ impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow();
         if self.playing {
-            // Drawn again every frame while it plays, so the line moves with it, and the
-            // full screen bar goes once the mouse has been still long enough.
+            // tick every frame for playhead and fullscreen bar hide timer
             window.request_animation_frame();
         }
-        // GPUI goes full screen and back on a task of its own, and three things ask it
-        // to: the change is seen here.
+        // gpui toggles fullscreen asynchronously, sync state here
         let full = window.is_fullscreen();
         if full != self.full {
             self.full = full;
             self.over_bar = false;
-            // Going full screen shows the bar a while, as a move of the mouse does.
+            // briefly show bar on entering fullscreen
             self.moved = full.then(|| (window.mouse_position(), Instant::now()));
             if let Some(video) = self.video.as_ref().filter(|_| !self.under_box) {
                 video.cut(None);
             }
         }
-        // The bar takes the picture's one hole only while no box has it.
+        // modal owns video cutout when open
         let bar = full && !self.under_box && self.bar_up();
-        // A bar taken away under the mouse never hears it leave.
+        // clear hover since hidden bar misses mouse-leave
         if !bar {
             self.over_bar = false;
         }
@@ -3296,12 +2938,9 @@ impl Render for Player {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "space" => this.toggle(cx),
-                    // Escape closes a list that is open, and leaves the clip if none is.
                     "escape" if this.menu => this.show_menu(false, cx),
                     "escape" if this.sounds_list => this.show_sounds(false, cx),
-                    // Then the crop, keeping what was asked for.
                     "escape" if this.cropping => this.close_crop(cx),
-                    // Then full screen.
                     "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
                     "escape" => cx.emit(Event::Closed),
                     _ => {}
@@ -3314,15 +2953,13 @@ impl Render for Player {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.mouse_up(cx)),
             )
-            // Full screen, only the picture, and the bar over its foot.
             .when(!full, |player| player.child(self.header(cx)))
             .child(self.picture(cx))
             .when(!full, |player| {
                 player.child(self.controls(cx)).child(self.trim_bar(cx))
             })
             .when(bar, |player| player.child(self.full_screen_bar(cx)))
-            // Over the trim bar, clear of the picture, which is a window over this one.
-            // Full screen, the bar says it.
+            // toast sits over trim bar, fullscreen shows errors in bar instead
             .when_some(self.problem.clone().filter(|_| !full), |player, problem| {
                 player.child(toast(
                     problem,
@@ -3343,35 +2980,27 @@ mod tests {
     #[test]
     fn a_clip_opened_again_as_it_was_has_its_handles_where_they_were() {
         assert_eq!(handles_in(Some((2., 8.)), 10.), (2., 8.));
-        // The engine's length may fall a little short of where the last one was.
         assert_eq!(handles_in(Some((2., 10.01)), 10.), (2., 10.));
         assert_eq!(handles_in(None, 10.), (0., 10.));
-        // Not in a clip they do not fit.
         assert_eq!(handles_in(Some((2., 8.)), 5.), (0., 5.));
     }
 
     #[test]
     fn the_picture_fits_inside_its_space_and_keeps_its_shape() {
         let space = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
-        // Wider than the space: full width, bars above and below.
         assert_eq!(fitted(space, (1600, 900), 1.), (10, 95, 800, 450));
-        // Taller than the space: full height, bars at the sides.
         assert_eq!(fitted(space, (600, 900), 1.), (210, 20, 400, 600));
-        // On a display scaled to 150% every number is in its pixels.
         assert_eq!(fitted(space, (1600, 900), 1.5), (15, 143, 1200, 675));
     }
 
     #[test]
     fn the_full_screen_bar_goes_only_while_the_clip_plays_and_the_mouse_is_still() {
         let moved = |ms| Some(Duration::from_millis(ms));
-        // Standing still, it always shows.
         assert!(bar_shows(false, false, None));
         assert!(bar_shows(false, false, moved(60_000)));
-        // Playing, for a while after the mouse moved.
         assert!(bar_shows(true, false, moved(100)));
         assert!(!bar_shows(true, false, moved(2_500)));
         assert!(!bar_shows(true, false, None));
-        // Held, hovered or saying a problem, it stays.
         assert!(bar_shows(true, true, moved(60_000)));
     }
 
@@ -3381,7 +3010,6 @@ mod tests {
         assert_eq!(along_line(px(100.), line), 0.);
         assert_eq!(along_line(px(300.), line), 0.5);
         assert_eq!(along_line(px(500.), line), 1.);
-        // Dragged past either end, no further.
         assert_eq!(along_line(px(40.), line), 0.);
         assert_eq!(along_line(px(900.), line), 1.);
     }
@@ -3390,22 +3018,18 @@ mod tests {
     fn a_box_in_the_screens_pixels_takes_in_every_pixel_it_touches() {
         let space = Bounds::new(point(px(10.), px(20.)), size(px(210.), px(106.)));
         assert_eq!(in_pixels(space, 8., 1.), ((10, 20, 220, 126), 8));
-        // At 125% its edges fall inside pixels: 12.5 to 275, 25 to 157.5. Its corners
-        // are rounded to whole ones.
+        // 125% scale: 12.5..275 and 25..157.5 round outward
         assert_eq!(in_pixels(space, 6., 1.25), ((12, 25, 275, 158), 8));
     }
 
     #[test]
     fn a_press_takes_the_handle_it_is_on_or_moves_play() {
-        // Handles' inner edges at 100 and 300: the start handle lies left of 100, the end
-        // handle right of 300.
         assert_eq!(grip_at(95., 100., 300.), Grip::Start);
         assert_eq!(grip_at(87., 100., 300.), Grip::Start);
         assert_eq!(grip_at(305., 100., 300.), Grip::End);
         assert_eq!(grip_at(200., 100., 300.), Grip::Playhead);
         assert_eq!(grip_at(40., 100., 300.), Grip::Playhead);
         assert_eq!(grip_at(360., 100., 300.), Grip::Playhead);
-        // Close together, the nearer handle is the one taken.
         assert_eq!(grip_at(101., 100., 104.), Grip::Start);
         assert_eq!(grip_at(103.5, 100., 104.), Grip::End);
     }
@@ -3420,31 +3044,23 @@ mod tests {
 
     #[test]
     fn the_time_reads_the_files_length_until_the_engine_has_its_own() {
-        // Just opened: the engine has read nothing, and the file says thirty seconds.
         assert_eq!(shown_length(0., 30.), 30.);
-        // The engine's, once it has read the clip, whatever the file said.
         assert_eq!(shown_length(29.97, 30.), 29.97);
-        // A file that does not say reads as nothing until then.
         assert_eq!(shown_length(0., 0.), 0.);
     }
 
     #[test]
     fn muting_picks_the_track_that_holds_what_is_left() {
         use tracks::{DISCORD, GAME, MIC, PC};
-        // A clip of PC sound and the microphone, as clips were before Discord.
         let three = tracks::layout(PC | MIC);
         assert_eq!(heard(&three, 0), Heard::Tracks(vec![0]));
         assert_eq!(heard(&three, MIC), Heard::Tracks(vec![1]));
         assert_eq!(heard(&three, PC), Heard::Tracks(vec![2]));
         assert_eq!(heard(&three, PC | MIC), Heard::Nothing);
-        // With Discord: muting it plays PC sound and the microphone together, each its
-        // own track.
         let four = tracks::layout(PC | MIC | DISCORD);
         assert_eq!(heard(&four, 0), Heard::Tracks(vec![0]));
         assert_eq!(heard(&four, DISCORD), Heard::Tracks(vec![1, 2]));
         assert_eq!(heard(&four, PC | MIC | DISCORD), Heard::Nothing);
-        // With both all audio and game only: switching to game only plays the isolated
-        // game track alongside mic and Discord.
         let five = tracks::layout(PC | GAME | MIC | DISCORD);
         assert_eq!(heard(&five, 0), Heard::Tracks(vec![0]));
         assert_eq!(heard(&five, GAME), Heard::Tracks(vec![2, 3, 4]));
@@ -3458,23 +3074,17 @@ mod tests {
         use tracks::{DISCORD, GAME, MIC, PC};
         let both = PC | GAME | MIC | DISCORD;
         let default = Muted::default();
-        // Clicking Game only switches from All audio to Game only without muting desktop.
         let game_only = switched(default, both, Source::Game);
         assert_eq!((game_only.game, game_only.game_only), (false, true));
         assert_eq!(tracks::wanted(both, game_only.byte()), GAME | MIC | DISCORD);
-        // Clicking Game only again unticks both.
         let neither = switched(game_only, both, Source::Game);
         assert_eq!((neither.game, neither.game_only), (true, false));
         assert_eq!(tracks::wanted(both, neither.byte()), MIC | DISCORD);
-        // Clicking All audio from either Game only or muted brings All audio back.
         let back = switched(game_only, both, Source::All);
         assert_eq!(back, default);
         assert_eq!(switched(neither, both, Source::All), default);
-        // Clicking All audio while it is on mutes desktop.
         assert_eq!(switched(default, both, Source::All), neither);
-        // Clicking Game only while muted enables Game only.
         assert_eq!(switched(neither, both, Source::Game), game_only);
-        // On a clip with only Game only (recorded in Game Only mode), clicking toggles mute.
         let only_game = GAME | MIC;
         let muted = switched(default, only_game, Source::Game);
         assert_eq!((muted.game, muted.game_only), (true, false));
@@ -3483,17 +3093,16 @@ mod tests {
 
     #[test]
     fn a_file_is_free_once_nothing_holds_it_open() {
-        // Named for this run: two runs at once would hold each other's file.
+        // per-pid name avoids parallel test contention
         let file = std::env::temp_dir().join(format!("echo-free-test-{}.txt", std::process::id()));
         std::fs::write(&file, "a test file from Echo, safe to delete").unwrap();
         let wait = Duration::from_millis(5);
         let held = std::fs::File::open(&file).unwrap();
         assert!(!free(&file, 3, wait));
         drop(held);
-        // Given a second: a virus scanner may be reading a file this new.
+        // generous timeout in case av scans fresh file
         assert!(free(&file, 200, wait));
         std::fs::remove_file(&file).unwrap();
-        // One that is not there is not waited for.
         assert!(!free(&file, 1000, Duration::from_secs(1)));
     }
 
@@ -3501,12 +3110,11 @@ mod tests {
     fn a_clip_holds_its_sounds_apart_with_more_than_one_track() {
         use tracks::{DISCORD, GAME, MIC, PC};
         let (picture, sound) = ((false, true), (true, false));
-        // From before files said what their tracks hold: three are PC and the microphone.
+        // legacy 3-track layout without metadata
         assert_eq!(
             held_apart(&[picture, sound, sound, sound], None),
             Some(tracks::layout(PC | MIC))
         );
-        // As the file says.
         let four = tracks::layout(PC | MIC | DISCORD);
         assert_eq!(
             held_apart(&[&[picture][..], &[sound; 4]].concat(), Some(four.clone())),
@@ -3517,13 +3125,11 @@ mod tests {
             held_apart(&[&[picture][..], &[sound; 5]].concat(), Some(five.clone())),
             Some(five)
         );
-        // Two tracks when only all audio and game only were recorded.
         let two = tracks::layout(PC | GAME);
         assert_eq!(
             held_apart(&[picture, sound, sound], Some(two.clone())),
             Some(two)
         );
-        // One sound alone, none, or a mark that does not fit the file.
         assert_eq!(held_apart(&[picture, sound], Some(vec![PC])), None);
         assert_eq!(held_apart(&[picture], None), None);
         assert_eq!(held_apart(&[picture, sound, sound], None), None);
@@ -3540,19 +3146,13 @@ mod tests {
 
     #[test]
     fn play_starts_where_the_line_is_and_stops_at_the_end_handle_it_runs_into() {
-        // Handles at 5 s and 20 s of a 30 s clip. Play starts where the line is: on the
-        // part kept, before it, past it.
         assert_eq!(starts_again_at(12., 5., 20., 30.), None);
         assert_eq!(starts_again_at(2., 5., 20., 30.), None);
         assert_eq!(starts_again_at(26., 5., 20., 30.), None);
-        // On the end handle, where play stopped, the part kept plays again; so it does
-        // from the clip's end, where there is nothing left to play.
         assert_eq!(starts_again_at(20., 5., 20., 30.), Some(5.));
         assert_eq!(starts_again_at(30., 5., 20., 30.), Some(5.));
         assert_eq!(starts_again_at(30., 0., 30., 30.), Some(0.));
 
-        // Play stops at the end handle when it comes to it, from before the start
-        // handle too, and not when it was past it already.
         assert!(runs_into(19.99, 20.01, 20.));
         assert!(!runs_into(12., 12.02, 20.));
         assert!(!runs_into(2., 2.02, 20.));

@@ -1,6 +1,3 @@
-//! The settings screen. Every change is written to the settings file as it is made, and a
-//! running recorder is told to read the file again.
-
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -24,27 +21,25 @@ use crate::widgets::{
 };
 use crate::{format, link, system, theme};
 
-/// Seconds. Over 30 s, the older part of the buffer is kept on the capture folder's drive.
+// seconds, older buffer spills to disk past 30s
 const CLIP_LENGTHS: [u32; 9] = [15, 30, 60, 120, 300, 600, 900, 1200, 1800];
 const BUFFERS: [Buffer; 2] = [Buffer::Memory, Buffer::Disk];
-/// Lines in the picture, offered before Source. Choosing one sets the bitrate that goes
-/// with it (`Capture::set_quality`).
+// vertical heights before source, picking one sets default bitrate
 const RESOLUTIONS: [u32; 3] = [720, 1080, 1440];
-/// Frame rates offered.
 const FRAME_RATES: [u32; 5] = [24, 30, 60, 120, 144];
 const CODECS: [Codec; 2] = [Codec::H264, Codec::H265];
 const PC_AUDIO: [PcAudio; 3] = [PcAudio::All, PcAudio::Game, PcAudio::Off];
 const CLIP_TARGETS: [ClipTarget; 3] = [ClipTarget::Game, ClipTarget::Hybrid, ClipTarget::Desktop];
-/// Gigabytes the storage limit offers, after No limit and before Custom.
+// gigabytes
 const STORAGE_LIMITS: [u32; 6] = [50, 100, 250, 500, 1000, 2000];
-/// The most digits a custom limit is typed with: up to 999,999 GB.
+// max digits for custom gb limit
 const LIMIT_DIGITS: usize = 6;
-/// How long after a first look finds no H.265 the second is taken, which H.264 is saved on.
+// recheck delay before persisting h264 fallback
 const CODEC_WAIT: Duration = Duration::from_secs(30);
-/// Megabits per second: the slider's ends and the steps between them.
+// mbps
 const BITRATE_LEAST: u32 = 10;
 const BITRATE_MOST: u32 = 100;
-/// Fine enough that the slider can be put back on 25, which 1080p sets.
+// divides 25 mbps default for 1080p
 const BITRATE_STEP: u32 = 5;
 const MIC_LEVEL_MOST: u32 = 100;
 const SOUND_VOLUME_MOST: u32 = 100;
@@ -52,21 +47,17 @@ const SLIDER_WIDTH: f32 = 220.;
 const SLIDER_KNOB: f32 = 14.;
 const PAGE_WIDTH: f32 = 820.;
 const SIDEBAR_WIDTH: f32 = 150.;
-/// How many boxes the page holds before its first section: the one for what is wrong.
+// scroll children before first section (warnings container)
 const BOXES_BEFORE: usize = 1;
-/// The air over the page's first card at its top, where the scrollbar starts: the box
-/// for what is wrong's `pt_2`, then the `pt_4` over a warning or a section (`placed`).
+// top padding before first card (pt_2 + pt_4), scrollbar origin
 const TOP_AIR: f32 = 24.;
-/// A list that drops down: how wide its button is, how wide the list may grow past the
-/// button for a long line (a sound device's name), and how tall it gets before it
-/// scrolls. The list is as wide as its button unless a line needs more.
+// dropdown button width, max popup width, max scroll height
 const LIST_BUTTON_WIDTH: f32 = 240.;
 const LIST_WIDTH_MOST: f32 = 420.;
 const LIST_HEIGHT: f32 = 320.;
-/// Windows' icon for a list that drops down.
+// segoe chevron down glyph
 const CHEVRON_DOWN: &str = "\u{e70d}";
 
-/// The settings that are set by dragging.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slider {
     Bitrate,
@@ -74,7 +65,6 @@ enum Slider {
     Sounds,
 }
 
-/// The hotkeys that are set by pressing the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
     Clip,
@@ -96,7 +86,6 @@ impl Key {
         }
     }
 
-    /// What the other key is called, in a sentence.
     fn named(self) -> &'static str {
         match self {
             Self::Clip => "clip hotkey",
@@ -105,7 +94,6 @@ impl Key {
     }
 }
 
-/// The settings that are picked from a list that drops down.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum List {
     Length,
@@ -114,39 +102,28 @@ enum List {
     Monitor,
     Output,
     Input,
-    /// Not a setting picked but the games that can be added to those excluded.
     Exclude,
-    /// The storage limit, whose last line has a size typed instead.
     Limit,
 }
 
-/// How much of the clip folder's drive the clips take, as last read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Usage {
-    /// Bytes every clip and recording takes together.
+    // total bytes of clips and recordings
     clips: u64,
-    /// The drive, where Windows could say.
     drive: Option<Drive>,
 }
 
-/// A key pressed in the box a custom limit is typed in.
 #[derive(Debug, PartialEq, Eq)]
 enum Typed {
-    /// What the box now holds.
     Text(String),
-    /// Enter: the limit is what the box holds.
     Done,
-    /// Escape: the box goes and nothing changes.
     Cancel,
-    /// A key that types nothing here.
     Ignored,
 }
 
-/// One line of such a list: how it reads, whether it is the one picked, and what picking
-/// it does to the settings.
+// dropdown item: label, selected, config mutator
 type Line = (SharedString, bool, Rc<dyn Fn(&mut Config)>);
 
-/// The titled blocks the page is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Capture,
@@ -160,8 +137,7 @@ enum Section {
     System,
 }
 
-/// The sections in the order they are down the page, which is the sidebar's. ⚠️ The same
-/// order as `Section`'s: a section is gone to by its number (`go_to`).
+// must match section enum discriminant order for scroll indexing
 const SECTIONS: [Section; 9] = [
     Section::Capture,
     Section::Clips,
@@ -192,69 +168,50 @@ impl Section {
 
 pub struct Settings {
     path: PathBuf,
-    /// The settings as the file has them.
+    // config on disk
     saved: Config,
-    /// Why the file could not be read. Nothing is saved over a file like that.
+    // parse error, blocks saving over file
     unreadable: Option<SharedString>,
-    /// The settings as the screen has them. The same as `saved` but while a slider is
-    /// being dragged, or when the file could not be written.
+    // ui config, diverges from saved while sliding or on save failure
     draft: Config,
-    /// The hotkey that is waiting for the key it becomes.
+    // hotkey awaiting capture
     capturing: Option<Key>,
-    /// The key that has gone down for it and not yet come up, as a key that is pressed,
-    /// and the wait that makes it one that is held (`hotkey::HOLD`). Dropped, the wait
-    /// is over.
+    // key currently held down and hold-threshold timer task
     pressing: Option<(Hotkey, Task<()>)>,
-    /// What hears that key: one for each hotkey, in `Key`'s order.
+    // focus handles in key enum order
     keys: [FocusHandle; 2],
-    /// Each of those losing the keyboard, which ends its wait.
     _blurred: [Subscription; 2],
-    /// Where each slider is on screen, for turning a mouse position into a value.
+    // slider bounds in slider enum order
     sliders: [Rc<Cell<Bounds<Pixels>>>; 3],
-    /// The slider being dragged. Its setting is saved when it is let go.
+    // active slider drag, saved on release
     sliding: Option<Slider>,
-    /// The displays connected when the monitor list was last opened.
     displays: Vec<Display>,
-    /// The sound devices Windows had when the settings were last shown or a list of them
-    /// last opened: the ones that play, and the ones that record.
     outputs: Devices,
     inputs: Devices,
-    /// The games that can be excluded, as last read: the ones open now, the one played
-    /// first, and the ones with a folder of clips.
+    // open games then library games
     games: (Vec<String>, Vec<String>),
-    /// The list that is dropped down.
+    // open dropdown
     listing: Option<List>,
-    /// Where the button that opens each list is: its list hangs from it, and a click on it
-    /// is not also taken as a click away from the list.
+    // button bounds in list enum order for popup anchoring and outside clicks
     list_buttons: [Rc<Cell<Bounds<Pixels>>>; 8],
-    /// What the clips take of their drive, once read.
     usage: Option<Usage>,
-    /// What a custom storage limit is being typed as, in gigabytes, while its box is up.
+    // in-progress custom limit input in gb
     typing: Option<String>,
-    /// What hears the keys typed into that box, and its losing them, which puts it away.
     limit_box: FocusHandle,
     _limit_blurred: Subscription,
-    /// How far down the page is, and where each of its boxes lies in it.
     scroll: ScrollHandle,
-    /// The scrollbar's handle being dragged.
     drag: Option<ScrollDrag>,
-    /// The middle button held over the page, moving it.
     autoscroll: Option<Autoscroll>,
-    /// The section last clicked in the sidebar, until the page is scrolled by hand: the
-    /// one the sidebar marks, even where the page ends before it reaches the top.
+    // sidebar selection pinned until manual scroll
     picked: Option<Section>,
-    /// Whether Windows starts the viewer as the user signs in, as Windows' own list of
-    /// what it starts had it when the settings were last shown. Not in the settings file.
+    // windows registry startup state, not in config file
     startup: bool,
-    /// Why the last change was not saved.
+    // last save error
     problem: Option<SharedString>,
-    /// Whether this PC can record and play H.265. Until that is known, it can.
+    // assumed available until probe finishes
     h265: H265,
-    /// Whether this copy of Windows can record a game window without a yellow border (Windows 11).
     borderless_capture: bool,
-    /// Whether this copy of Windows can isolate a single program's sound (Windows 11).
     process_loopback: bool,
-    /// Where Echo's updates stand, as the viewer last said.
     updates: Updates,
     _devices: Task<()>,
     _games: Task<()>,
@@ -262,29 +219,22 @@ pub struct Settings {
     _usage: Task<()>,
 }
 
-/// The settings file was written.
 pub struct Saved(pub Config);
 
 impl EventEmitter<Saved> for Settings {}
 
-/// Where Echo's updates stand, as the viewer has them: Check for Updates shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Updates {
-    /// Not looked for since the window opened, and none waiting.
     #[default]
     Unchecked,
     Checking,
-    /// Looked for, and there is nothing newer.
     UpToDate,
-    /// This version is downloaded and waiting to be applied.
     Waiting(SharedString),
-    /// Being applied: the window is about to go.
     Updating,
 }
 
 impl Updates {
-    /// Where things stand, from the viewer's own state: applying first, then looking, then
-    /// a version waiting, then whether a check found nothing.
+    // priority: updating > checking > waiting > up to date
     pub fn of(
         updating: bool,
         checking: bool,
@@ -304,11 +254,8 @@ impl Updates {
         }
     }
 
-    /// What Check for Updates' button says, and what a press on it asks: nothing while
-    /// it looks or applies.
     fn button(&self) -> (SharedString, Option<UpdateAsked>) {
         match self {
-            // Pressed again, it looks again.
             Self::Unchecked => ("Check".into(), Some(UpdateAsked::Check)),
             Self::UpToDate => ("Up to date".into(), Some(UpdateAsked::Check)),
             Self::Checking => ("Checking\u{2026}".into(), None),
@@ -321,12 +268,10 @@ impl Updates {
     }
 }
 
-/// Release notes pressed, at the page's foot: the viewer shows them in a box over it.
 pub struct ReadNotes;
 
 impl EventEmitter<ReadNotes> for Settings {}
 
-/// A press on Check for Updates, for the viewer, which looks and applies.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UpdateAsked {
     Check,
@@ -343,10 +288,7 @@ impl Settings {
             Err(e) => (Config::default(), Some(e.to_string().into())),
         };
         let keys = [cx.focus_handle(), cx.focus_handle()];
-        // A box that loses the keyboard, as to another window, stops waiting: a key that
-        // went down in it would never be heard coming up, and would be taken for one that
-        // is held. A click elsewhere on the page takes no keyboard: the box hears that
-        // itself (`hotkey_row`).
+        // cancel capture on blur so missed key-up cannot trigger hold
         let _blurred = [Key::Clip, Key::Record].map(|key| {
             cx.on_blur(&keys[key as usize], window, move |this, _, cx| {
                 if this.capturing == Some(key) {
@@ -356,7 +298,6 @@ impl Settings {
                 }
             })
         });
-        // So does the box a limit is typed in, which gives up what is typed (`limit_box`).
         let limit_box = cx.focus_handle();
         let _limit_blurred = cx.on_blur(&limit_box, window, |this, _, cx| {
             if this.typing.take().is_some() {
@@ -378,7 +319,6 @@ impl Settings {
             outputs: Devices::default(),
             inputs: Devices::default(),
             games: Default::default(),
-            // `ECHO_SHOW=monitors` opens with that list already down, for a look.
             listing: [
                 ("lengths", List::Length),
                 ("qualities", List::Quality),
@@ -424,7 +364,6 @@ impl Settings {
         settings
     }
 
-    /// Where Echo's updates stand now: the viewer says, as they change.
     pub fn show_updates(&mut self, updates: Updates, cx: &mut Context<Self>) {
         if self.updates != updates {
             self.updates = updates;
@@ -432,9 +371,7 @@ impl Settings {
         }
     }
 
-    /// Adds up what the clips take and asks how full their drive is, off the window's
-    /// thread: the clip folder's disk may be asleep. The bar shows what it knew until the
-    /// answer comes.
+    // background probe so sleeping drive does not block ui
     fn read_usage(&mut self, cx: &mut Context<Self>) {
         let library = Library::new(&self.draft.library_dir);
         self._usage = cx.spawn(async move |this, cx| {
@@ -455,11 +392,7 @@ impl Settings {
         });
     }
 
-    /// Asks the graphics card's driver and Windows whether this PC can record and play
-    /// H.265, off the window's thread. A PC that cannot has H.264 picked for it: the
-    /// recorder falls back to H.264 anyway, and the settings then say what it records. It
-    /// is shown at once, and saved only once a second look, a while later, has said the
-    /// same: a driver being restarted or replaced has no encoder either, for a moment.
+    // probe h265 off-thread, wait and recheck before saving h264 fallback in case driver is restarting
     fn read_codecs(&mut self, cx: &mut Context<Self>) {
         let look = || {
             H265::from_capabilities(
@@ -490,8 +423,7 @@ impl Settings {
         });
     }
 
-    /// Finds the games that can be excluded, off the window's thread: the clip folder's
-    /// disk may be asleep. The list shows what it knew until the answer comes.
+    // background scan so sleeping drive does not block ui
     fn read_games(&mut self, cx: &mut Context<Self>) {
         let library = Library::new(&self.draft.library_dir);
         self._games = cx.spawn(async move |this, cx| {
@@ -507,22 +439,17 @@ impl Settings {
         });
     }
 
-    /// The page is about to be shown: what it says of Windows may be out of date. The
-    /// default sound device may be another by now, and starting with Windows may have
-    /// been switched off in Windows' own settings.
+    // refresh system state and scroll to top on view entry
     pub fn look_again(&mut self, cx: &mut Context<Self>) {
-        // The page opens at its top.
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.picked = None;
         self.startup = system::starts_with_windows();
         self.read_devices(cx);
         self.read_codecs(cx);
-        // Clips saved or deleted since change what they take.
         self.read_usage(cx);
     }
 
-    /// Has Windows start the viewer as the user signs in, or no longer. The switch then
-    /// shows what Windows' list says, whether or not the change was made.
+    // reread registry after write so toggle reflects actual state
     fn start_with_windows(&mut self, on: bool, cx: &mut Context<Self>) {
         self.problem = system::start_with_windows(on)
             .err()
@@ -531,8 +458,6 @@ impl Settings {
         cx.notify();
     }
 
-    /// Asks Windows what sound devices there are, off the window's thread. The page shows
-    /// what it knew until the answer comes.
     fn read_devices(&mut self, cx: &mut Context<Self>) {
         self._devices = cx.spawn(async move |this, cx| {
             let (outputs, inputs) = cx
@@ -549,10 +474,8 @@ impl Settings {
         });
     }
 
-    /// Drops a list down, or closes it if it is the one that is down.
     fn toggle_list(&mut self, which: List, cx: &mut Context<Self>) {
         self.listing = (self.listing != Some(which)).then_some(which);
-        // What is connected may have changed since the list was last down.
         match self.listing {
             Some(List::Monitor) => self.displays = displays::connected(),
             Some(List::Output | List::Input) => self.read_devices(cx),
@@ -562,10 +485,8 @@ impl Settings {
         cx.notify();
     }
 
-    /// Brings a section to the top of the page, at once, or as near the top as the page's
-    /// end lets it come. The first goes to the very top, which shows what is wrong too.
+    // first section scrolls to 0 so top warnings remain visible
     fn go_to(&mut self, section: Section, cx: &mut Context<Self>) {
-        // A list that is down hangs from where its button was.
         self.listing = None;
         self.picked = Some(section);
         self.scroll.scroll_to_top_of_item(match section {
@@ -575,8 +496,6 @@ impl Settings {
         cx.notify();
     }
 
-    /// The page's scrollbar, as the page was last laid out, running from the first card's
-    /// top down. `None` when it all fits.
     fn scrollbar(&self) -> Option<Scrollbar> {
         Scrollbar::new(
             self.scroll.bounds().size.height - px(TOP_AIR),
@@ -585,14 +504,13 @@ impl Settings {
         )
     }
 
-    /// Moves the page with the scrollbar's handle. That is scrolling by hand, which
-    /// `on_scroll` does not hear: what it does is done here.
+    // manual offset change does not fire on_scroll, clear dropdown and sidebar pin here
     fn drag_scrollbar(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.drag else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
-            // Let go somewhere the window did not see.
+            // button released outside window
             self.drag = None;
             return;
         }
@@ -608,8 +526,7 @@ impl Settings {
         cx.notify();
     }
 
-    /// The middle button going down over the page, which moves it while it is held. Not
-    /// while a hotkey box waits, which takes the button, or while something is dragged.
+    // skip while capturing hotkey so middle click can bind
     fn start_autoscroll(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.capturing.is_some()
             || self.drag.is_some()
@@ -623,8 +540,7 @@ impl Settings {
         cx.notify();
     }
 
-    /// Moves the page while the middle button is held, by the time since the last frame.
-    /// That is scrolling by hand, which `on_scroll` does not hear: what it does is done here.
+    // manual offset change does not fire on_scroll, clear dropdown and sidebar pin here
     fn autoscroll(&mut self, window: &mut Window) {
         let Some(held) = self.autoscroll.as_mut() else {
             return;
@@ -643,8 +559,6 @@ impl Settings {
         window.request_animation_frame();
     }
 
-    /// The section the sidebar marks: the one clicked, and once the page has been
-    /// scrolled by hand the one it is at.
     fn at(&self) -> Section {
         if let Some(picked) = self.picked {
             return picked;
@@ -662,7 +576,6 @@ impl Settings {
         )]
     }
 
-    /// The sections by name, down the window's left: a click brings the page to one.
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let at = self.at();
         div()
@@ -696,13 +609,11 @@ impl Settings {
             }))
     }
 
-    /// The settings as the file has them.
     pub fn saved(&self) -> &Config {
         &self.saved
     }
 
-    /// Makes a change and saves it, unless it comes from a slider still being dragged:
-    /// that is saved once, when the slider is let go.
+    // defers disk save until slider drag ends
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Config)) {
         change(&mut self.draft);
         if self.sliding.is_none() {
@@ -711,13 +622,12 @@ impl Settings {
         cx.notify();
     }
 
-    /// Writes the settings to the file if they differ from it, and has a running recorder
-    /// read them. A file that could not be read is never written over.
+    // skips write on unreadable file or unchanged draft
     fn save(&mut self, cx: &mut Context<Self>) {
         if self.unreadable.is_some() {
             return;
         }
-        // Put back to what the file says: there is no change left that was not saved.
+        // reverted to saved state clears prior error
         if self.draft == self.saved {
             if self.problem.take().is_some() {
                 cx.notify();
@@ -736,8 +646,6 @@ impl Settings {
         cx.notify();
     }
 
-    /// A key going down while waiting for the new hotkey. Escape gives up; a key the
-    /// recorder cannot listen for is ignored, so the wait goes on (`press`).
     fn key_pressed(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.capturing.is_none() {
             return;
@@ -750,18 +658,14 @@ impl Settings {
             cx.notify();
             return;
         }
-        // The key repeating as it is kept down is the press already heard, and one that
-        // was down before the box was clicked is not a press at all.
+        // ignore key repeat
         if event.is_held {
             return;
         }
         self.press(pressed.modifiers, &pressed.key, cx);
     }
 
-    /// A mouse button going down, anywhere, while the box of `key` waits for the new
-    /// hotkey: one a hotkey can be on is taken as a key is (`key_pressed`), and kept from
-    /// moving the keyboard to whatever it went down on, which would end the wait. The
-    /// left button and the right are left to the page.
+    // prevent default keeps focus from leaving hotkey box on bindable mouse buttons
     fn mouse_pressed(
         &mut self,
         key: Key,
@@ -780,9 +684,7 @@ impl Settings {
         self.press(event.modifiers, name, cx);
     }
 
-    /// A key, or a mouse button, named `name` going down with `held` while waiting for
-    /// the new hotkey. Not the hotkey yet: let go it is one that is pressed (`release`),
-    /// and still down after `hotkey::HOLD` it is one that is held.
+    // commits as press on release or as hold after hold duration
     fn press(&mut self, held: gpui::Modifiers, name: &str, cx: &mut Context<Self>) {
         let Some(hotkey) = hotkey_from(held.control, held.alt, held.shift, held.platform, name)
         else {
@@ -792,12 +694,10 @@ impl Settings {
             cx.background_executor().timer(hotkey::HOLD).await;
             let _ = this.update(cx, |this, cx| this.set_hotkey(hotkey.held(), cx));
         });
-        // A key going down while another is still down takes its place.
         self.pressing = Some((hotkey, wait));
         cx.notify();
     }
 
-    /// A key coming up while waiting for the new hotkey (`release`).
     fn key_released(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         if self.pressing.is_some() {
             cx.stop_propagation();
@@ -805,9 +705,6 @@ impl Settings {
         self.release(&event.keystroke.key, cx);
     }
 
-    /// A mouse button coming up, anywhere, while the box of `key` waits (`release`). The
-    /// window has the mouse from when the button went down in it, so it is heard even
-    /// let go outside it.
     fn mouse_released(&mut self, key: Key, button: MouseButton, cx: &mut Context<Self>) {
         if self.capturing != Some(key) {
             return;
@@ -817,22 +714,17 @@ impl Settings {
         }
     }
 
-    /// A key or a mouse button named `name` coming up while waiting for the new hotkey:
-    /// the one that went down for it, let go before it had been held, is the hotkey as one
-    /// that is pressed.
     fn release(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some((hotkey, _)) = &self.pressing else {
             return;
         };
-        // Told by the key alone: the modifiers may have been let go first.
+        // match base key only since modifiers may release first
         if is_key(*hotkey, name) {
             let hotkey = *hotkey;
             self.set_hotkey(hotkey, cx);
         }
     }
 
-    /// Ends the wait with the hotkey it was for set to this, pressed or held. One that
-    /// is the other hotkey already is refused (`taken`).
     fn set_hotkey(&mut self, hotkey: Hotkey, cx: &mut Context<Self>) {
         self.pressing = None;
         let Some(key) = self.capturing.take() else {
@@ -869,7 +761,6 @@ impl Settings {
         .detach();
     }
 
-    /// Sets a slider's setting from where the mouse is along it.
     fn slide_to(&mut self, slider: Slider, x: Pixels, cx: &mut Context<Self>) {
         let along = fraction_at(f32::from(x - self.sliders[slider as usize].get().origin.x));
         match slider {
@@ -889,8 +780,6 @@ impl Settings {
         }
     }
 
-    /// A slider with its knob `along` the way from 0 to 1, and what it is set to before it,
-    /// so the slider itself ends where every other row's control ends.
     fn slider(
         &self,
         slider: Slider,
@@ -954,7 +843,6 @@ impl Settings {
     fn hotkey_row(&self, key: Key, cx: &mut Context<Self>) -> impl IntoElement {
         let capturing = self.capturing == Some(key);
         let label: SharedString = match &self.pressing {
-            // The key that is down, until it is let go or has been held.
             Some((pressing, _)) if capturing => pressing.to_string().into(),
             _ if capturing => "Press or hold a key or mouse button\u{2026}".into(),
             _ => key.of(&self.draft.hotkeys).to_string().into(),
@@ -965,7 +853,6 @@ impl Settings {
         };
         let mut hotkey_box = div()
             .id(("hotkey", key as usize))
-            // A mouse button is heard wherever it goes down and comes up (`mouse_pressed`).
             .capture_any_mouse_down(cx.listener(move |this, event, window, cx| {
                 this.mouse_pressed(key, event, window, cx);
             }))
@@ -974,7 +861,6 @@ impl Settings {
                     if mouse_key(event.button).is_some() {
                         this.mouse_pressed(key, event, window, cx);
                     } else if this.capturing == Some(key) {
-                        // A click away gives up. It still does what it does where it landed.
                         this.capturing = None;
                         this.pressing = None;
                         cx.notify();
@@ -1114,12 +1000,7 @@ impl Settings {
         )
     }
 
-    /// What the clips take, over a bar across the section that is their drive: the clips,
-    /// what else is on it, and what is free, whatever the limit. Under it, a key to the
-    /// bar's colours on the left, what the drive has free on the right, and under those a
-    /// word when the clips are past the limit.
     fn storage_bar(&self) -> impl IntoElement {
-        // A dot of the bar's colour before what it stands for.
         let key = |colour: gpui::Rgba, name: &'static str| {
             div()
                 .flex()
@@ -1158,8 +1039,7 @@ impl Settings {
                     .child(div().text_sm().text_color(theme::muted()).child(used)),
             )
             .child(
-                // On the track that is the free part, everything used as one rounded
-                // bar from the left, and the clips' rounded bar laid over its start.
+                // total used bar under clip usage overlay
                 div()
                     .relative()
                     .w_full()
@@ -1243,7 +1123,6 @@ impl Settings {
         )
     }
 
-    /// The box a storage limit is typed in, in gigabytes, where the list's button was.
     fn limit_box(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let caret = div().w(px(1.)).h(px(16.)).bg(theme::text());
         let typed = div().flex().items_center();
@@ -1272,8 +1151,7 @@ impl Settings {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.limit_key(event, cx);
             }))
-            // A click away puts the box away, and what is typed with it: a size only
-            // counts once Enter is pressed, so one half typed is never set.
+            // discard uncommitted input on outside click
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.typing = None;
                 cx.notify();
@@ -1316,8 +1194,7 @@ impl Settings {
     }
 
     fn quality_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // A bitrate written into the file by hand is shown as it is, with the knob at the
-        // nearest end if it is off the slider.
+        // clamp knob to slider range while displaying raw config value
         let current = self.draft.capture.bitrate_mbps;
         let along = current.clamp(BITRATE_LEAST, BITRATE_MOST) - BITRATE_LEAST;
         row(
@@ -1332,10 +1209,6 @@ impl Settings {
         )
     }
 
-    /// A setting picked from a list that drops down: a button saying what is picked and,
-    /// while the list is down, the lines to pick from. The list hangs from the button's
-    /// right end, over everything else, and is moved up where the window has no room
-    /// under the button.
     fn list(
         &self,
         which: List,
@@ -1346,8 +1219,7 @@ impl Settings {
         self.list_with(which, label, lines, false, cx)
     }
 
-    /// A list that drops down, as `list` makes one, with a last line "Custom…" when
-    /// `custom`: picking it puts up the box a storage limit is typed in.
+    // custom adds trailing entry that switches to text input
     fn list_with(
         &self,
         which: List,
@@ -1413,7 +1285,7 @@ impl Settings {
                                 .overflow_y_scroll()
                                 .on_mouse_down_out(cx.listener(
                                     move |this, event: &MouseDownEvent, _, cx| {
-                                        // A click on the button closes the list itself.
+                                        // toggle button handles its own close click
                                         if !button_place.get().contains(&event.position) {
                                             this.listing = None;
                                             cx.notify();
@@ -1444,8 +1316,6 @@ impl Settings {
             })
     }
 
-    /// Puts up the box a storage limit is typed in, in the list's place, empty and
-    /// taking the keys.
     fn type_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.listing = None;
         self.typing = Some(String::new());
@@ -1453,8 +1323,6 @@ impl Settings {
         cx.notify();
     }
 
-    /// A key pressed in the box a storage limit is typed in (`typed`). Enter sets the
-    /// limit to what is typed; Enter with nothing typed, or Escape, puts the box away.
     fn limit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(text) = &self.typing else {
             return;
@@ -1482,8 +1350,7 @@ impl Settings {
             .displays
             .iter()
             .map(|display| {
-                // The primary display is kept as "the primary one", so the setting
-                // follows it if Windows is told to use another.
+                // store 0 for primary so setting follows windows primary display
                 let stored = if display.primary { 0 } else { display.number };
                 let set: Rc<dyn Fn(&mut Config)> =
                     Rc::new(move |draft| draft.capture.monitor = stored);
@@ -1497,8 +1364,6 @@ impl Settings {
         )
     }
 
-    /// The playback device or the microphone that is recorded: Windows' default, named,
-    /// or one of the devices that can be used now.
     fn device_row(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
         let (name, which, devices, setting) = match kind {
             Kind::Output => (
@@ -1577,7 +1442,6 @@ impl Settings {
         )
     }
 
-    /// A level out of a hundred, on a slider: the microphone's, or the sounds'.
     fn level_row(
         &self,
         name: &'static str,
@@ -1593,8 +1457,6 @@ impl Settings {
         )
     }
 
-    /// The games that are never taken for games: a list of the ones that can be added to
-    /// them. The ones excluded follow it, a row each ([`excluded_row`]).
     fn exclude_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (open, filed) = &self.games;
         let mut lines: Vec<Line> = excludable(open, filed, &self.draft.games.excluded)
@@ -1611,7 +1473,7 @@ impl Settings {
             })
             .collect();
         if lines.is_empty() {
-            // Picking it changes nothing, so nothing is saved.
+            // no-op placeholder
             lines.push(("No games to add".into(), false, Rc::new(|_| {})));
         }
         row(
@@ -1621,8 +1483,6 @@ impl Settings {
         )
     }
 
-    /// One of the settings that is on or off, and whether it is on. `flip` turns it on or
-    /// off in the settings.
     fn toggle_row(
         &self,
         id: &'static str,
@@ -1639,8 +1499,6 @@ impl Settings {
         )
     }
 
-    /// Looks for an update when pressed, and applies the one it finds: the viewer does both
-    /// ([`UpdateAsked`]), and says where they stand ([`Settings::show_updates`]).
     fn updates_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, asked) = self.updates.button();
         let waiting = matches!(self.updates, Updates::Waiting(_));
@@ -1679,18 +1537,14 @@ impl Render for Settings {
             .enumerate()
             .map(|(place, game)| excluded_row(place, game, cx))
             .collect();
-        // A list that is down before its button has ever been drawn has nowhere to hang
-        // from yet: drawn again next frame, it has.
+        // redraw next frame once dropdown button bounds are measured
         if self
             .listing
             .is_some_and(|list| self.list_buttons[list as usize].get().size.width <= px(0.))
         {
             window.request_animation_frame();
         }
-        // The bar is worked out from where the page was last laid out. Laying it out can
-        // move it after that (the first frame, a jump from the sidebar, which GPUI makes
-        // then, a resize): `moved` sees it and has the page drawn again. The middle button
-        // held moves it first.
+        // autoscroll before measuring scrollbar, redraw if layout shifts scroll state
         self.autoscroll(window);
         let held = self.autoscroll.map(|_| {
             autoscroll_ending(cx.listener(|this, _, _, cx| {
@@ -1710,7 +1564,7 @@ impl Render for Settings {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.slide_to(slider, event.position.x, cx);
                     } else {
-                        // Let go somewhere the window did not see.
+                        // button released outside window
                         this.sliding = None;
                         this.save(cx);
                     }
@@ -1741,17 +1595,13 @@ impl Render for Settings {
                             this.start_autoscroll(event, cx);
                         }),
                     )
-                    // A list that is down hangs from where its button was: it is closed
-                    // when the page moves under it. The sidebar goes back to marking the
-                    // section the page is at.
+                    // close anchored dropdown and unpin sidebar on scroll
                     .on_scroll(cx.listener(|this, _, _, cx| {
                         this.listing = None;
                         this.picked = None;
                         cx.notify();
                     }))
-                    // ⚠️ The sidebar goes to a section by its place among these boxes:
-                    // what is wrong first (`BOXES_BEFORE`), there even when nothing is,
-                    // then a box a section in `SECTIONS`' order.
+                    // child order must stay: warnings container first, then sections in enum order
                     .child(
                         div()
                             .mx_auto()
@@ -1770,7 +1620,6 @@ impl Render for Settings {
                             }),
                     )
                     .child(placed(
-                        // What holds for clips and recordings alike.
                         section(Section::Capture)
                             .child(self.target_row(cx))
                             .child(self.monitor_row(cx))
@@ -1921,8 +1770,6 @@ impl Render for Settings {
                             ))
                             .child(self.updates_row(cx)),
                     ))
-                    // The page's foot: which version of Echo this is, a link to every
-                    // version's notes, and the air under it.
                     .child(
                         div()
                             .mx_auto()
@@ -1947,11 +1794,9 @@ impl Render for Settings {
                             ),
                     ),
             )
-            // After the scrolling box, so it is laid out by the time this looks.
+            // after scroll container so bounds are laid out first
             .child(moved)
-            // Over the page's right edge, which is the window's, from the first card's top
-            // down: outside the scrolling box, so it neither scrolls away nor counts among
-            // its boxes.
+            // overlay outside scroll container so it does not scroll or shift child indices
             .when_some(bar, |settings, bar| {
                 let offset = bar.offset;
                 settings.child(
@@ -1975,8 +1820,6 @@ impl Render for Settings {
     }
 }
 
-/// The hotkey a key press stands for, from the window's name for the key and the modifiers
-/// held with it. `None` for a key the recorder has no name for, or a modifier on its own.
 fn hotkey_from(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Option<Hotkey> {
     let mut written = String::new();
     for (held, name) in [
@@ -1990,19 +1833,17 @@ fn hotkey_from(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Opti
         }
     }
     written.push_str(key);
-    // The window's names for keys are never one that is held: that is told by the wait.
+    // strip hold flag since hold is determined by timer
     Hotkey::parse(&written).ok().map(Hotkey::keys)
 }
 
-/// The mouse buttons a hotkey can be on, as the window tells of them.
+// bindable mouse buttons
 const MOUSE_BUTTONS: [MouseButton; 3] = [
     MouseButton::Middle,
     MouseButton::Navigate(gpui::NavigationDirection::Back),
     MouseButton::Navigate(gpui::NavigationDirection::Forward),
 ];
 
-/// The name a hotkey is written with for a mouse button the window tells of. `None` for
-/// the left and the right, which are never a hotkey.
 fn mouse_key(button: MouseButton) -> Option<&'static str> {
     match button {
         MouseButton::Middle => Some("Mouse3"),
@@ -2012,13 +1853,10 @@ fn mouse_key(button: MouseButton) -> Option<&'static str> {
     }
 }
 
-/// Whether a key the window names is the hotkey's own key, whatever modifiers go with it.
 fn is_key(hotkey: Hotkey, key: &str) -> bool {
     hotkey_from(false, false, false, false, key).is_some_and(|named| named.key == hotkey.key)
 }
 
-/// What Clip length says under its name: nothing under two minutes, and a word that
-/// longer clips take longer to save from two minutes up.
 fn about_clip_length(seconds: u32) -> About {
     if seconds >= 120 {
         About::Caution("Longer clips will take longer to save")
@@ -2027,8 +1865,6 @@ fn about_clip_length(seconds: u32) -> About {
     }
 }
 
-/// What a hotkey's row says under its name. One that is pressed while its keys, held,
-/// are the other hotkey says that it acts as the key is let go (`Hotkey::waits_for`).
 fn about_hotkey(key: Key, hotkeys: &Hotkeys) -> &'static str {
     let waits = key.of(hotkeys).waits_for(key.other().of(hotkeys));
     match (key, waits) {
@@ -2042,9 +1878,7 @@ fn about_hotkey(key: Key, hotkeys: &Hotkeys) -> &'static str {
     }
 }
 
-/// Why a hotkey cannot be set to this: it is the other hotkey already, and the recorder
-/// would hear it as the clip key alone. The other's keys held, or pressed where the
-/// other is held, are not the other: the recorder tells them apart as the key comes up.
+// rejects exact match with other hotkey, press vs hold on same key is allowed
 fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
     let other = key.other();
     (other.of(hotkeys) == hotkey).then(|| {
@@ -2055,7 +1889,6 @@ fn taken(key: Key, hotkey: Hotkey, hotkeys: &Hotkeys) -> Option<String> {
     })
 }
 
-/// For a slider of a level out of a hundred: the most it goes to, and the setting it sets.
 fn level_of(slider: Slider) -> (u32, fn(&mut Config) -> &mut u32) {
     match slider {
         Slider::Sounds => (SOUND_VOLUME_MOST, |draft| &mut draft.sounds.volume),
@@ -2064,8 +1897,6 @@ fn level_of(slider: Slider) -> (u32, fn(&mut Config) -> &mut u32) {
     }
 }
 
-/// The qualities the Quality row offers: the usual heights, one written into the file by
-/// hand among them, and Source last.
 fn qualities(current: Height) -> Vec<Height> {
     let lines = match current {
         Height::Lines(lines) => offered(&RESOLUTIONS, lines),
@@ -2076,9 +1907,7 @@ fn qualities(current: Height) -> Vec<Height> {
     all
 }
 
-/// The values a row offers: the `usual` ones, and `current` among them in its place if
-/// it is none of those. A value written into the file by hand is shown too, so it can be
-/// seen and kept.
+// includes custom config value sorted in place
 fn offered(usual: &[u32], current: u32) -> Vec<u32> {
     let mut all = usual.to_vec();
     if !all.contains(&current) {
@@ -2088,8 +1917,6 @@ fn offered(usual: &[u32], current: u32) -> Vec<u32> {
     all
 }
 
-/// The storage limits the list offers: No limit, the usual sizes, and one typed or
-/// written into the file by hand among them. "Custom…" follows them (`list_with`).
 fn limits(current: Option<u32>) -> Vec<Option<u32>> {
     let sizes = match current {
         Some(gb) => offered(&STORAGE_LIMITS, gb),
@@ -2100,8 +1927,7 @@ fn limits(current: Option<u32>) -> Vec<Option<u32>> {
         .collect()
 }
 
-/// What a key, as the window names it, does in the box a storage limit is typed in,
-/// which holds `text`: digits only, no more than `LIMIT_DIGITS`, never a 0 first.
+// digits only, no leading zero, capped at max length
 fn typed(text: &str, key: &str) -> Typed {
     match key {
         "enter" => Typed::Done,
@@ -2123,9 +1949,7 @@ fn typed(text: &str, key: &str) -> Typed {
     }
 }
 
-/// How much of the storage bar, which is the clips' drive, is the clips, and how much the
-/// rest of what is on it, each from 0 to 1. The storage limit has no part in it. Neither
-/// without a drive.
+// returns (clips_fraction, other_used_fraction) of drive total
 fn bar_parts(clips: u64, drive: Option<Drive>) -> (f32, f32) {
     let Some(drive) = drive else {
         return (0., 0.);
@@ -2136,28 +1960,23 @@ fn bar_parts(clips: u64, drive: Option<Drive>) -> (f32, f32) {
     (part(clips), part(used - clips))
 }
 
-/// How far along a slider, from 0 to 1, a mouse this many pixels from its left edge is.
-/// The knob's middle follows the mouse, so the ends are half a knob in from the slider's.
+// maps x offset to 0..=1 centered on knob
 fn fraction_at(along: f32) -> f32 {
     ((along - SLIDER_KNOB / 2.) / (SLIDER_WIDTH - SLIDER_KNOB)).clamp(0., 1.)
 }
 
-/// The bitrate this far along its slider: one of the steps from least to most.
 fn bitrate_at(along: f32) -> u32 {
     let steps = (BITRATE_MOST - BITRATE_LEAST) / BITRATE_STEP;
     BITRATE_LEAST + (along * steps as f32).round() as u32 * BITRATE_STEP
 }
 
-/// The titles of the games the running recorder says are open, the one played first.
 fn open_games() -> Vec<String> {
     link::look().flatten().map_or_else(Vec::new, |status| {
         status.games.into_iter().map(|game| game.title).collect()
     })
 }
 
-/// The games that can be added to those excluded: the ones open now, then every game
-/// with a folder of clips. None twice, none that is excluded already, and not the
-/// desktop, which clips of the whole display are filed under and which is no game.
+// deduplicated open then library games, skipping already excluded and desktop
 fn excludable(open: &[String], filed: &[String], excluded: &[String]) -> Vec<String> {
     let mut offered: Vec<String> = Vec::new();
     for game in open.iter().chain(filed) {
@@ -2172,7 +1991,6 @@ fn excludable(open: &[String], filed: &[String], excluded: &[String]) -> Vec<Str
     offered
 }
 
-/// One of the games excluded, and the button that has it be a game again.
 fn excluded_row(place: usize, game: &str, cx: &mut Context<Settings>) -> gpui::Div {
     let name: SharedString = game.to_owned().into();
     let game = game.to_owned();
@@ -2202,14 +2020,9 @@ fn excluded_row(place: usize, game: &str, cx: &mut Context<Settings>) -> gpui::D
         )
 }
 
-/// Which section the page is at: scrolled `down` of the `most` it can go, in a window
-/// `tall`, with the sections' boxes starting at `tops` down the page. It is the section
-/// at the window's top, which is the one a click in the sidebar has just brought there.
-/// Past the last section the page can bring to the top, the rest have their turn on
-/// what is left of the way down: the last section begun above a line that goes from the
-/// window's top to its foot over that stretch. The first where nothing is known yet.
+// scroll offset to active section, interpolates bottom ones that cant reach the top
 fn section_at(tops: &[f32], down: f32, most: f32, tall: f32) -> usize {
-    // As far down as the page is when the last section it can bring to the top is there.
+    // highest section top reachable at viewport top
     let reach = tops
         .iter()
         .copied()
@@ -2220,11 +2033,10 @@ fn section_at(tops: &[f32], down: f32, most: f32, tall: f32) -> usize {
     } else {
         reach + ((down - reach) / (most - reach)).min(1.) * (most + tall - reach)
     };
-    // A pixel's grace: a section brought to the top may lie a hair under it.
+    // 1px tolerance for subpixel scroll landing
     tops.iter().rposition(|top| *top <= line + 1.).unwrap_or(0)
 }
 
-/// Something wrong, said at the top of the page.
 fn warning(what: impl Into<SharedString>) -> gpui::Div {
     div().pt_4().child(
         div()
@@ -2237,8 +2049,7 @@ fn warning(what: impl Into<SharedString>) -> gpui::Div {
     )
 }
 
-/// A section in its place down the page: in the middle, no wider than the page, with the
-/// air over it inside its own box, so that brought to the window's top it keeps that air.
+// top padding lives inside item so scroll_to_top_of_item keeps spacing
 fn placed(section: gpui::Div) -> gpui::Div {
     div()
         .mx_auto()
@@ -2249,7 +2060,6 @@ fn placed(section: gpui::Div) -> gpui::Div {
         .child(section)
 }
 
-/// What Automatic Updates says under its name, on and off.
 const UPDATES_ON: &str = "Echo will automatically update on launch";
 const UPDATES_OFF: &str = concat!(
     "You will stay on v",
@@ -2257,12 +2067,10 @@ const UPDATES_OFF: &str = concat!(
     " until you choose to update"
 );
 
-/// Which version of Echo this is, as the page's foot says it.
 fn version() -> String {
     format!("v.{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// A titled block of settings.
 fn section(which: Section) -> gpui::Div {
     let title = which.title();
     div()
@@ -2283,12 +2091,9 @@ fn section(which: Section) -> gpui::Div {
         )
 }
 
-/// The line under a setting's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum About {
-    /// What the setting does, or a tip.
     Plain(&'static str),
-    /// A warning: something this PC cannot do, or what the choice made costs.
     Caution(&'static str),
 }
 
@@ -2313,8 +2118,6 @@ impl From<&'static str> for About {
     }
 }
 
-/// One setting: what it is on the left, the control on the right. `about` is a line under
-/// the name, left out when empty.
 fn row(name: &'static str, about: impl Into<About>, control: impl IntoElement) -> impl IntoElement {
     let about = about.into();
     div()
@@ -2342,14 +2145,10 @@ fn row(name: &'static str, about: impl Into<About>, control: impl IntoElement) -
         .child(div().flex_none().child(control))
 }
 
-/// Whether this PC can record and play H.265.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum H265 {
-    /// Both a hardware encoder and a Windows decoder are present.
     Available,
-    /// The graphics card has no hardware H.265 encoder.
     NoEncoder,
-    /// The card can encode H.265, but Windows has no H.265 decoder installed.
     NoDecoder,
 }
 
@@ -2369,13 +2168,10 @@ impl H265 {
     }
 }
 
-/// The codec the settings are to say, given the one they say and whether this PC can
-/// record and play H.265.
 fn codec_supported(said: Codec, h265: H265) -> Codec {
     if h265.available() { said } else { Codec::H264 }
 }
 
-/// What Codec says under its name.
 fn about_codec(h265: H265) -> About {
     match h265 {
         H265::Available => About::Plain(
@@ -2386,8 +2182,6 @@ fn about_codec(h265: H265) -> About {
     }
 }
 
-/// The capture target the settings are to say, given the one they say and whether this
-/// copy of Windows supports borderless window capture (Windows 11).
 fn target_windows_supports(said: ClipTarget, borderless_capture: bool) -> ClipTarget {
     if borderless_capture {
         said
@@ -2396,7 +2190,6 @@ fn target_windows_supports(said: ClipTarget, borderless_capture: bool) -> ClipTa
     }
 }
 
-/// What Capture target says under its name.
 fn about_target(borderless_capture: bool) -> About {
     if borderless_capture {
         About::Plain(
@@ -2408,8 +2201,6 @@ fn about_target(borderless_capture: bool) -> About {
     }
 }
 
-/// The PC audio mode the settings are to say, given the one they say and whether this
-/// copy of Windows supports per-process loopback (Windows 11).
 fn pc_audio_windows_supports(said: PcAudio, process_loopback: bool) -> PcAudio {
     if process_loopback || said != PcAudio::Game {
         said
@@ -2418,7 +2209,6 @@ fn pc_audio_windows_supports(said: PcAudio, process_loopback: bool) -> PcAudio {
     }
 }
 
-/// What Record Audio says under its name.
 fn about_pc_audio(current: PcAudio, process_loopback: bool) -> About {
     if !process_loopback {
         About::Caution("Game only audio requires Windows 11")
@@ -2429,7 +2219,6 @@ fn about_pc_audio(current: PcAudio, process_loopback: bool) -> About {
     }
 }
 
-/// Shown in the top bar beside the hotkey.
 pub fn hotkey_cap(hotkey: Hotkey) -> impl IntoElement {
     key_cap(hotkey.to_string())
 }
@@ -2458,8 +2247,7 @@ mod tests {
             About::Caution("Windows has no H.265 decoder installed")
         );
         assert!(matches!(about_codec(H265::Available), About::Plain(_)));
-        // The greyed-out button is built without a window, and without GPUI refusing a
-        // second hover style.
+        // verify disabled choice builds without duplicate hover panic
         let _ = choice_off("codec", "H.265");
     }
 
@@ -2528,7 +2316,6 @@ mod tests {
     #[test]
     fn check_for_updates_says_where_they_stand() {
         let version = SharedString::from("0.6.0");
-        // Applying outranks looking, which outranks a version waiting.
         assert_eq!(
             Updates::of(true, true, Some(&version), true),
             Updates::Updating
@@ -2548,7 +2335,6 @@ mod tests {
             Updates::Unchecked.button(),
             ("Check".into(), Some(UpdateAsked::Check))
         );
-        // Up to date looks again when pressed.
         assert_eq!(Updates::UpToDate.button().1, Some(UpdateAsked::Check));
         assert_eq!(Updates::Checking.button().1, None);
         assert_eq!(
@@ -2604,12 +2390,10 @@ mod tests {
     fn the_key_let_go_is_told_from_the_one_that_went_down() {
         let down = hotkey_from(false, true, false, false, "f7").unwrap();
         assert!(!down.hold, "a press names a key that is pressed");
-        // Whatever has become of the modifiers by then.
         assert!(is_key(down, "f7"));
         assert!(!is_key(down, "f8"));
         assert!(!is_key(down, "alt"));
         assert!(!is_key(down, "backspace"));
-        // Kept down, it is the same keys with the mark after them.
         assert_eq!(down.held().to_string(), "Alt+F7 (Hold)");
     }
 
@@ -2618,17 +2402,14 @@ mod tests {
         let mut hotkeys = Hotkeys::default();
         let recording = about_hotkey(Key::Record, &hotkeys);
         assert_eq!(about_hotkey(Key::Clip, &hotkeys), "");
-        // F7 clips, and held it records: only the clip key's row says more.
         hotkeys.record = hotkeys.clip.held();
         assert!(about_hotkey(Key::Clip, &hotkeys).contains("let go"));
         assert_eq!(about_hotkey(Key::Record, &hotkeys), recording);
-        // And the other way round.
         hotkeys.record = hotkeys.clip;
         hotkeys.clip = hotkeys.clip.held();
         assert_eq!(about_hotkey(Key::Clip, &hotkeys), "");
         let waits = about_hotkey(Key::Record, &hotkeys);
         assert!(waits.starts_with(recording) && waits.contains("let go"));
-        // Both held, or other keys, neither waits.
         hotkeys.record = hotkeys.clip;
         assert_eq!(about_hotkey(Key::Record, &hotkeys), recording);
     }
@@ -2643,8 +2424,6 @@ mod tests {
             taken(Key::Record, clip, &hotkeys).as_deref(),
             Some("F7 is the clip hotkey already. Pick another key.")
         );
-        // The other's keys held are another hotkey, and so are they pressed where
-        // the other is held.
         assert_eq!(taken(Key::Record, clip.held(), &hotkeys), None);
         let held = Hotkeys {
             clip,
@@ -2666,13 +2445,11 @@ mod tests {
 
     #[test]
     fn the_sidebar_lists_the_sections_in_the_page_s_order() {
-        // A section is gone to by its number, so the list must count as the sections do.
         for (place, section) in SECTIONS.into_iter().enumerate() {
             assert_eq!(section as usize, place, "{section:?}");
         }
         assert_eq!(SECTIONS[0], Section::Capture);
         assert_eq!(Section::System.title(), "System");
-        // Storage comes just before System, which stays last.
         assert_eq!(SECTIONS[SECTIONS.len() - 2], Section::Storage);
         assert_eq!(Section::Storage.title(), "Storage");
     }
@@ -2687,7 +2464,6 @@ mod tests {
             ]
         );
         assert_eq!(limits(Some(500)), limits(None));
-        // A size typed or written by hand is shown in its place, so it can be seen.
         assert_eq!(
             sizes(Some(300)).collect::<Vec<_>>(),
             [
@@ -2705,7 +2481,6 @@ mod tests {
         assert_eq!(typed("", "backspace"), Typed::Text(String::new()));
         assert_eq!(typed("50", "enter"), Typed::Done);
         assert_eq!(typed("50", "escape"), Typed::Cancel);
-        // Nothing but digits, never a 0 first, never past six.
         assert_eq!(typed("", "0"), Typed::Ignored);
         assert_eq!(typed("5", "a"), Typed::Ignored);
         assert_eq!(typed("5", "f5"), Typed::Ignored);
@@ -2721,32 +2496,26 @@ mod tests {
             total: 1000 * GB,
             free: 400 * GB,
         });
-        // The clips and then the rest of what is on the drive, whatever the limit.
         assert_eq!(bar_parts(100 * GB, drive), (0.1, 0.5));
         assert_eq!(bar_parts(0, drive), (0., 0.6));
         assert_eq!(bar_parts(100 * GB, None), (0., 0.));
-        // Clips that count for more than the drive says is used fill no more than that.
         assert_eq!(bar_parts(900 * GB, drive), (0.6, 0.));
     }
 
     #[test]
     fn every_section_has_its_turn_as_the_page_goes_down() {
-        // A page 2100 tall in a window 700 tall: the last two sections start further
-        // down than the page can go, and are never at the window's top.
+        // last two sections cannot reach viewport top
         let tops = [8., 250., 450., 700., 1000., 1300., 1600., 1750.];
         let (most, tall) = (1400., 700.);
         assert_eq!(section_at(&tops, 0., most, tall), 0);
         assert_eq!(section_at(&tops, 249.5, most, tall), 1);
         assert_eq!(section_at(&tops, most, most, tall), 7);
-        // A section a click brought to the top is the one marked, and still is a turn
-        // of the wheel later, but for the last of them: the rest follow it closely.
         for (section, top) in tops.iter().enumerate().take(6) {
             assert_eq!(section_at(&tops, *top, most, tall), section);
             if section < 5 {
                 assert_eq!(section_at(&tops, top + 40., most, tall), section);
             }
         }
-        // The two the page ends too soon for share what is left of the way down.
         assert_eq!(section_at(&tops, 1350., most, tall), 6);
         assert_eq!(section_at(&tops, 1390., most, tall), 7);
         let mut seen = vec![0];
@@ -2770,12 +2539,10 @@ mod tests {
     fn a_page_not_measured_or_all_in_view_is_at_its_first_section() {
         assert_eq!(section_at(&[], 0., 0., 0.), 0);
         assert_eq!(section_at(&[], 300., 1300., 700.), 0);
-        // The whole page shows: there is nowhere to go.
         assert_eq!(section_at(&[8., 250., 450.], 0., 0., 900.), 0);
-        // Scrolled past the end for a moment, as a window made taller leaves it.
+        // transient overscroll after window resize
         assert_eq!(section_at(&[8., 250., 450.], 400., 300., 500.), 2);
-        // The page ends with a section at the very top: there is no way left for the
-        // ones under it, which are marked only when clicked.
+        // max scroll lands exactly on a section top
         assert_eq!(section_at(&[8., 250., 450.], 250., 250., 300.), 1);
     }
 
@@ -2785,7 +2552,7 @@ mod tests {
             games.iter().map(|game| (*game).to_owned()).collect()
         };
         let open = named(&["Call of Duty: Black Ops 7", "Mini Metro"]);
-        // A game's folder of clips has lost what Windows forbids in a name.
+        // folder name strips invalid path chars
         let filed = named(&[
             "Battlefield 6",
             "Call of Duty Black Ops 7",
@@ -2801,7 +2568,6 @@ mod tests {
                 "Wardogs"
             ]
         );
-        // One excluded already is not offered again, however it is spelled.
         assert_eq!(
             excludable(&open, &filed, &named(&["mini metro", "Wardogs"])),
             ["Call of Duty: Black Ops 7", "Battlefield 6"]
@@ -2832,7 +2598,6 @@ mod tests {
         assert_eq!(bitrate_at(0.04), 15);
         assert_eq!(bitrate_at(0.5), 55);
         assert_eq!(bitrate_at(1.), 100);
-        // Both of the bitrates a display starts with are on it.
         assert_eq!(bitrate_at(15. / 90.), 25);
         assert_eq!(bitrate_at(40. / 90.), 50);
     }

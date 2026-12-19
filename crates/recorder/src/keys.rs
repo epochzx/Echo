@@ -1,15 +1,3 @@
-//! Hears the hotkeys (clip, and record) while a game has the keyboard. It registers for raw keyboard input
-//! on a hidden window, which Windows delivers to it alongside the foreground app: the key
-//! still reaches the game and any other program listening for it, and nothing is hooked.
-//!
-//! A hotkey on a mouse button (`Mouse4`) is heard the same way, from raw mouse input. That
-//! comes for every movement of the mouse too, so the mouse is registered only while one
-//! of the hotkeys is on one of its buttons (`set_mouse`).
-//!
-//! A hotkey that is held (`F7 (Hold)`) is heard by a timer on the same window, started as
-//! its keys go down and stopped as they are let go: a key that is down sends nothing
-//! dependable in between, as its repeating stops when another key is pressed.
-
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
@@ -29,46 +17,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result, w};
 
-/// Set on a key-up event; clear on key-down.
+// ri key break flag
 const KEY_UP: u16 = 1;
-/// The code Windows gives for parts of a multi-byte key sequence that are not keys.
+// sentinel vkey for multi-byte key sequences
 const NOT_A_KEY: u16 = 0xFF;
 
-/// What a raw mouse report says of each button a hotkey can be on: its flag going down
-/// and its flag coming up, in `MOUSE_BUTTONS`' order (middle, back, forward).
+// (down, up) raw mouse button flags: middle, x1, x2
 const MOUSE_FLAGS: [(u16, u16); 3] = [(0x10, 0x20), (0x40, 0x80), (0x100, 0x200)];
 
-/// Whether the mouse is registered for, which it is only while a hotkey is on it.
+// raw mouse registered only while mouse hotkey bound
 static MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// One hotkey listened for.
 struct Listener {
-    /// `None` while the hotkey is not listened for.
     tracker: Option<Tracker>,
-    /// The event to set when the hotkey is pressed, or has been held, as a raw handle.
+    // event handle signaled on trigger
     event: isize,
 }
 
 impl Listener {
-    /// When the hotkey's keys, being held, will have been down long enough.
     fn due(&self) -> Option<Instant> {
         self.tracker.as_ref().and_then(Tracker::due)
     }
 }
 
-/// The window procedure has no other way to reach its state.
+// accessed from window proc
 static LISTENERS: Mutex<Vec<Listener>> = Mutex::new(Vec::new());
 
-/// The hidden window, which the timers of hotkeys that are held belong to.
+// message-only window owning hold timers
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-/// A hotkey to listen for, and whether, pressed, it acts only as its key comes up: its
-/// keys are then another hotkey's too, which is held (`Hotkey::waits_for`).
+// (hotkey, waits for key-up due to shared hold hotkey)
 pub type Heard = (Hotkey, bool);
 
-/// Starts listening on the calling thread, which must then run a message loop. Each
-/// event is set each time the hotkey given with it is pressed, or for one that is held,
-/// each time it has been held long enough; an event given no hotkey is never set.
+// calling thread must run message loop
 pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
     *LISTENERS.lock().unwrap() = hotkeys
         .iter()
@@ -86,7 +67,7 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
             lpszClassName: class,
             ..Default::default()
         });
-        // A message-only window: never shown, never in the taskbar or Alt+Tab.
+        // message-only window
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
@@ -102,7 +83,7 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
             None,
         )?;
         WINDOW.store(window.0 as isize, Ordering::Release);
-        // Usage page 1, usage 6 is the keyboard. INPUTSINK delivers while unfocused.
+        // hid keyboard with input sink for background capture
         RegisterRawInputDevices(
             &[RAWINPUTDEVICE {
                 usUsagePage: 1,
@@ -117,7 +98,6 @@ pub fn listen(hotkeys: &[(Option<Heard>, HANDLE)]) -> Result<()> {
     Ok(())
 }
 
-/// Whether any of these hotkeys is on a button of the mouse.
 fn on_mouse<'a>(hotkeys: impl IntoIterator<Item = &'a Option<Heard>>) -> bool {
     hotkeys
         .into_iter()
@@ -125,14 +105,13 @@ fn on_mouse<'a>(hotkeys: impl IntoIterator<Item = &'a Option<Heard>>) -> bool {
         .any(|(hotkey, _)| hotkey.is_mouse())
 }
 
-/// Registers for the mouse, or no longer, when that changes. Its buttons are taken to
-/// come up as it is let go of: while it is not heard, one going down and up is not.
+// toggles raw mouse registration and releases mouse buttons on unregister
 fn set_mouse(wanted: bool) {
     if MOUSE.load(Ordering::Acquire) == wanted {
         return;
     }
     let window = HWND(WINDOW.load(Ordering::Acquire) as _);
-    // Usage page 1, usage 2 is the mouse. Never NOLEGACY: the game still gets it all.
+    // hid mouse without nolegacy so foreground app keeps input
     let device = RAWINPUTDEVICE {
         usUsagePage: 1,
         usUsage: 2,
@@ -141,7 +120,7 @@ fn set_mouse(wanted: bool) {
         } else {
             RIDEV_REMOVE
         },
-        // Taken off, it names no window.
+        // remove requires null hwnd target
         hwndTarget: if wanted { window } else { HWND::default() },
     };
     match unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) } {
@@ -155,10 +134,7 @@ fn set_mouse(wanted: bool) {
     }
 }
 
-/// Listens for different hotkeys from now on: one for each event `listen` was given, in
-/// that order. Called on the thread that listens. A hold under way ends with the hotkey
-/// it was of, and the keys that are down stay known, so a key still down from being set
-/// in the viewer is not heard as pressed again.
+// must be called on listener thread; preserves held key state
 pub fn rebind(hotkeys: &[Option<Heard>]) {
     let mut listeners = LISTENERS.lock().unwrap();
     for (index, (listener, hotkey)) in listeners.iter_mut().zip(hotkeys).enumerate() {
@@ -177,16 +153,14 @@ pub fn rebind(hotkeys: &[Option<Heard>]) {
     set_mouse(on_mouse(hotkeys));
 }
 
-/// Has the timer of the hotkey at `index` run out when its hold is `due`, and stops it
-/// when there is no hold to wait for.
 fn set_timer(index: usize, due: Option<Instant>) {
     let window = Some(HWND(WINDOW.load(Ordering::Acquire) as _));
-    // A timer is named by a number that is not zero.
+    // timer ids must be non-zero
     let timer = index + 1;
     unsafe {
         match due {
             Some(due) => {
-                // Rounded up, and never nothing: the timer is not to run out early.
+                // round up so timer never fires early
                 let wait = due.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
                 SetTimer(window, timer, wait, None);
             }
@@ -208,13 +182,10 @@ unsafe extern "system" fn window_proc(
         WM_TIMER => timer_ran_out(wparam.0.wrapping_sub(1)),
         _ => {}
     }
-    // Windows frees the raw input data in its default handling.
+    // default proc frees raw input
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// The timer of the hotkey at `index` ran out: its keys have been down long enough,
-/// unless they were let go as it did. The tracker's own clock says which; a timer that
-/// ran out early is set again for what is left.
 fn timer_ran_out(index: usize) {
     let mut listeners = LISTENERS.lock().unwrap();
     let Some(listener) = listeners.get_mut(index) else {
@@ -225,7 +196,7 @@ fn timer_ran_out(index: usize) {
     {
         let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
     }
-    // Stopped, or Windows would run it out again and again.
+    // stop or reschedule repeating windows timer
     set_timer(index, listener.due());
 }
 
@@ -250,7 +221,6 @@ fn input_event(input: HRAWINPUT) {
             heard(keyboard.VKey, keyboard.Flags & KEY_UP == 0);
         }
     } else if raw.header.dwType == RIM_TYPEMOUSE.0 {
-        // Most reports are the mouse moving, and say nothing of a button.
         let flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
         for (code, pressed) in mouse_buttons(flags) {
             heard(code, pressed);
@@ -258,8 +228,6 @@ fn input_event(input: HRAWINPUT) {
     }
 }
 
-/// The buttons a hotkey can be on that went down or came up in one mouse report, as key
-/// codes: one report can tell of several.
 fn mouse_buttons(flags: u16) -> impl Iterator<Item = (u16, bool)> {
     MOUSE_BUTTONS
         .into_iter()
@@ -272,11 +240,9 @@ fn mouse_buttons(flags: u16) -> impl Iterator<Item = (u16, bool)> {
         })
 }
 
-/// Whether Windows says the key is down now, for a tracker to catch up with a modifier
-/// whose coming up was never heard (`Tracker::catch_up`). Read only: nothing is sent.
+// polls live modifier state for missed key-up recovery
 fn down_now(code: u16) -> bool {
-    /// The left and the right Windows keys. Win has no code for either; the tracker counts
-    /// both as the left one.
+    // tracker collapses left and right win to left win
     const LEFT_WIN: u16 = 0x5B;
     const RIGHT_WIN: u16 = 0x5C;
     let down = |code: u16| unsafe { GetAsyncKeyState(i32::from(code)) } < 0;
@@ -286,10 +252,8 @@ fn down_now(code: u16) -> bool {
     }
 }
 
-/// One key went down, or up.
 fn heard(code: u16, pressed: bool) {
     let now = Instant::now();
-    // Every tracker is told of every key: each keeps its own count of what is held.
     for (index, listener) in LISTENERS.lock().unwrap().iter_mut().enumerate() {
         let was_due = listener.due();
         if let Some(tracker) = &mut listener.tracker {
@@ -298,7 +262,6 @@ fn heard(code: u16, pressed: bool) {
                 let _ = unsafe { SetEvent(HANDLE(listener.event as _)) };
             }
         }
-        // A hold has begun, or ended: early, or heard here before its timer ran out.
         if listener.due() != was_due {
             set_timer(index, listener.due());
         }
@@ -319,20 +282,17 @@ mod tests {
 
     use super::*;
 
-    /// A key few keyboards have, so nothing typed while the test runs is taken for it.
     const F24: u16 = 0x87;
 
     #[test]
     fn a_mouse_report_tells_of_the_buttons_a_hotkey_can_be_on() {
         let buttons = |flags| mouse_buttons(flags).collect::<Vec<_>>();
-        // The mouse moving, and the left and right buttons and the wheel, say nothing.
         assert_eq!(buttons(0), []);
         assert_eq!(buttons(0x01 | 0x02 | 0x04 | 0x08 | 0x400), []);
         assert_eq!(buttons(0x10), [(0x04, true)]);
         assert_eq!(buttons(0x20), [(0x04, false)]);
         assert_eq!(buttons(0x40 | 0x01), [(0x05, true)]);
         assert_eq!(buttons(0x200), [(0x06, false)]);
-        // One report can carry several.
         assert_eq!(buttons(0x80 | 0x100), [(0x05, false), (0x06, true)]);
         assert_eq!(
             Hotkey::parse("Mouse4").unwrap().key,
@@ -340,9 +300,7 @@ mod tests {
         );
     }
 
-    /// The mouse registered for on the real window, and taken off again: nothing is sent,
-    /// and nothing heard meanwhile is kept. ⚠️ It shares the listeners and the window with
-    /// the ignored test below: run together (`--include-ignored`), the two disturb each other.
+    // shares static window with ignored hold test
     #[test]
     fn the_mouse_is_registered_for_only_while_a_hotkey_is_on_it() {
         let registered = || {
@@ -381,7 +339,6 @@ mod tests {
         assert!(on_mouse(&[key("Ctrl+Mouse3"), None]));
     }
 
-    /// Runs the window's messages for `time`, as the recorder's own loop does.
     fn run_messages(time: Duration) {
         let until = Instant::now() + time;
         let mut message = MSG::default();
@@ -399,18 +356,11 @@ mod tests {
         }
     }
 
-    /// The timer itself, on the real window, with the key told to the listeners by hand:
-    /// no key is sent. One key is pressed for one event and held for the other, as the
-    /// clip and record keys can be. It listens to the keyboard for the ten seconds it
-    /// takes and keeps nothing. ⚠️ It hears the real keys too: Ctrl, Alt, Shift or Win
-    /// going down while it runs ends the hold it is waiting on, and it fails.
-    /// `cargo test -p echo-recorder a_key_held_sets_its_event -- --ignored`
     #[test]
     #[ignore = "listens to the keyboard for ten seconds, and fails if a modifier is pressed meanwhile"]
     fn a_key_held_sets_its_event_once_and_let_go_early_sets_the_other() {
         let [pressed, held] =
             [(); 2].map(|()| unsafe { CreateEventW(None, false, false, None) }.unwrap());
-        // Which of the two has been set since last asked: (pressed, held).
         let set = || {
             [pressed, held].map(|event| unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0)
         };
@@ -423,7 +373,6 @@ mod tests {
         let short = HOLD - Duration::from_millis(300);
         let over = Duration::from_millis(600);
 
-        // Let go early: the press, as the key comes up, and nothing after however long.
         heard(F24, true);
         run_messages(short);
         assert_eq!(set(), [false, false], "nothing while it is down");
@@ -432,8 +381,6 @@ mod tests {
         run_messages(over);
         assert_eq!(set(), [false, false], "the hold ended with it");
 
-        // Kept down, with other keys going down and up meanwhile: the hold, once, at two
-        // seconds, and nothing as the key comes up.
         heard(F24, true);
         run_messages(short);
         heard(u16::from(b'W'), true);
@@ -445,8 +392,6 @@ mod tests {
         heard(F24, false);
         assert_eq!(set(), [false, false], "once for each hold");
 
-        // Set as other keys while it is down: the hold ends with the key it was of, and
-        // the key pressed, no longer another's too, acts as it next goes down.
         heard(F24, true);
         rebind(&[
             Some((key, false)),

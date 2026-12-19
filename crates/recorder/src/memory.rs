@@ -1,11 +1,8 @@
-//! What this process holds, read for the tests that measure it.
-
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::BOOL;
 
-/// Windows' `PROCESS_MEMORY_COUNTERS_EX`, which the bindings keep behind a feature
-/// nothing else here needs.
+// mirrors windows memory counters struct without extra binding feature
 #[repr(C)]
 #[derive(Default)]
 struct MemoryCounters {
@@ -35,19 +32,17 @@ fn counters() -> MemoryCounters {
     counters
 }
 
-/// This process's private bytes, in MB: the figure Task Manager's "Commit size" gives.
-/// Memory asked for counts whether or not it was ever written to.
+// process commit size in mb
 pub fn private() -> f64 {
     counters().private as f64 / (1024.0 * 1024.0)
 }
 
-/// The most private bytes this process has held at once since it started, in MB.
+// peak process commit size in mb
 pub fn peak() -> f64 {
     counters().peak_pagefile as f64 / (1024.0 * 1024.0)
 }
 
-/// This process's working set, in MB: what of its memory is in the PC's memory now,
-/// the pages it shares with other programs included.
+// resident working set in mb
 pub fn working_set() -> f64 {
     counters().working_set as f64 / (1024.0 * 1024.0)
 }

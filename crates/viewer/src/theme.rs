@@ -1,5 +1,3 @@
-//! The window's colours and sizes, in one place.
-
 use std::sync::OnceLock;
 
 use gpui::{Rgba, rgb, rgba};
@@ -12,12 +10,10 @@ pub fn background() -> Rgba {
     rgb(0x0e0f13)
 }
 
-/// The top bar and cards: one step up from the background.
 pub fn panel() -> Rgba {
     rgb(0x16171c)
 }
 
-/// Controls sitting on a panel.
 pub fn raised() -> Rgba {
     rgb(0x202229)
 }
@@ -26,14 +22,12 @@ pub fn hover() -> Rgba {
     rgb(0x2a2d36)
 }
 
-/// The storage bar's other files on the drive, and their key dot: dark enough that the
-/// clips' blue laid over it stands out, still a step up from the track (`hover`).
+// storage bar non-clip usage and legend dot
 pub fn other_used() -> Rgba {
     rgb(0x4b4e5b)
 }
 
-/// The storage bar's key dot for the free part. A step brighter than the track it
-/// stands for (`hover`): a dot that small in the track's own colour looks darker.
+// brighter than track so small legend dot reads as same shade
 pub fn free_key() -> Rgba {
     rgb(0x3b3e4a)
 }
@@ -58,30 +52,26 @@ pub fn accent() -> Rgba {
     rgb(0x4f8cff)
 }
 
-/// Where a clip was saved, on a recording's timeline: a lighter blue than the trim
-/// handles it stands among.
+// recording timeline bookmark marker
 pub fn bookmark() -> Rgba {
     rgb(0x38bdf8)
 }
 
-/// The dot beside "Recording".
 pub fn recording() -> Rgba {
     rgb(0xef4444)
 }
 
-/// The red glow behind "Clipping desktop" in the top bar at its left, where a game's art
-/// would be, fading into the bar's own colour: the dot's red, an eighth of it over the bar.
+// top bar gradient behind desktop capture status
 pub fn desktop_glow() -> Rgba {
     rgb(0x301c21)
 }
 
-/// What the card of a session being recorded fades down into, where a clip's card has its
-/// picture, from black at its top: the accent, dimmed.
+// gradient bottom for active recording card
 pub fn recording_glow() -> Rgba {
     rgb(0x13223d)
 }
 
-/// What the card of a clip being saved fades down into, the same way: grey.
+// gradient bottom for saving clip card
 pub fn saving_glow() -> Rgba {
     rgb(0x34363e)
 }
@@ -90,24 +80,19 @@ pub fn problem() -> Rgba {
     rgb(0xf87171)
 }
 
-/// The line under a setting's name when it warns: of what this PC cannot do, or of what
-/// the choice made costs.
 pub fn caution() -> Rgba {
     rgb(0xfbad3c)
 }
 
-/// A clip made smaller: the size of a compressed clip on its card, and what compressing
-/// is reckoned to bring a clip down to.
+// compressed clip size text
 pub fn smaller() -> Rgba {
     rgb(0x4ade80)
 }
 
-/// A favourite's star: on its card, and in its menu.
 pub fn favourite() -> Rgba {
     rgb(0xfacc15)
 }
 
-/// Behind a clip's length, over its picture.
 pub fn badge() -> Rgba {
     rgba(0x000000b8)
 }
@@ -116,12 +101,10 @@ pub fn close_hover() -> Rgba {
     rgb(0xc42b1c)
 }
 
-/// The font Windows 11 keeps its own icons in, and Windows 10's fallback.
+// win11 icon font with win10 fallback
 const FLUENT_ICONS: &str = "Segoe Fluent Icons";
 const MDL2_ICONS: &str = "Segoe MDL2 Assets";
 
-/// The system icon font: Windows 11's Segoe Fluent Icons when installed, falling back to
-/// Windows 10's Segoe MDL2 Assets (every icon Echo uses exists in both).
 pub fn icons() -> &'static str {
     static FONT: OnceLock<&'static str> = OnceLock::new();
     FONT.get_or_init(|| {
@@ -133,7 +116,6 @@ pub fn icons() -> &'static str {
     })
 }
 
-/// Whether Windows has a font family of this exact name installed.
 fn font_installed(name: &str) -> bool {
     unsafe extern "system" fn found(
         _: *const LOGFONTW,
@@ -142,7 +124,7 @@ fn font_installed(name: &str) -> bool {
         found: LPARAM,
     ) -> i32 {
         unsafe { *(found.0 as *mut bool) = true };
-        // Stop on the first matching face.
+        // stop enumeration on first match
         0
     }
 

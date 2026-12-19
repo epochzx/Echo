@@ -1,8 +1,3 @@
-//! The clips asked for and not yet in the library, as the note lists them for the viewer's
-//! cards: listed when the key is pressed, given their file when their save starts, and
-//! taken off once it ends, however it ends. The saver's thread changes the list and only
-//! the run loop writes the note, so each change sets an event the run loop waits on.
-
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -12,15 +7,14 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 pub struct Saved {
     clips: Mutex<Clips>,
-    /// An auto-reset event set at each change the saver makes. Kept as a number, which
-    /// crosses threads.
+    // auto-reset event handle stored as isize for thread safety
     changed: isize,
 }
 
 #[derive(Default)]
 struct Clips {
     next: u64,
-    /// The oldest asked for first.
+    // oldest first
     listed: Vec<Saving>,
 }
 
@@ -48,8 +42,7 @@ impl Saved {
         HANDLE(self.changed as _)
     }
 
-    /// The event set when the saver has changed the list. `None` if it could not be made,
-    /// when the note catches up at the recorder's next change of its own.
+    // signaled on saver list change
     pub fn changed(&self) -> Option<HANDLE> {
         (self.changed != 0).then(|| self.event())
     }
@@ -64,8 +57,7 @@ impl Saved {
         self.clips.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lists a clip of `game`, `length` milliseconds long, just asked for. Called by the
-    /// run loop, which writes the note itself. Gives what the saver knows it by.
+    // length in ms, called on run loop without signaling event
     pub fn asked(&self, game: &str, length: u64) -> u64 {
         let mut clips = self.clips();
         let id = clips.next;
@@ -79,11 +71,9 @@ impl Saved {
         id
     }
 
-    /// The clip's save has started, into what will be `file`.
     pub fn started(&self, id: u64, file: &Path) {
         let file = file.to_string_lossy();
-        // A longer name would not fit the note; the card goes when the clip is saved all
-        // the same, only not the moment its file is there.
+        // omit paths too long for status note
         if file.chars().count() > PICTURE_PATH {
             return;
         }
@@ -93,13 +83,11 @@ impl Saved {
         self.tell();
     }
 
-    /// The clip's save has ended: it is in the library, or it never will be.
     pub fn ended(&self, id: u64) {
         self.clips().listed.retain(|clip| clip.id != id);
         self.tell();
     }
 
-    /// What the note lists: the oldest asked for, as many as fit.
     pub fn listed(&self) -> Vec<Saving> {
         self.clips()
             .listed
@@ -126,7 +114,7 @@ mod tests {
         let first = saved.asked("Alpha", 300_000);
         let second = saved.asked("Alpha", 30_000);
         assert_ne!(first, second);
-        // The run loop writes the note itself for a key.
+        // run loop writes note directly without event
         assert_ne!(unsafe { WaitForSingleObject(changed, 0) }, WAIT_OBJECT_0);
         let file = PathBuf::from(r"D:\Echo\Clips\Alpha\Alpha 2026-12-14 21-32-32.mp4");
         saved.started(first, &file);

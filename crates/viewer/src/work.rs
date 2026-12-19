@@ -1,15 +1,10 @@
-//! Work on clips' files that the viewer is not to be ended in the middle of: a clip being
-//! saved, cropped, compressed or restored, whoever asked for it and whatever the window
-//! shows by now.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
 
-/// Held for as long as a piece of it goes on.
+// active file operation guard, blocks updates until dropped
 pub struct Work(());
 
-/// Work begins, and goes on until what is given back is dropped.
 #[must_use = "the work is over once this is dropped"]
 pub fn begin() -> Work {
     UNDER_WAY.fetch_add(1, Ordering::AcqRel);
@@ -22,7 +17,6 @@ impl Drop for Work {
     }
 }
 
-/// Whether any of it is going on.
 pub fn under_way() -> bool {
     UNDER_WAY.load(Ordering::Acquire) > 0
 }
@@ -37,7 +31,7 @@ mod tests {
         assert!(under_way());
         drop(one);
         assert!(under_way());
-        // Not that none is after: other tests save clips beside this one.
+        // other tests may run concurrently so cannot assert false after drop
         drop(other);
     }
 }

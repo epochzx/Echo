@@ -1,47 +1,36 @@
-//! The replay buffer: the most recent stretch of compressed frames, so a clip of what just
-//! happened can be written at any moment. The newest [`MEMORY`] of it is held in memory, and
-//! a longer buffer keeps the rest on the drive; one set to be kept on the drive has only
-//! the newest keyframe interval in memory.
-
 use std::collections::VecDeque;
 
 use crate::clock::SECOND;
 use crate::spill::{Held, Spill};
 
-/// The most of a buffer held in memory. Unless the buffer is set to be kept on the drive,
-/// a clip of no more than this is written from memory alone, and nothing of it ever goes
-/// to the drive.
+// max replay buffer duration kept in ram before spilling to disk
 pub const MEMORY: i64 = echo_core::config::MEMORY_SECONDS as i64 * SECOND;
 
 pub use crate::bytes::Bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame<T> {
-    /// Presentation time in 100 ns units.
+    // presentation time in 100 ns units
     pub time: i64,
     pub keyframe: bool,
     pub payload: T,
 }
 
-/// Holds at least `window` of frames, and always starts on a keyframe, because a video
-/// cannot be cut anywhere else without re-encoding. It therefore runs up to one keyframe
-/// interval longer than the window.
+// always starts on keyframe so spans up to one gop longer than window
 pub struct ReplayBuffer {
-    /// The newest frames, in memory: at least `memory` of them, starting on a keyframe.
     frames: VecDeque<Frame<Bytes>>,
     memory: i64,
     window: i64,
-    /// The frames older than those, while the window is longer than memory holds.
+    // frames older than ram window
     older: Option<Spill>,
-    /// Shown every frame as it is pushed, while the session is recorded whole.
+    // receives every pushed frame during session recording
     tap: Option<Tap<Bytes>>,
 }
 
-/// Something that is shown every frame a buffer is given, until it says it wants no more.
+// frame observer returning false to detach
 pub type Tap<T> = Box<dyn FnMut(&Frame<T>) -> bool + Send>;
 
 impl ReplayBuffer {
-    /// A buffer held in memory whole.
     pub fn new(window: i64) -> Self {
         Self {
             frames: VecDeque::new(),
@@ -52,9 +41,7 @@ impl ReplayBuffer {
         }
     }
 
-    /// A buffer that holds `memory` of its `window` in memory and gives `older` the rest.
-    /// With a `memory` of 0 that is the newest keyframe and what follows it. Should the
-    /// drive give out, memory holds up to [`MEMORY`] from then on.
+    // memory=0 keeps only current gop in ram, falls back to ram cap on disk failure
     pub fn spilling(window: i64, memory: i64, older: Spill) -> Self {
         Self {
             memory: memory.min(window),
@@ -63,9 +50,7 @@ impl ReplayBuffer {
         }
     }
 
-    /// Has `tap` shown every frame pushed from now on, in place of any tap before it. It
-    /// is let go the first time it answers false. Whoever holds the buffer's lock across
-    /// this and a read of what the buffer holds misses no frame and sees none twice.
+    // replaces active tap, hold lock across tap and read for gapless handoff
     pub fn tap(&mut self, tap: Tap<Bytes>) {
         self.tap = Some(tap);
     }
@@ -74,8 +59,6 @@ impl ReplayBuffer {
         self.tap = None;
     }
 
-    /// The frames held from the newest keyframe on: the least a file can start with and
-    /// still show the present. None before the first keyframe.
     pub fn since_keyframe(&self) -> Vec<Frame<Bytes>> {
         let Some(newest) = self.frames.iter().rposition(|frame| frame.keyframe) else {
             return Vec::new();
@@ -97,9 +80,7 @@ impl ReplayBuffer {
             self.older = None;
             self.memory = MEMORY.min(self.window);
         }
-        // The newest keyframe that is a full `memory` old starts what memory holds;
-        // everything before it goes to the drive, or, held in memory whole, can no
-        // longer be part of a clip.
+        // spill or drop frames before newest keyframe at least memory old
         let cutoff = time - self.memory;
         let mut start = None;
         for (index, frame) in self.frames.iter().enumerate() {
@@ -118,7 +99,7 @@ impl ReplayBuffer {
                 }
             }
         }
-        // A window not much longer than memory can be in memory whole.
+        // clear spill when ram already covers full window
         if let Some(older) = &self.older
             && self
                 .frames
@@ -129,8 +110,6 @@ impl ReplayBuffer {
         }
     }
 
-    /// The frames a clip saved now would hold, oldest first, starting on a keyframe:
-    /// those on the drive where the buffer is that long, then those in memory.
     pub fn snapshot(&self) -> Vec<Frame<Held>> {
         let older = self.older.as_ref().map_or_else(Vec::new, Spill::held);
         let newer = self.frames.iter().map(|frame| Frame {
@@ -150,12 +129,10 @@ impl ReplayBuffer {
 mod tests {
     use super::*;
 
-    /// A frame's bytes, which say its time.
     fn bytes(time: i64) -> Bytes {
         time.to_le_bytes().as_slice().into()
     }
 
-    /// Pushes frames 1 apart from `from` to `to`, with a keyframe every `gop`.
     fn fill(buffer: &mut ReplayBuffer, from: i64, to: i64, gop: i64) {
         for time in from..=to {
             buffer.push(time, time % gop == 0, bytes(time));
@@ -177,7 +154,6 @@ mod tests {
     fn starts_on_the_newest_keyframe_a_full_window_old() {
         let mut buffer = ReplayBuffer::new(30);
         fill(&mut buffer, 0, 65, 10);
-        // 65 - 30 = 35, and the newest keyframe at or before 35 is 30.
         assert_eq!(times(&buffer), (30..=65).collect::<Vec<_>>());
     }
 
@@ -242,9 +218,7 @@ mod tests {
             frame.time < 7
         }));
         fill(&mut buffer, 5, 9, 10);
-        // Nothing from before it was there, and nothing after it answered false at 7.
         assert_eq!(*seen.lock().unwrap(), vec![5, 6, 7]);
-        // The buffer holds every frame all the same.
         assert_eq!(times(&buffer), (0..=9).collect::<Vec<_>>());
 
         let record = Arc::clone(&seen);
@@ -278,7 +252,6 @@ mod tests {
         assert!(ReplayBuffer::new(30).snapshot().is_empty());
     }
 
-    /// A scratch capture folder for a buffer that spills, and its recording's folder.
     fn spilling(name: &str, window: i64, memory: i64) -> (ReplayBuffer, std::path::PathBuf) {
         use crate::spill::Folder;
         let library =
@@ -300,7 +273,6 @@ mod tests {
                 assert_eq!(held, (held[0]..=time).collect::<Vec<_>>(), "at {time}");
             }
         }
-        // Memory holds its own 30 and no more than a keyframe gap over.
         assert_eq!(buffer.frames.front().unwrap().time, 270);
         let clip = buffer.snapshot();
         assert_eq!(clip.first().unwrap().time, 200);
@@ -317,7 +289,6 @@ mod tests {
         for time in 0..=200 {
             buffer.push(time, time % 10 == 0, bytes(time));
             assert_eq!(buffer.frames.front().unwrap().time, time / 10 * 10);
-            // A session's file can start on it all the same.
             assert_eq!(buffer.since_keyframe().len() as i64, time % 10 + 1);
             let held = times(&buffer);
             assert_eq!(held, (held[0]..=time).collect::<Vec<_>>(), "at {time}");
@@ -337,7 +308,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let (mut buffer, library) = spilling("gave-out", 30, 0);
-        // The folder taken away under it: no file can be made.
+        // force disk write failure
         std::fs::remove_dir_all(library.join(crate::spill::FOLDER)).unwrap();
         fill(&mut buffer, 0, 20, 10);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -346,7 +317,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         fill(&mut buffer, 21, 45, 10);
-        // What was on its way to the drive is gone, and everything since is held.
         assert_eq!(times(&buffer), (20..=45).collect::<Vec<_>>());
         fill(&mut buffer, 46, 200, 10);
         assert_eq!(times(&buffer), (170..=200).collect::<Vec<_>>());
@@ -354,13 +324,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&library);
     }
 
-    /// A 30 s buffer in memory, given frames of the sizes a game's are: a keyframe each
-    /// second five times the rest, the rest between a third and three times their mean, and
-    /// scenes that swing from calm to busy and back every 20 s, at 50 Mbps on the whole.
-    /// What the process holds beyond the frames themselves is what keeping them loses to
-    /// frames of every size coming and going. They are kept as the encoder keeps them, in
-    /// blocks, or with `ECHO_TEST_HEAP=1` each on the heap.
-    /// `ECHO_TEST_MINUTES` of frames (10 otherwise), given as fast as they can be.
     #[test]
     #[ignore = "churns 30 s of 50 Mbps through memory for minutes of frames; prints numbers"]
     fn what_frames_of_every_size_cost_the_heap() {
@@ -376,7 +339,7 @@ mod tests {
         let start = crate::memory::private();
         let mut buffer = ReplayBuffer::new(30 * SECOND);
         let scratch = vec![7_u8; (MEAN * 12.0) as usize];
-        // The same frames every run.
+        // deterministic xorshift64
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut random = move || {
             seed ^= seed << 13;
@@ -390,8 +353,7 @@ mod tests {
             let keyframe = number % FPS == 0;
             let scene =
                 1.0 + 0.7 * (time as f64 / (20 * SECOND) as f64 * std::f64::consts::TAU).sin();
-            // Keyframes come to a twelfth of the bits: the rest are spread around a mean
-            // that leaves 50 Mbps on the whole.
+            // weighted to average 50 mbps with keyframes at 1/12 of total bits
             let size = if keyframe {
                 MEAN * 5.0 * scene * (0.8 + 0.4 * random())
             } else {
@@ -426,8 +388,7 @@ mod tests {
         );
     }
 
-    /// Which heap Windows gave the process, by the signature each kind keeps 16 bytes in.
-    /// ⚠️ Undocumented, so only ever printed.
+    // undocumented windows heap signature at offset 16, diagnostic only
     fn heap_kind() -> &'static str {
         let heap = unsafe { windows::Win32::System::Memory::GetProcessHeap() }.unwrap();
         match unsafe { (heap.0 as *const u32).add(4).read() } {
@@ -437,12 +398,6 @@ mod tests {
         }
     }
 
-    /// A buffer of five minutes at 50 Mbps, of made-up frames given at ten times their
-    /// pace, then saved as a clip: what the process holds while it is full and while the
-    /// clip is written from the drive, and that the clip is whole. `ECHO_TEST_FOLDER`
-    /// says which drive (the temporary folder's otherwise); everything is deleted.
-    /// `ECHO_TEST_MEMORY=0` keeps all but the newest second on the drive, as the settings'
-    /// Disk does.
     #[test]
     #[ignore = "writes 2 GB to ECHO_TEST_FOLDER's drive, and a 2 GB clip, for a minute"]
     fn a_long_buffer_holds_its_memory_alone_and_saves_whole() {
@@ -454,7 +409,6 @@ mod tests {
 
         const FPS: i64 = 60;
         const SIZE: usize = 50_000_000 / 8 / FPS as usize;
-        // `ECHO_TEST_MINUTES` for another length: 13 is a clip past 4 GB, 0.5 is 30 s.
         let minutes: f64 = std::env::var("ECHO_TEST_MINUTES")
             .ok()
             .and_then(|minutes| minutes.parse().ok())
@@ -480,7 +434,7 @@ mod tests {
             let time = number * SECOND / FPS;
             let payload: Bytes = vec![(number % 251) as u8; SIZE].into();
             buffer.push(time, number % FPS == 0, payload);
-            // Ten times the pace a game gives them.
+            // 10x real-time pace
             let due = Duration::from_micros((number as u64 + 1) * 1_000_000 / (10 * FPS as u64));
             if let Some(wait) = due.checked_sub(began.elapsed()) {
                 std::thread::sleep(wait);
@@ -551,8 +505,6 @@ mod tests {
 
     #[test]
     fn a_window_memory_can_hold_keeps_nothing_on_the_drive() {
-        // 32 with keyframes 10 apart: memory starts at the keyframe 30 to 40 back, which
-        // is also a full window back from time to time.
         let (mut buffer, library) = spilling("short", 32, 30);
         fill(&mut buffer, 0, 99, 10);
         let older = buffer.older.as_ref().unwrap().held();

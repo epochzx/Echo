@@ -1,7 +1,3 @@
-//! Screen capture through Windows.Graphics.Capture. Windows composes the monitor's picture,
-//! cursor included, and hands over each new frame as a GPU texture. Nothing runs inside the
-//! game being shown.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +18,7 @@ use crate::convert::CursorOverlay;
 use crate::duplication::{Duplication, DuplicationTarget};
 use crate::gpu::Gpu;
 
-/// Frames Windows may have out at once. One kept as the newest picture and one arriving.
+// one held as latest frame, one incoming
 const POOL_FRAMES: i32 = 2;
 
 pub enum Capture {
@@ -30,16 +26,15 @@ pub enum Capture {
         session: GraphicsCaptureSession,
         pool: Direct3D11CaptureFramePool,
         token: i64,
-        /// Set once Windows says the display captured has gone.
+        // set when captured display closes
         closed: Arc<AtomicBool>,
     },
     Duplication(Duplication),
 }
 
-/// A monitor or a window that can be captured, before capture starts.
 pub struct Source {
     item: GraphicsCaptureItem,
-    /// Whether it is a whole display. A window that closes is the game's to follow.
+    // true for monitor, false for window
     display: bool,
     pub width: u32,
     pub height: u32,
@@ -58,8 +53,7 @@ impl Source {
         })
     }
 
-    /// One window alone, whatever is in front of it. The picture is the size the window is
-    /// now; a window that changes size afterwards is cut or padded to it.
+    // captures window at current size, later resizes are cropped or padded
     pub fn window(window: HWND) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window)? };
@@ -74,15 +68,7 @@ impl Source {
 }
 
 impl Capture {
-    /// Starts capturing. `on_frame` gets each frame's texture and its time in 100 ns units
-    /// on the system's monotonic clock. The texture keeps that picture until the next call,
-    /// so it can be kept and shown again while the screen stands still.
-    ///
-    /// `min_interval` (100 ns units) asks Windows not to deliver frames closer together
-    /// than that; older Windows ignores it and delivers every frame.
-    ///
-    /// Fails rather than show the yellow capture border, which would sit over the game and
-    /// in anything else recording the screen.
+    // times in 100 ns qpc units, texture stays valid until next callback, fails if border cannot hide
     pub fn start(
         gpu: &Gpu,
         source: &Source,
@@ -98,7 +84,7 @@ impl Capture {
         )?;
         let session = pool.CreateCaptureSession(&source.item)?;
 
-        // Windows only honours the request to drop the border after this access call.
+        // required before windows honors borderless flag
         let _ = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
             .and_then(|request| request.join());
         let _ = session.SetIsBorderRequired(false);
@@ -109,13 +95,12 @@ impl Capture {
                  cannot turn it off",
             ));
         }
-        // Cursor capture is on by default; Windows 10 older than 2004 lacks this setter.
+        // older windows 10 lacks cursor capture setter
         let _ = session.SetIsCursorCaptureEnabled(true);
         let _ = session.SetMinUpdateInterval(TimeSpan {
             duration: min_interval,
         });
 
-        // The callback, and the frame whose texture it was last given.
         let state = Mutex::new((on_frame, None::<Direct3D11CaptureFrame>));
         let token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
@@ -124,9 +109,9 @@ impl Capture {
             let Some(pool) = pool.as_ref() else {
                 return Ok(());
             };
-            // Always take the frame, or the pool fills and Windows stops delivering.
+            // must drain pool or windows stalls delivery
             let frame = pool.TryGetNextFrame()?;
-            // If the previous frame is still being handled, this one is dropped.
+            // drop frame if previous callback still running
             let Ok(mut state) = state.try_lock() else {
                 return frame.Close();
             };
@@ -135,15 +120,14 @@ impl Capture {
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
             on_frame(&texture, time);
-            // Windows reuses a frame's texture once the frame is closed. Closing the one
-            // before only now is what keeps the newest texture good until the next arrives.
+            // keep previous frame open until next arrives so texture stays valid
             match held.replace(frame) {
                 Some(previous) => previous.Close(),
                 None => Ok(()),
             }
         }))?;
 
-        // A display that goes sends no more frames, which is also how a still screen looks.
+        // closed event distinguishes removed display from still screen
         let closed = Arc::new(AtomicBool::new(false));
         if source.display {
             let gone = Arc::clone(&closed);
@@ -165,8 +149,7 @@ impl Capture {
         })
     }
 
-    /// Starts capturing a display through DXGI Desktop Duplication (used on Windows 10,
-    /// where `Windows.Graphics.Capture` cannot turn off its yellow capture border).
+    // dxgi desktop duplication fallback for windows 10 without borderless wgc
     pub fn start_duplication(
         gpu: &Gpu,
         target: DuplicationTarget,
@@ -177,8 +160,7 @@ impl Capture {
         )?))
     }
 
-    /// True when the capture backend stopped on its own (for example, the display captured
-    /// has gone, or a display mode change under Desktop Duplication).
+    // true when backend stopped on display removal or mode change
     pub fn ended(&self) -> bool {
         match self {
             Self::Wgc { closed, .. } => closed.load(Ordering::Acquire),
@@ -186,8 +168,7 @@ impl Capture {
         }
     }
 
-    /// True when it stopped because the display's resolution changed or the display was
-    /// turned, under Desktop Duplication.
+    // true on dxgi duplication resolution or rotation change
     pub fn display_changed(&self) -> bool {
         match self {
             Self::Wgc { .. } => false,

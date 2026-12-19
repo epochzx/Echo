@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 echo-core = { path = "../core" }
-# Named by the code the `implement` macro writes. The same crate `windows` is built on.
+# needed by windows implement macro
 windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [
     "Foundation",

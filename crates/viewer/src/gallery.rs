@@ -1,7 +1,3 @@
-//! The clip gallery: every clip in the library as a card, newest first, under a heading
-//! for each day, below a toolbar that narrows them to one game, orders them, and acts on
-//! the ones selected. Only the rows on screen are built, and only their pictures are loaded.
-
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Range, RangeInclusive};
@@ -36,43 +32,36 @@ use crate::widgets::{
 };
 use crate::{favourites, files, folders, format, logo, theme};
 
-/// Space around the grid and between cards.
 const EDGE: f32 = 24.;
 const GAP: f32 = 16.;
-/// Height of the toolbar over the clips.
 const TOOLBAR: f32 = 46.;
-/// A card is never narrower than this; the window's width decides how many fit in a row.
+// minimum card width determining column count
 const NARROWEST_CARD: f32 = 280.;
-/// Height of a card below its picture.
+// card footer height
 const CAPTION: f32 = 62.;
-/// How round the top of a card's picture is: the card's own corner (`rounded_lg`, 8) less
-/// its border, since the card's rounding does not clip what is inside it.
+// card corner radius minus border since border does not clip children
 const PICTURE_CORNER: f32 = 7.;
 const HEADING: f32 = 44.;
-/// Decoded pictures kept ready. Each is about half a megabyte.
+// max decoded thumbnails cached in memory
 const PICTURES_KEPT: usize = 96;
-/// Rows built beyond the edges of the window, so scrolling does not show them appearing.
+// extra pixel height rendered offscreen for smooth scrolling
 const OVERDRAW: f32 = 400.;
-/// Clip lengths are read this many files at a time, so the first show up at once.
+// batch size for background metadata reads
 const LENGTHS_AT_A_TIME: usize = 48;
 
 pub struct Gallery {
     library: Library,
-    /// Every clip in the library, newest first, as last read.
+    // all clips, newest first
     all: Vec<ClipFile>,
-    /// The clips shown: `all` narrowed to one game if asked, in the order asked for.
+    // filtered and sorted clips
     clips: Vec<ClipFile>,
-    /// The one game whose clips are shown, or every game's.
     game: Option<String>,
     sort: Sort,
     selected: HashSet<PathBuf>,
-    /// The clip a click last selected, where a Shift click's run of clips starts. Only
-    /// good while it is still selected and shown, which is checked when it is used.
+    // shift-click range selection anchor
     anchor: Option<PathBuf>,
-    /// The toolbar list that is dropped down.
     choosing: Option<Choosing>,
-    /// Where the toolbar's two list buttons are, so a press on one is not taken for a
-    /// press outside its list.
+    // toolbar dropdown trigger bounds to ignore clicks on toggle button
     choosers: [Rc<Cell<Bounds<Pixels>>>; 2],
     days: Vec<Day>,
     today: Date,
@@ -80,90 +69,64 @@ pub struct Gallery {
     columns: usize,
     row_height: Pixels,
     list: ListState,
-    /// False until the library has been read once.
     listed: bool,
     pictures: HashMap<PathBuf, Picture>,
-    /// What each clip's file says about it: how long it runs and whether it was trimmed.
+    // cached duration, edit flags, and mute state per clip
     about: HashMap<PathBuf, About>,
-    /// A clip is being made to play elsewhere as it plays here (`settle_sounds`).
+    // background audio mute settling in progress
     settling: bool,
-    /// The clips this was tried on, by what was muted in them then: not tried again until
-    /// that changes.
+    // last settled mute mask per clip to avoid retries
     tried: HashMap<PathBuf, u8>,
-    /// Those that were open when it was, tried again at the window's next look.
+    // clips skipped while open, retried on next poll
     open: HashSet<PathBuf>,
-    /// Each game's logo, keyed by its clip folder name; `None` once looked for and not found.
+    // cached game logos by folder name, none if lookup missed
     logos: HashMap<String, Option<Arc<RenderImage>>>,
-    /// Games whose logos are being read off the window's thread right now.
     loading_logos: HashSet<String>,
     thumbnails: Thumbnails,
     cache: Entity<PictureCache>,
     drag: Option<ScrollDrag>,
-    /// The middle button held over the clips, moving them.
     autoscroll: Option<Autoscroll>,
-    /// The clip whose menu is open, and where on the window the menu's corner is.
     menu: Option<(PathBuf, Point<Pixels>)>,
-    /// The clip being compressed, or waiting to be: its card says so where its size is,
-    /// and it is neither played nor deleted meanwhile.
+    // active compression target, blocks play and delete
     compressing: Option<PathBuf>,
-    /// The clips the window is doing something else to, which are held as one being
-    /// compressed is.
+    // clips undergoing crop, save, or restore
     busy: Vec<(PathBuf, Doing)>,
-    /// Why the last thing asked of a clip's menu did not happen.
     problem: Option<SharedString>,
-    /// The session being recorded whole, which has a card until its file is a clip.
     recording: Option<Recording>,
-    /// The clips the recorder is saving, newest first, which have cards until their files
-    /// are listed.
     saving: Vec<SavingClip>,
-    /// Those the recorder no longer lists, kept until the folders have been read since,
-    /// with the number of that reading: the card goes as the clip comes, never before.
+    // finished saves kept with target scan generation until folder scan catches up
     leaving: Vec<(SavingClip, u64)>,
-    /// How many times the folders have been asked to be read, and the newest reading
-    /// shown: one that comes back after a newer one is dropped.
+    // folder scan generation counters to drop stale results
     readings: u64,
     shown_reading: u64,
-    /// The cards that are not clips, in the order shown: the recording's and the clips
-    /// being saved, those of the game narrowed to alone.
+    // active recording and saving cards matching current filter
     live_cards: Vec<LiveCard>,
-    /// Where those cards go among the clips shown, when there are any.
     live: Option<Live>,
-    /// Hears the clip folders change. `None` while they cannot be heard, when they are
-    /// read at each of the window's looks instead.
+    // folder watcher, falls back to polling when none
     watch: Option<folders::Watch>,
-    /// What each watch tells of a change, heard by `_hearing`.
     changed: mpsc::UnboundedSender<()>,
     _hearing: Task<()>,
     reading_lengths: Option<Task<()>>,
     _pictures_made: Task<()>,
 }
 
-/// A session being recorded whole, as its card says it.
 #[derive(Clone)]
 pub struct Recording {
-    /// What its file is filed under: the game's title, or "Desktop".
     pub game: String,
-    /// The game's logo, when there is a game and it has given one.
     pub logo: Option<Arc<RenderImage>>,
-    /// The key that ends the recording, if one does.
     pub stop: Option<Hotkey>,
 }
 
-/// A clip the recorder is saving, as its card says it.
 #[derive(Clone)]
 pub struct SavingClip {
-    /// What the recorder knows it by.
     pub id: u64,
-    /// What it is filed under: the game's title, or "Desktop".
     pub game: String,
     pub length: Duration,
-    /// The file it will be, once its save has started.
+    // output path once save starts
     pub file: Option<PathBuf>,
-    /// The game's logo, while it is the game being played and has given one.
     pub logo: Option<Arc<RenderImage>>,
 }
 
-/// A card that is not a clip.
 #[derive(Clone)]
 enum LiveCard {
     Recording(Recording),
@@ -179,24 +142,21 @@ impl LiveCard {
     }
 }
 
-/// Where the card of the session being recorded goes: it is the newest thing there is, so
-/// before the clips, or after them when the oldest come first.
+// placement of live cards relative to clips
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Live {
     First,
     Last,
 }
 
-/// A run of the clips shown that share a heading: a day's, or all of them when they are
-/// not in order of time.
+// group of clips sharing heading
 struct Day {
     label: SharedString,
-    /// Where its clips start among those shown.
+    // start index in clips
     first: usize,
     clips: usize,
 }
 
-/// The order clips are shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Sort {
     #[default]
@@ -204,7 +164,7 @@ enum Sort {
     Oldest,
     Largest,
     Smallest,
-    /// The favourites alone, newest first.
+    // favourites only, newest first
     Favourite,
 }
 
@@ -227,20 +187,17 @@ impl Sort {
         }
     }
 
-    /// Whether clips in this order fall into days.
     fn by_day(self) -> bool {
         matches!(self, Self::Newest | Self::Oldest)
     }
 }
 
-/// One of the toolbar's two lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choosing {
     Game = 0,
     Sort = 1,
 }
 
-/// A line picked from one of the toolbar's lists.
 #[derive(Clone)]
 enum Pick {
     Game(Option<String>),
@@ -249,50 +206,39 @@ enum Pick {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Row {
-    /// The heading for the day at this index.
     Day(usize),
-    /// The clips at these indexes, side by side.
     Clips(Range<usize>),
-    /// The clips at the first indexes, which may be none, and the cards that are not
-    /// clips at the second (`Gallery::live_cards`) before or after them.
+    // clip range, live placement, and live_cards range
     Live(Range<usize>, Live, Range<usize>),
 }
 
 enum Picture {
-    /// Asked for; not made yet.
     Waiting,
     Ready(PathBuf),
-    /// The clip would not give up a picture. Not asked for again.
+    // thumbnail extraction failed, do not retry
     Missing,
 }
 
-/// A clip was clicked, to be played.
 pub struct Open(pub ClipFile);
 
 impl EventEmitter<Open> for Gallery {}
 
-/// Compress was picked from a clip's menu.
 pub struct Compress(pub ClipFile);
 
 impl EventEmitter<Compress> for Gallery {}
 
-/// Save audio was picked from a clip's menu.
 pub struct SaveAudio(pub ClipFile);
 
 impl EventEmitter<SaveAudio> for Gallery {}
 
-/// Restore original was picked from a clip's menu.
 pub struct Restore(pub PathBuf);
 
 impl EventEmitter<Restore> for Gallery {}
 
-/// What the window is doing to a clip, which its card says where its size is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doing {
     Cropping,
-    /// Cutting it down, over itself or as a copy.
     Saving,
-    /// Putting it back as it was recorded.
     Restoring,
 }
 
@@ -306,7 +252,6 @@ impl Doing {
     }
 }
 
-/// What is being done to `clip`, of the clips something is being done to.
 fn doing(busy: &[(PathBuf, Doing)], clip: &Path) -> Option<Doing> {
     busy.iter()
         .find(|(held, _)| held == clip)
@@ -388,8 +333,7 @@ impl Gallery {
             reading_lengths: None,
             _pictures_made: pictures,
         };
-        // A menu stays where it was opened on the window, so the list moving away under it
-        // closes it.
+        // close context menu on scroll
         let this = cx.entity().downgrade();
         gallery.list.set_scroll_handler(move |_, _, cx| {
             this.update(cx, |this: &mut Self, cx| {
@@ -404,7 +348,6 @@ impl Gallery {
         gallery
     }
 
-    /// Shows a different library from now on.
     pub fn set_library(&mut self, library: Library, cx: &mut Context<Self>) {
         if library != self.library {
             self.library = library;
@@ -415,18 +358,14 @@ impl Gallery {
         }
     }
 
-    /// Starts hearing the library's clip folders change, in place of any watch before.
     fn listen(&mut self) {
         self.watch = None;
         self.watch = folders::Watch::start(&self.library.kinds(), self.changed.clone());
     }
 
-    /// The window's look every few seconds: where the folders cannot be heard (not made
-    /// yet, a drive unplugged) they are read instead, and heard again once they can be.
-    /// A new day has them read too, so that "Today" moves on with nothing saved.
+    // periodic poll: restarts broken watchers, refreshes on midnight rollover, retries open mutes
     pub fn look(&mut self, cx: &mut Context<Self>) {
-        // A folder renamed or moved away is still heard where it went, so one no longer
-        // in its place is listened for again there.
+        // re-watch if folder disappeared since watcher tracks moved handle
         let in_place = self.library.kinds().iter().all(|folder| folder.is_dir());
         if in_place && self.watch.as_ref().is_some_and(folders::Watch::hearing) {
             if format::day_of(SystemTime::now()) != self.today {
@@ -438,16 +377,11 @@ impl Gallery {
             return;
         }
         self.listen();
-        // Whatever changed while nothing heard it, or the folders read as before.
         self.refresh(cx);
     }
 
-    /// Shows a card for each clip the recorder is saving, newest first, until its file is
-    /// listed. One the recorder no longer lists, saved or given up, keeps its card until
-    /// the folders have been read since, so its card and its clip never both show, nor
-    /// neither.
+    // updates saving cards, keeping finished ones until next folder scan finds their files
     pub fn set_saving(&mut self, saving: Vec<SavingClip>, cx: &mut Context<Self>) {
-        // Cards put there to be looked at stay.
         if crate::shown("saving") {
             return;
         }
@@ -470,10 +404,8 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Shows a card for the session being recorded whole, or none once it has ended. Its
-    /// file is a clip from then on, so the folders are read again.
+    // updates active recording card and refreshes when recording ends
     pub fn set_recording(&mut self, recording: Option<Recording>, cx: &mut Context<Self>) {
-        // A card put there to be looked at stays.
         if crate::shown("recording") {
             return;
         }
@@ -489,7 +421,6 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Reads the library's folders again, off the main thread, and shows what changed.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let library = self.library.clone();
         self.readings += 1;
@@ -498,8 +429,7 @@ impl Gallery {
             let reading = library.clone();
             let clips = cx.background_spawn(async move { reading.clips() }).await;
             let _ = this.update(cx, |this, cx| {
-                // The answer to a question about a library since replaced is dropped, and
-                // one overtaken by a newer answer.
+                // ignore stale scans from previous library or older generation
                 if this.library == library && number > this.shown_reading {
                     this.shown_reading = number;
                     this.show(clips, number, cx);
@@ -511,11 +441,9 @@ impl Gallery {
         .detach();
     }
 
-    /// Shows the folders as reading `number` found them.
     fn show(&mut self, all: Vec<ClipFile>, number: u64, cx: &mut Context<Self>) {
         let today = format::day_of(SystemTime::now());
-        // The cards of clips saved before this reading was asked for go: their files are
-        // in it, or never will be.
+        // drop leaving cards whose files were included in this scan
         let leaving = self.leaving.len();
         self.leaving.retain(|(_, asked)| *asked > number);
         if self.listed && all == self.all && today == self.today {
@@ -540,7 +468,6 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Opens what `ECHO_SHOW` asks to have showing, for a look without a click.
     fn show_as_asked(&mut self) {
         if crate::shown("menu")
             && let Some(first) = self.all.first()
@@ -583,9 +510,8 @@ impl Gallery {
         }
     }
 
-    /// Works out the clips to show from all of them, the game asked for and the order.
     fn apply(&mut self) {
-        // A game with no clips left is no longer one to narrow to.
+        // clear filter if selected game has no clips left
         if let Some(game) = &self.game
             && !self.all.iter().any(|clip| clip.game == *game)
         {
@@ -609,7 +535,7 @@ impl Gallery {
                 clips: self.clips.len(),
             }]
         };
-        // Nothing stays selected, or keeps a menu open, that is not on the screen.
+        // prune selection and menu for hidden clips
         let shown: HashSet<&PathBuf> = self.clips.iter().map(|clip| &clip.path).collect();
         self.selected.retain(|clip| shown.contains(clip));
         if let Some((clip, _)) = &self.menu
@@ -620,9 +546,7 @@ impl Gallery {
         self.arrange();
     }
 
-    /// Works out the cards that are not clips, and where they go. True if how many there
-    /// are or where they go changed, which lays the rows out again (`apply`); a card
-    /// changed in place (its logo) needs nothing more than drawing.
+    // rebuilds live cards, returns true if row layout changed
     fn place_live(&mut self) -> bool {
         let before = (self.live, self.live_cards.len());
         self.live_cards = live_cards(
@@ -644,7 +568,6 @@ impl Gallery {
         (self.live, self.live_cards.len()) != before
     }
 
-    /// Takes a line picked from one of the toolbar's lists.
     fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
         self.choosing = None;
         match pick {
@@ -655,7 +578,6 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Makes a clip a favourite, or no longer one, from its star or its menu.
     fn set_favourite(&mut self, clip: &Path, on: bool, cx: &mut Context<Self>) {
         if let Err(e) = favourites::set(self.library.root(), clip, on, cx) {
             self.problem = Some(format!("Your favourites could not be read: {e}").into());
@@ -663,8 +585,6 @@ impl Gallery {
         self.favourites_changed(cx);
     }
 
-    /// A clip was made a favourite or no longer one, here or in the player: in that order
-    /// it moves.
     pub fn favourites_changed(&mut self, cx: &mut Context<Self>) {
         if self.sort == Sort::Favourite {
             self.apply();
@@ -672,8 +592,7 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Takes a click on a clip's circle: selects the clip, or lets it go. With Shift held
-    /// (`extend`) it selects every clip from the one last selected to this one instead.
+    // toggles selection, or extends range from anchor on shift-click
     fn toggle(&mut self, clip: PathBuf, extend: bool, cx: &mut Context<Self>) {
         let run = self
             .anchor
@@ -691,7 +610,6 @@ impl Gallery {
         cx.notify();
     }
 
-    /// How much of what is under a heading is selected.
     fn day_selected(&self, day: usize) -> Picked {
         let day = &self.days[day];
         picked(
@@ -700,7 +618,6 @@ impl Gallery {
         )
     }
 
-    /// Selects every clip under a heading, or none of them if all were.
     fn toggle_day(&mut self, day: usize, cx: &mut Context<Self>) {
         let all = self.day_selected(day) == Picked::All;
         let day = &self.days[day];
@@ -714,17 +631,14 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Lays the clips out in rows again, for a new list of clips or a new width.
     fn arrange(&mut self) {
         let counts: Vec<usize> = self.days.iter().map(|day| day.clips).collect();
         self.rows = rows(&counts, self.columns, self.live, self.live_cards.len());
-        // A height to assume for rows not built yet, so the scrollbar is the right size
-        // from the start without building every row.
+        // estimated height for unrendered rows so scrollbar scales immediately
         self.list
             .reset_with_uniform_height(self.rows.len(), self.row_height);
     }
 
-    /// Says which clip is being compressed, or that none is any longer.
     pub fn set_compressing(&mut self, clip: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.compressing != clip {
             self.compressing = clip;
@@ -732,7 +646,6 @@ impl Gallery {
         }
     }
 
-    /// Says which clips something else is being done to, and what.
     pub fn set_busy(&mut self, busy: Vec<(PathBuf, Doing)>, cx: &mut Context<Self>) {
         if self.busy != busy {
             self.busy = busy;
@@ -740,23 +653,17 @@ impl Gallery {
         }
     }
 
-    /// The clip is being compressed, cropped, saved or restored: written in its own place,
-    /// or read to be written anew, it is not played, deleted or offered anything else
-    /// meanwhile.
+    // true while clip file is locked by active operation
     fn held(&self, clip: &Path) -> bool {
         self.compressing.as_deref() == Some(clip) || doing(&self.busy, clip).is_some()
     }
 
-    /// Lets go of the GPU's copies of the cards' pictures while the player takes the
-    /// gallery's place: GPUI would otherwise keep them there for the gallery's return.
-    /// The pictures themselves are kept, so the cards show them again the moment the
-    /// gallery is back, with no file read and no card left empty meanwhile.
+    // releases gpu textures while keeping decoded images in memory
     pub fn let_go_of_pictures(&mut self, cx: &mut Context<Self>) {
         self.cache.update(cx, |cache, cx| cache.rest(cx));
     }
 
-    /// The picture a clip's card shows, if it has been read: what the player draws
-    /// where the clip will show, until the clip does.
+    // returns cached thumbnail for player placeholder
     pub fn picture_of(&self, clip: &Path, cx: &App) -> Option<Arc<RenderImage>> {
         let Some(Picture::Ready(picture)) = self.pictures.get(clip) else {
             return None;
@@ -764,8 +671,7 @@ impl Gallery {
         self.cache.read(cx).read(picture)
     }
 
-    /// Drops what is remembered of a clip whose file was written again under the same
-    /// name: its length and its picture are read from the new file.
+    // invalidates cached thumbnail and metadata after clip overwrite
     pub fn forget(&mut self, clip: &Path, cx: &mut Context<Self>) {
         let picture = self.library.thumbnail_path(clip);
         let _ = std::fs::remove_file(&picture);
@@ -778,16 +684,13 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Reads again what a clip's file says about it, after something was written into the
-    /// file that leaves its picture as it was: which of its sounds are muted.
+    // reloads metadata without dropping thumbnail
     pub fn read_again(&mut self, clip: &Path, cx: &mut Context<Self>) {
         self.about.remove(clip);
         self.read_lengths(cx);
         cx.notify();
     }
 
-    /// Reads how long each clip runs, whether it was trimmed and what is muted in it, for
-    /// the clips not read yet.
     fn read_lengths(&mut self, cx: &mut Context<Self>) {
         let unread: Vec<PathBuf> = self
             .all
@@ -828,9 +731,7 @@ impl Gallery {
         }));
     }
 
-    /// Has the next clip that other players play with sounds muted here play without them
-    /// there too, off the window's thread and one at a time: one just muted, or one muted
-    /// by a version that did not do this.
+    // sequentially settles muted audio tracks in background
     fn settle_sounds(&mut self, cx: &mut Context<Self>) {
         if self.settling {
             return;
@@ -876,15 +777,12 @@ impl Gallery {
         .detach();
     }
 
-    /// The logo of `game`, if it has been found.
     fn logo_for(&self, game: &str) -> Option<Arc<RenderImage>> {
         self.logos
             .get(&folder_name(game))
             .and_then(|logo| logo.clone())
     }
 
-    /// Reads the logo of every game listed that has not been looked up yet, off the
-    /// window's thread.
     fn read_logos(&mut self, cx: &mut Context<Self>) {
         let mut missing: Vec<String> = Vec::new();
         for clip in &self.all {
@@ -926,8 +824,7 @@ impl Gallery {
         .detach();
     }
 
-    /// Reads the logo of `game` again after the top bar kept a fresh copy of it, so a
-    /// non-Steam game played for the first time shows its logo in the gallery at once.
+    // reloads logo after top bar caches new game icon
     pub fn reload_logo(&mut self, game: String, cx: &mut Context<Self>) {
         let key = folder_name(&game);
         if key.is_empty() {
@@ -954,7 +851,6 @@ impl Gallery {
         .detach();
     }
 
-    /// The picture for a clip if there is one, asking for it to be made if not.
     fn picture(&mut self, clip: &Path) -> Option<PathBuf> {
         match self.pictures.get(clip) {
             Some(Picture::Ready(picture)) => Some(picture.clone()),
@@ -986,8 +882,7 @@ impl Gallery {
         }
     }
 
-    /// A row of cards: these clips', and the cards that are not clips before or after them
-    /// if any are in the row.
+    // one row of clip cards, plus any live cards in it
     fn cards(
         &mut self,
         clips: Range<usize>,
@@ -1018,7 +913,7 @@ impl Gallery {
             .flex()
             .gap(px(GAP))
             .children(cards)
-            // Empty places keep the cards of a short last row the same width.
+            // spacers keep card widths equal in short rows
             .children((0..spare).map(|_| div().flex_1().min_w_0()))
             .into_any_element()
     }
@@ -1027,11 +922,7 @@ impl Gallery {
         let selected = self.day_selected(day);
         let hovered: SharedString = format!("day-{day}").into();
         let room = px(DAY_CIRCLE + DAY_CIRCLE_GAP);
-        // Selects the whole day. It has room only once one of the day's clips is selected,
-        // or while the mouse is over the heading's words, which it moves along. The room
-        // is what changes, not whether the circle is drawn, and the mouse opens it always,
-        // so that what this box knows of the mouse is never left over from before a
-        // selection.
+        // width collapses rather than hiding the circle, so hover state never goes stale
         let circle = div()
             .id(("day-circle", day))
             .flex_none()
@@ -1065,8 +956,7 @@ impl Gallery {
                     .flex_none()
                     .flex()
                     .items_center()
-                    // A heading with no clip under it (a session being recorded) has
-                    // nothing to select.
+                    // headings holding only live cards have nothing to select
                     .when(self.days[day].clips > 0, |words| words.child(circle))
                     .child(
                         div()
@@ -1078,9 +968,8 @@ impl Gallery {
             .into_any_element()
     }
 
-    /// The bar over the clips: which game, what order, and what to do with the selection.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // The games are gone through only for the list that shows them.
+        // games collected only while their list is open
         let mut games: Vec<(SharedString, bool, Pick)> = Vec::new();
         if self.choosing == Some(Choosing::Game) {
             games.push(("All games".into(), self.game.is_none(), Pick::Game(None)));
@@ -1132,8 +1021,7 @@ impl Gallery {
             })
     }
 
-    /// One of the toolbar's lists: a button saying what is picked, and under it, while it
-    /// is open, the lines to pick from.
+    // toolbar dropdown
     fn chooser(
         &self,
         which: Choosing,
@@ -1202,7 +1090,7 @@ impl Gallery {
                             .overflow_y_scroll()
                             .on_mouse_down_out(cx.listener(
                                 move |this, event: &MouseDownEvent, _, cx| {
-                                    // A press on the button closes the list itself.
+                                    // the button's own click closes the list
                                     if !button_place.get().contains(&event.position) {
                                         this.choosing = None;
                                         cx.notify();
@@ -1248,8 +1136,7 @@ impl Gallery {
         let selected = self.selected.contains(&clip.path);
         let compressing = self.compressing.as_deref() == Some(clip.path.as_path());
         let doing = doing(&self.busy, &clip.path);
-        // The circle that selects a clip shows on the card under the mouse, and on every
-        // card once any is selected.
+        // select circles show on hover, or on all cards once any is selected
         let circles_show = !self.selected.is_empty();
         let hovered: SharedString = format!("clip-{index}").into();
 
@@ -1272,8 +1159,7 @@ impl Gallery {
             .cursor_pointer()
             .hover(|style| style.border_color(theme::accent()))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(opened.clone()))))
-            // A press that moves carries the clip's file out of the window. Windows draws
-            // the file under the mouse, so GPUI is given nothing to draw there.
+            // drags the file out, windows draws the drag image so gpui draws nothing
             .on_drag(
                 Carried(clip.path.clone()),
                 move |carried: &Carried, _, window, cx| {
@@ -1281,8 +1167,7 @@ impl Gallery {
                     cx.new(|_| EmptyView)
                 },
             )
-            // Let go on its own card, the press was a click: GPUI calls any press that
-            // moves two pixels a drag, and gives no click after one.
+            // drop on own card counts as click, gpui treats a 2px move as a drag with no click
             .on_drop(cx.listener(move |_, carried: &Carried, _, cx| {
                 if carried.0 == let_go.path {
                     cx.emit(Open(let_go.clone()));
@@ -1325,8 +1210,6 @@ impl Gallery {
                         )
                     })
                     .when_some(about.duration, |frame, length| {
-                        // A sound muted in the clip: its icon crossed out, in red, in a
-                        // box of its own as tall as the length's.
                         let muted = |glyph: gpui::Div| {
                             div()
                                 .px_1()
@@ -1366,9 +1249,7 @@ impl Gallery {
                                         .bg(theme::badge())
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        // A clip that was cropped says so, and one that
-                                        // was cut down: before its length, in the same
-                                        // white.
+                                        // crop and trim marks precede the length
                                         .when(about.cropped, |badge| {
                                             badge.child(crop_icon_sized(
                                                 11.,
@@ -1402,13 +1283,12 @@ impl Gallery {
                                     .group_hover(hovered.clone(), |style| style.opacity(1.))
                             })
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                // The click is the circle's alone: it does not open the clip.
+                                // keep click from opening the clip
                                 cx.stop_propagation();
                                 this.toggle(for_circle.clone(), event.modifiers().shift, cx);
                             })),
                     )
-                    // A favourite's star is always there; any other card's shows under the
-                    // mouse.
+                    // star shows on hover unless favourite
                     .child(
                         favourite_star(("favourite", index), favourite)
                             .absolute()
@@ -1419,7 +1299,7 @@ impl Gallery {
                                     .group_hover(hovered, |style| style.opacity(1.))
                             })
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                // The click is the star's alone: it does not open the clip.
+                                // keep click from opening the clip
                                 cx.stop_propagation();
                                 this.set_favourite(&for_star, !favourite, cx);
                             })),
@@ -1447,8 +1327,7 @@ impl Gallery {
                                     .gap_1()
                                     .text_xs()
                                     .text_color(theme::muted())
-                                    // Green for a clip made smaller, and while it is
-                                    // being: then the words stand where its size does.
+                                    // green once or while compressing, status text replaces size
                                     .child(
                                         div()
                                             .flex_none()
@@ -1484,7 +1363,7 @@ impl Gallery {
                             .when(menu_open, |button| button.bg(theme::hover()))
                             .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                // The click is the button's alone: it does not open the clip.
+                                // keep click from opening the clip
                                 cx.stop_propagation();
                                 this.menu = Some((for_button.clone(), event.position()));
                                 cx.notify();
@@ -1495,15 +1374,13 @@ impl Gallery {
             .into_any_element()
     }
 
-    /// The menu for one clip, with its corner at `at`.
     fn clip_menu(&self, clip: &Path, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let clip = clip.to_owned();
-        // A clip is compressed once: one that says it has been is not offered it again.
+        // compressed clips are not offered compression again
         let compressed = self.about.get(&clip).is_some_and(|about| about.compressed);
         let under_way = self.compressing.as_deref() == Some(clip.as_path());
         let busy = doing(&self.busy, &clip).is_some();
-        // One at a time: while another clip is, this one is not offered it. Nor while
-        // something else is being done to this one.
+        // one compression at a time, none while this clip is busy
         let elsewhere = (self.compressing.is_some() && !under_way) || busy;
         let held = self.held(&clip);
         let edited = self.about.get(&clip).is_some_and(|about| about.edited());
@@ -1516,14 +1393,14 @@ impl Gallery {
                     edited,
                     favourite,
                     cx.listener(move |this, action: &ClipAction, _, cx| match action {
-                        // Not while ffmpeg is reading it, or about to take its place.
+                        // blocked while ffmpeg reads or is about to replace the file
                         ClipAction::Delete | ClipAction::SaveAudio | ClipAction::Restore
                             if held =>
                         {
                             this.menu = None;
                             cx.notify();
                         }
-                        // The window asks how, and does it.
+                        // window asks for settings and compresses
                         ClipAction::Compress => {
                             this.menu = None;
                             let asked = this.all.iter().find(|file| file.path == clip).cloned();
@@ -1545,7 +1422,7 @@ impl Gallery {
                             this.set_favourite(&clip, !favourite, cx);
                         }
                         ClipAction::ShowInFolder => this.show_in_folder(clip.clone(), cx),
-                        // The window does it, and holds the clip meanwhile.
+                        // window restores and holds the clip meanwhile
                         ClipAction::Restore => {
                             this.menu = None;
                             cx.emit(Restore(clip.clone()));
@@ -1564,22 +1441,18 @@ impl Gallery {
         .into_any_element()
     }
 
-    /// Hands the clip the mouse has taken hold of to Windows, to be carried to another
-    /// program, and every other selected clip with it if it is one of them.
+    // starts a windows drag of the clip, or of the whole selection holding it
     fn carry_out(&mut self, clip: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let files = carried(&self.clips, &self.selected, clip);
-        // Windows runs the window's messages itself until the mouse is let go, and GPUI
-        // draws the window from them: that can only be from a task of its own, where
-        // nothing of GPUI's is in hand.
+        // drag runs a modal message loop that gpui draws from, so no gpui borrow may be held
         cx.spawn_in(window, async move |this, cx| {
-            // Let go before this was got to, the press was a click, and with no button
-            // held Windows would take the files as dropped at once.
+            // already released means a click, and windows would drop the files at once
             if !cx.update(|_, cx| cx.has_active_drag()).unwrap_or(false) {
                 return;
             }
-            // Letting go over nothing and Escape are no error.
+            // cancelled drags are not errors
             let carried = files::drag_out(&files);
-            // Windows took the mouse and kept its letting go to itself.
+            // windows consumes the mouse release
             let _ = cx.update(|window, cx| cx.stop_active_drag(window));
             if let Err(e) = carried {
                 let _ = this.update(cx, |this, cx| {
@@ -1591,7 +1464,6 @@ impl Gallery {
         .detach();
     }
 
-    /// Opens Explorer on a clip's folder with the clip selected.
     fn show_in_folder(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
         self.menu = None;
         cx.notify();
@@ -1609,7 +1481,7 @@ impl Gallery {
         .detach();
     }
 
-    /// Sends a clip to the Recycle Bin and takes it off the screen.
+    // to the recycle bin
     fn delete(&mut self, clip: PathBuf, cx: &mut Context<Self>) {
         self.menu = None;
         cx.notify();
@@ -1622,13 +1494,13 @@ impl Gallery {
             let _ = this.update(cx, |this, cx| {
                 match done {
                     Ok(()) => {
-                        // The picture is ours, made from the clip, and goes with it.
+                        // thumbnail goes with the clip
                         let _ = std::fs::remove_file(&picture);
                         this.cache
                             .update(cx, |cache, cx| cache.forget(&picture, cx));
                         this.pictures.remove(&clip);
                         this.about.remove(&clip);
-                        // The clip is gone either way.
+                        // error ignored, clip is already gone
                         let _ = favourites::set(this.library.root(), &clip, false, cx);
                         this.problem = None;
                         this.refresh(cx);
@@ -1644,13 +1516,12 @@ impl Gallery {
         .detach();
     }
 
-    /// Sends every selected clip to the Recycle Bin.
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         let clips: Vec<PathBuf> = self
             .clips
             .iter()
             .filter(|clip| self.selected.contains(&clip.path))
-            // Not one ffmpeg is reading, or about to take the place of.
+            // skip files ffmpeg is reading or about to replace
             .filter(|clip| !self.held(&clip.path))
             .map(|clip| clip.path.clone())
             .collect();
@@ -1663,7 +1534,7 @@ impl Gallery {
             .collect();
         cx.spawn(async move |this, cx| {
             let files = clips.clone();
-            // Which went, as well as whether all did: one may be held open by a player.
+            // check each file, a player may hold one open
             let (done, gone) = cx
                 .background_spawn(async move {
                     let done = files::recycle_all(&files);
@@ -1692,8 +1563,7 @@ impl Gallery {
         .detach();
     }
 
-    /// How tall the scrollbar's handle is and how far down it sits, with what it takes to
-    /// turn a drag back into scrolling. `None` when everything fits.
+    // `None` when everything fits
     fn scrollbar(&self) -> Option<Scrollbar> {
         Scrollbar::new(
             self.list.viewport_bounds().size.height,
@@ -1726,7 +1596,6 @@ impl Gallery {
         }
     }
 
-    /// The middle button going down over the clips, which moves them while it is held.
     fn start_autoscroll(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.drag.is_some() || self.scrollbar().is_none() {
             return;
@@ -1736,9 +1605,7 @@ impl Gallery {
         cx.notify();
     }
 
-    /// Moves the clips while the middle button is held, by the time since the last frame.
-    /// That is scrolling by hand, which the list's scroll handler does not hear: the menu
-    /// is closed here.
+    // closes the menu itself, the list's scroll handler misses this scrolling
     fn autoscroll(&mut self, window: &mut Window) {
         let Some(held) = self.autoscroll.as_mut() else {
             return;
@@ -1770,21 +1637,18 @@ impl Gallery {
     }
 }
 
-/// Windows' icons for a filter, an order and a list that drops down.
+// windows icon font glyphs
 const FILTER: &str = "\u{e71c}";
 const SORT: &str = "\u{e8cb}";
 const CHEVRON_DOWN: &str = "\u{e70d}";
-/// A split-clip mark, on a clip that was cut down.
+// split-clip mark for trimmed clips
 const TRIMMED: &[u8] = include_bytes!("../assets/trim.svg");
 
-/// The side of the game's logo on the card of a session being recorded. The logo is made
-/// 32 pixels a side, so this is sharp on a display scaled up by a third.
+// logo size on live cards, under source size to stay sharp when scaled
 const LIVE_LOGO: f32 = 24.;
-/// The side of the game's logo beside its name in a card's caption, matching the top bar.
+// caption logo size, matches the top bar
 const CARD_LOGO: f32 = 16.;
 
-/// The game's name at the top of a card's caption, with its logo before it when there is
-/// one.
 fn card_game_title(name: SharedString, logo: Option<Arc<RenderImage>>) -> Div {
     div()
         .flex()
@@ -1810,9 +1674,7 @@ fn card_game_title(name: SharedString, logo: Option<Arc<RenderImage>>) -> Div {
         )
 }
 
-/// The cards that are not clips, newest first: the session being recorded whole, then the
-/// clips being saved, the newest asked for first. A clip being saved whose file is already
-/// among `all` has its own card from then on.
+// recording first, then saves newest first, minus saves whose file is already in `all`
 fn live_cards<'a>(
     recording: Option<&Recording>,
     saving: impl Iterator<Item = &'a SavingClip>,
@@ -1835,10 +1697,7 @@ fn live_cards<'a>(
         .collect()
 }
 
-/// A card that is not a clip. Where a clip's has its picture it has the game's logo and
-/// name, and under them what is under way, on black fading down: into the accent for a
-/// session being recorded, into grey for a clip being saved. It opens nothing, cannot be
-/// selected or carried out, and has no menu: there is no clip yet.
+// inert card for a recording or save, no clip exists yet
 fn live_card(card: &LiveCard, fallback_logo: Option<Arc<RenderImage>>) -> AnyElement {
     let (id, glow, logo, doing, caption): (ElementId, _, _, AnyElement, SharedString) = match card {
         LiveCard::Recording(recording) => (
@@ -1944,9 +1803,7 @@ fn live_card(card: &LiveCard, fallback_logo: Option<Arc<RenderImage>>) -> AnyEle
         .into_any_element()
 }
 
-/// Where the card of a session being recorded for `game` goes among the clips shown, if
-/// it is shown with them: not among another game's, nor among the favourites, which it
-/// is not one of. So too a clip being saved.
+// live card placement, hidden under another game's filter or in favourites
 fn live(game: &str, narrowed_to: Option<&str>, sort: Sort) -> Option<Live> {
     if narrowed_to.is_some_and(|only| only != game) || sort == Sort::Favourite {
         return None;
@@ -1958,13 +1815,10 @@ fn live(game: &str, narrowed_to: Option<&str>, sort: Sort) -> Option<Live> {
     })
 }
 
-/// How wide the select circle is on a card, and the smaller one beside a heading, and the
-/// gap between that one and the heading's words.
 const CARD_CIRCLE: f32 = 22.;
 const DAY_CIRCLE: f32 = 16.;
 const DAY_CIRCLE_GAP: f32 = 8.;
 
-/// How many of some clips are selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Picked {
     None,
@@ -1973,7 +1827,7 @@ enum Picked {
 }
 
 fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
-    // The usual case, asked of every day in view each time the clips are drawn.
+    // fast path, runs for every visible day each draw
     if selected.is_empty() {
         return Picked::None;
     }
@@ -1988,19 +1842,17 @@ fn picked(clips: &[ClipFile], selected: &HashSet<PathBuf>) -> Picked {
     }
 }
 
-/// Where the run of clips from one to another sits among `clips`, both ends included,
-/// whichever of the two comes first. `None` if either is not among them.
+// inclusive range in either order, `None` if either is missing
 fn between(clips: &[ClipFile], one: &Path, other: &Path) -> Option<RangeInclusive<usize>> {
     let at = |path: &Path| clips.iter().position(|clip| clip.path == path);
     let (one, other) = (at(one)?, at(other)?);
     Some(one.min(other)..=one.max(other))
 }
 
-/// A clip the mouse is carrying out of the window: the card it was taken hold of by.
+// drag payload, the grabbed clip
 struct Carried(PathBuf);
 
-/// The files that go when `clip` is carried out: every selected clip, in the order shown,
-/// if it is one of them, and otherwise the clip alone.
+// dragged files, the selection in shown order if it holds `clip`, else `clip` alone
 fn carried(clips: &[ClipFile], selected: &HashSet<PathBuf>, clip: &Path) -> Vec<PathBuf> {
     if !selected.contains(clip) {
         return vec![clip.to_owned()];
@@ -2012,8 +1864,6 @@ fn carried(clips: &[ClipFile], selected: &HashSet<PathBuf>, clip: &Path) -> Vec<
         .collect()
 }
 
-/// The circle that selects a clip or a day's clips: `width` across, an outline in `rim`,
-/// filled and ticked when `on`.
 fn select_circle(id: impl Into<ElementId>, width: f32, on: bool, rim: Rgba) -> Stateful<Div> {
     div()
         .id(id)
@@ -2034,15 +1884,11 @@ fn select_circle(id: impl Into<ElementId>, width: f32, on: bool, rim: Rgba) -> S
         .hover(|style| style.border_color(theme::accent()))
 }
 
-/// How big the star is on a card, and the square round it that takes its click. The font
-/// draws the star well inside its square, so it is set larger than the select circle
-/// (`CARD_CIRCLE`) to look as big.
+// star and hitbox sizes, glyph is padded so it exceeds `CARD_CIRCLE` to look as big
 const STAR_SIZE: f32 = 25.;
 const STAR_BOX: f32 = 30.;
 
-/// The star in the top right of a card's picture: outlined in white over a dark star of
-/// its shape, so it shows on a light picture too, and gold under the mouse; filled in gold
-/// on a favourite.
+// dark backing star keeps it visible on light thumbnails
 fn favourite_star(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -2080,8 +1926,7 @@ fn favourite_star(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         )
 }
 
-/// The clips to show: one game's or every game's, in the order asked for. `all` is newest
-/// first. `favourite` says which clips are favourites.
+// filters and sorts, `all` must be newest first
 fn arranged(
     all: &[ClipFile],
     game: Option<&str>,
@@ -2097,14 +1942,14 @@ fn arranged(
     match sort {
         Sort::Newest | Sort::Favourite => {}
         Sort::Oldest => clips.reverse(),
-        // Clips of one size stay newest first.
+        // stable sort keeps equal sizes newest first
         Sort::Largest => clips.sort_by_key(|clip| std::cmp::Reverse(clip.size)),
         Sort::Smallest => clips.sort_by_key(|clip| clip.size),
     }
     clips
 }
 
-/// Every game with a clip, each once, in the order of the alphabet.
+// unique games, alphabetical ignoring case
 fn games_in(all: &[ClipFile]) -> Vec<String> {
     let mut games: Vec<String> = Vec::new();
     for clip in all {
@@ -2133,7 +1978,7 @@ impl Render for Gallery {
         if !self.listed {
             return self.message("Looking for clips", String::new());
         }
-        // With nothing but a session being recorded, its card is what there is to show.
+        // a live card alone still shows the list
         if self.all.is_empty() && self.live.is_none() {
             return self.message(
                 "No clips yet",
@@ -2144,7 +1989,7 @@ impl Render for Gallery {
             );
         }
 
-        // Moved first, so the bar is drawn where the list is.
+        // scroll before reading the scrollbar position
         self.autoscroll(window);
         let bar = self.scrollbar();
         let menu = self
@@ -2157,8 +2002,7 @@ impl Render for Gallery {
                 cx.notify();
             }))
         });
-        // Favourite with none to show says so where the clips would be, under the toolbar
-        // that goes back to the rest.
+        // empty favourites message keeps the toolbar for switching back
         let no_favourites = (self.sort == Sort::Favourite && self.clips.is_empty()).then(|| {
             self.message(
                 "No favourites",
@@ -2192,8 +2036,7 @@ impl Render for Gallery {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.end_drag()),
             )
-            // The bar runs the height of the list alone, from its first heading down: the
-            // toolbar over it does not scroll.
+            // scrollbar spans the list only, not the toolbar
             .child(
                 div()
                     .relative()
@@ -2237,7 +2080,6 @@ impl Render for Gallery {
     }
 }
 
-/// How many cards fit side by side in a window this wide.
 fn columns(width: f32) -> usize {
     (((width - 2. * EDGE + GAP) / (NARROWEST_CARD + GAP)).floor() as usize).max(1)
 }
@@ -2246,9 +2088,7 @@ fn card_width(width: f32, columns: usize) -> f32 {
     ((width - 2. * EDGE - GAP * (columns as f32 - 1.)) / columns as f32).max(0.)
 }
 
-/// Groups clips, already in order of time, by the local day they were saved. The card of
-/// a session being recorded goes under today's heading, which is there for it even on a
-/// day with no clip yet.
+// groups time-ordered clips by local day, adds an empty today for live cards
 fn days(clips: &[ClipFile], today: Date, live: Option<Live>) -> Vec<Day> {
     let mut days: Vec<(Date, usize)> = Vec::new();
     for clip in clips {
@@ -2281,16 +2121,14 @@ fn days(clips: &[ClipFile], today: Date, live: Option<Live>) -> Vec<Day> {
         .collect()
 }
 
-/// The rows of the gallery for days holding this many clips each: a heading, then that
-/// day's clips `columns` to a row. The `cards` that are not clips take places among them,
-/// one after another: the first of the first day's, or those after the last day's last.
+// heading and card rows per day, `cards` live cards lead the first day or trail the last
 fn rows(days: &[usize], columns: usize, live: Option<Live>, cards: usize) -> Vec<Row> {
     let columns = columns.max(1);
     let mut rows = Vec::new();
     let mut first = 0;
     for (day, &clips) in days.iter().enumerate() {
         rows.push(Row::Day(day));
-        // Which of the day's places are those cards', if any are.
+        // this day's slots taken by live cards
         let theirs = match live {
             Some(Live::First) if day == 0 => 0..cards,
             Some(Live::Last) if day + 1 == days.len() => clips..clips + cards,
@@ -2300,15 +2138,14 @@ fn rows(days: &[usize], columns: usize, live: Option<Live>, cards: usize) -> Vec
         let mut place = 0;
         while place < places {
             let next = (place + columns).min(places);
-            // The cards in these places, counted from the first of them.
+            // live card indices in this row
             let (start, end) = (place.max(theirs.start), next.min(theirs.end));
             let here = if start < end {
                 start - theirs.start..end - theirs.start
             } else {
                 0..0
             };
-            // The clips in the rest, counted from the day's first clip, which the cards
-            // before these places push on by as many places.
+            // clip indices, offset by the live cards in earlier slots
             let pushed = place.min(theirs.end).saturating_sub(theirs.start);
             let from = first + place - pushed;
             let shown = from..from + (next - place) - here.len();
@@ -2323,11 +2160,10 @@ fn rows(days: &[usize], columns: usize, live: Option<Live>, cards: usize) -> Vec
     rows
 }
 
-/// Keeps the most recently shown pictures decoded and lets go of the rest, so a library
-/// of thousands of clips costs no more memory than a screenful.
+// lru of decoded pictures, bounds memory
 struct PictureCache {
     most: usize,
-    /// Most recently used first.
+    // most recently used first
     order: VecDeque<u64>,
     pictures: HashMap<u64, ImageCacheItem>,
 }
@@ -2349,8 +2185,7 @@ impl PictureCache {
         }
     }
 
-    /// Lets go of the picture read from the file at `picture`, here and in GPUI's own
-    /// store, so the file is read again the next time it is shown.
+    // drops from here and gpui's asset store so the file is reread
     fn forget(&mut self, picture: &Path, cx: &mut Context<Self>) {
         let resource = Resource::Path(picture.into());
         let key = hash(&resource);
@@ -2361,8 +2196,7 @@ impl PictureCache {
         ImageSource::Resource(resource).remove_asset(cx);
     }
 
-    /// Lets go of every picture's copy on the GPU and keeps the pictures: each is drawn
-    /// again from memory the next time it is shown, which puts it back on the GPU.
+    // frees gpu textures only, redrawing uploads again from memory
     fn rest(&self, cx: &mut Context<Self>) {
         for picture in self.pictures.values() {
             if let Some(Ok(image)) = picture.get() {
@@ -2371,7 +2205,7 @@ impl PictureCache {
         }
     }
 
-    /// The picture read from the file at `picture`, if it is kept here and read.
+    // cached only, never loads
     fn read(&self, picture: &Path) -> Option<Arc<RenderImage>> {
         let key = hash(&Resource::Path(picture.into()));
         self.pictures.get(&key)?.get()?.ok()
@@ -2475,7 +2309,7 @@ mod tests {
         let selected: HashSet<PathBuf> = ["d.mp4", "b.mp4"].iter().map(PathBuf::from).collect();
         let goes = |clip: &str| carried(&clips, &selected, Path::new(clip));
         let files = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-        // The order is the one on screen, whichever card the mouse took.
+        // screen order, whichever card was grabbed
         assert_eq!(goes("d.mp4"), files(&["b.mp4", "d.mp4"]));
         assert_eq!(goes("b.mp4"), files(&["b.mp4", "d.mp4"]));
         assert_eq!(goes("a.mp4"), files(&["a.mp4"]));
@@ -2517,7 +2351,7 @@ mod tests {
 
     #[test]
     fn the_card_of_a_session_being_recorded_takes_a_place_among_the_clips() {
-        // Before the first day's clips, each of which moves one place on.
+        // leading card shifts the first day's clips
         assert_eq!(
             rows(&[5, 1], 2, Some(Live::First), 1),
             vec![
@@ -2529,8 +2363,7 @@ mod tests {
                 Row::Clips(5..6),
             ]
         );
-        // After the last day's: in its last row if there is room, in a row of its own if
-        // not.
+        // trailing card joins the last row if it fits, else gets its own
         assert_eq!(
             rows(&[2, 3], 2, Some(Live::Last), 1),
             vec![
@@ -2549,7 +2382,7 @@ mod tests {
                 Row::Live(2..2, Live::Last, 0..1)
             ]
         );
-        // Alone under a heading with no clips, and alone in every row of a narrow window.
+        // empty day, and single column
         assert_eq!(
             rows(&[0, 3], 3, Some(Live::First), 1),
             vec![
@@ -2572,8 +2405,7 @@ mod tests {
 
     #[test]
     fn clips_being_saved_take_places_one_after_another() {
-        // The recording's card and two clips being saved, before the first day's clips,
-        // across rows.
+        // three leading cards spanning rows
         assert_eq!(
             rows(&[4, 1], 2, Some(Live::First), 3),
             vec![
@@ -2586,7 +2418,7 @@ mod tests {
                 Row::Clips(4..5),
             ]
         );
-        // After the last day's, the first in its last row and the rest in one of their own.
+        // trailing cards overflow into a new row
         assert_eq!(
             rows(&[3], 2, Some(Live::Last), 2),
             vec![
@@ -2596,7 +2428,7 @@ mod tests {
                 Row::Live(3..3, Live::Last, 1..2),
             ]
         );
-        // Every clip and every card is still in exactly one row, whatever the width.
+        // every clip and card lands in exactly one row at any width
         for columns in 1..6 {
             for cards in 0..4 {
                 for live in [None, Some(Live::First), Some(Live::Last)] {
@@ -2650,12 +2482,12 @@ mod tests {
             saving(2, None),
             saving(1, Some(r"D:\Echo\Clips\Alpha\Alpha 1.mp4")),
         ];
-        // The recording's card first, then the clips being saved as given, newest first.
+        // recording first, then saves in given order
         assert_eq!(
             ids(&live_cards(Some(&recording), saving.iter(), &[])),
             [None, Some(2), Some(1)]
         );
-        // Its file listed, a clip's own card stands for it.
+        // listed file replaces its saving card
         let listed = [ClipFile {
             path: PathBuf::from(r"D:\Echo\Clips\Alpha\Alpha 1.mp4"),
             game: "Alpha".to_owned(),
@@ -2692,7 +2524,7 @@ mod tests {
                 .map(|day| (day.label.to_string(), day.first, day.clips))
                 .collect()
         };
-        // With no clip at all, and with none today: before the others, or after them.
+        // no clips, then none today, first and last
         assert_eq!(
             named(&days(&[], today, Some(Live::First))),
             [("Today".to_owned(), 0, 0)]
@@ -2705,7 +2537,7 @@ mod tests {
         let last = named(&days(&clips, today, Some(Live::Last)));
         assert_eq!(last.len(), 2);
         assert_eq!(last[1], ("Today".to_owned(), 1, 0));
-        // Nothing is added without one.
+        // nothing added without a live card
         assert_eq!(days(&clips, today, None).len(), 1);
     }
 
@@ -2725,7 +2557,7 @@ mod tests {
             at(40 * 86_400, "Gamma"),
         ];
         let days = days(&clips, today, None);
-        // The first three may straddle midnight; together they are still three clips.
+        // first three may straddle midnight
         assert_eq!(days.iter().map(|day| day.clips).sum::<usize>(), 4);
         assert_eq!(days.last().unwrap().clips, 1);
         assert_eq!(days.last().unwrap().first, 3);
@@ -2743,7 +2575,7 @@ mod tests {
             size,
             saved: SystemTime::now() - Duration::from_secs(seconds_ago),
         };
-        // Newest first, as the library lists them.
+        // newest first, like the library
         let all = [
             clip("a", "Wardogs", 30, 1),
             clip("b", "Battlefield 6", 10, 2),
@@ -2765,12 +2597,12 @@ mod tests {
         assert_eq!(names(None, Sort::Smallest), "bcad");
         assert_eq!(names(Some("Wardogs"), Sort::Oldest), "ca");
         assert_eq!(names(Some("Nothing"), Sort::Newest), "");
-        // The favourites alone, newest first.
+        // favourites only, newest first
         assert_eq!(in_order(None, Sort::Favourite, "db"), "bd");
         assert_eq!(in_order(None, Sort::Favourite, ""), "");
         assert_eq!(in_order(None, Sort::Favourite, "abcd"), "abcd");
         assert_eq!(in_order(Some("Wardogs"), Sort::Favourite, "cb"), "c");
-        // Only that order goes by them.
+        // other sorts ignore favourites
         assert_eq!(in_order(None, Sort::Newest, "db"), "abcd");
         assert_eq!(games_in(&all), ["apex", "Battlefield 6", "Wardogs"]);
     }
