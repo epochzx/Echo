@@ -10,9 +10,9 @@ use echo_core::mp4::Muted;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
+    Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage, Rgba,
     SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
 };
 
 use crate::compress::Quality;
@@ -620,6 +620,12 @@ impl Viewer {
         let open = self.switching;
         let place = self.switch_button.clone();
         let button_place = place.clone();
+        let rest_bg = Rgba {
+            a: 0.8,
+            ..theme::background()
+        };
+        let rest_border = rgba(0xffffff26);
+        let active_border = rgba(0xffffff40);
         div()
             .relative()
             .flex_none()
@@ -627,26 +633,38 @@ impl Viewer {
             .child(
                 div()
                     .id("switch-game")
+                    .group("switch-game")
                     // prevent top bar drag
                     .occlude()
                     .relative()
-                    .w(px(20.))
-                    .h(px(22.))
+                    .size(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if open { theme::text() } else { theme::muted() })
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if open { active_border } else { rest_border })
+                    .bg(if open { theme::hover() } else { rest_bg })
                     .cursor_pointer()
-                    .hover(|style| style.text_color(theme::text()))
+                    .hover(move |style| style.bg(theme::hover()).border_color(active_border))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.switch_list(!this.switching, cx);
                     }))
                     .child(
                         canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
                             .absolute()
+                            .top_0()
+                            .left_0()
                             .size_full(),
                     )
-                    .child(icon(CHEVRON_DOWN).text_size(px(10.))),
+                    .child(
+                        svg()
+                            .data(CHEVRON_DOWN)
+                            .size(px(12.))
+                            .flex_none()
+                            .text_color(if open { rgb(0xffffff) } else { theme::text() })
+                            .group_hover("switch-game", |style| style.text_color(rgb(0xffffff))),
+                    ),
             )
             .when(open, |control| {
                 control.child(
@@ -1390,7 +1408,9 @@ const SPEAKER: &str = "\u{e767}";
 const CLIPS: &str = "\u{e714}";
 const GEAR: &str = "\u{e713}";
 const DOWNLOAD: &str = "\u{e896}";
-const CHEVRON_DOWN: &str = "\u{e70d}";
+
+// thicker chevron svg for game switcher
+const CHEVRON_DOWN: &[u8] = br##"<svg viewBox="0 0 12 12" xmlns="http://www.w3.org/2000/svg"><path d="M2.5 4.25 6 7.75 9.5 4.25" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 fn glance() -> gpui::Div {
     div()
