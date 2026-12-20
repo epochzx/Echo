@@ -652,7 +652,7 @@ impl Viewer {
                         div()
                             .relative()
                             .flex_none()
-                            .ml(px(2.))
+                            .ml(px(6.))
                             .top(px(DOT_DROP))
                             .size(px(16.))
                             .child(
