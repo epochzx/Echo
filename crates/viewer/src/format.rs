@@ -419,6 +419,7 @@ mod tests {
                 config,
                 games: Vec::new(),
                 saving: Vec::new(),
+                waiting: String::new(),
             }
         };
         assert_eq!(clipping(None), ("Nothing to clip", None));
@@ -464,6 +465,7 @@ mod tests {
                 config,
                 games: Vec::new(),
                 saving: Vec::new(),
+                waiting: String::new(),
             }
         };
         let game = status("Battlefield 6", false, ClipTarget::Game);
@@ -538,6 +540,7 @@ mod tests {
                     })
                     .collect(),
                 saving: Vec::new(),
+                waiting: String::new(),
             }
         };
         let offered = |status: &Status| -> Vec<(u32, String, bool)> {

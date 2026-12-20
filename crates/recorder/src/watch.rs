@@ -3,11 +3,24 @@ use std::path::PathBuf;
 
 use echo_core::control::is_ours;
 use echo_core::games;
+use windows::Win32::Foundation::HWND;
 
 use crate::foreground::{self, Titles};
 
 // env var naming exe stem to treat as game for testing
 const ALSO_A_GAME: &str = "ECHO_GAME";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    // active capture target changed
+    Capture,
+    // capture continues, status note changed
+    Status,
+    None,
+}
+
+#[derive(Clone)]
+pub struct Snapshot(Open);
 
 pub struct Watch {
     titles: Titles,
@@ -30,6 +43,8 @@ struct Open {
     playing: Option<u32>,
     // user-pinned target, overrides focus until closed or changed
     picked: Option<Pick>,
+    // minimized game waiting to restore before switching
+    waiting: Option<u32>,
     // disables auto-switching on focus change
     held: bool,
     // allows picking desktop over open games in hybrid mode
@@ -53,6 +68,7 @@ pub struct Game {
     pub title: String,
     // hwnd as isize, none if closed while process still runs
     pub window: Option<isize>,
+    pub minimized: bool,
     pub size: (i32, i32),
     // candidate logo paths, best first
     pub logo: Vec<PathBuf>,
@@ -67,6 +83,7 @@ impl Game {
             process,
             title: title.to_owned(),
             window,
+            minimized: false,
             size: (2560, 1440),
             logo: Vec::new(),
             art: None,
@@ -109,14 +126,46 @@ impl Watch {
         self.open.listed(most)
     }
 
-    // pin open game pid as active, returns true if active game changed
-    pub fn play(&mut self, process: u32) -> bool {
+    pub fn waiting(&self) -> Option<&Game> {
+        self.open.waiting()
+    }
+
+    pub fn clear_waiting(&mut self) {
+        self.open.waiting = None;
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(self.open.clone())
+    }
+
+    pub fn restore(&mut self, snapshot: Snapshot) {
+        self.open = snapshot.0;
+    }
+
+    // pin open game pid as active, or wait if minimized
+    pub fn play(&mut self, process: u32) -> Switch {
         self.open.play(process)
     }
 
-    // pin desktop over open games in hybrid mode, returns true if active game cleared
-    pub fn play_desktop(&mut self) -> bool {
+    // pin desktop over open games in hybrid mode
+    pub fn play_desktop(&mut self) -> Switch {
         self.open.play_desktop()
+    }
+
+    // refreshes window validity, minimized state, and restored sizes
+    pub fn refresh_windows(&mut self) {
+        let running = OnceCell::new();
+        self.open.tidy(
+            |game| {
+                running
+                    .get_or_init(foreground::running)
+                    .get(&game.process)
+                    .is_some_and(|file| *file == game.file)
+            },
+            foreground::is_window_of,
+            foreground::is_minimized,
+            |window| foreground::window_size(HWND(window as _)),
+        );
     }
 
     // turning off clears active desktop pick
@@ -159,17 +208,7 @@ impl Watch {
             }
             None => self.front = None,
         }
-        // lazily enumerate processes only when tracked window closes
-        let running = OnceCell::new();
-        self.open.tidy(
-            |game| {
-                running
-                    .get_or_init(foreground::running)
-                    .get(&game.process)
-                    .is_some_and(|file| *file == game.file)
-            },
-            foreground::is_window_of,
-        );
+        self.refresh_windows();
         self.open != before
     }
 
@@ -199,6 +238,11 @@ impl Open {
     fn game(&self) -> Option<&Game> {
         let playing = self.playing?;
         self.games.iter().find(|game| game.process == playing)
+    }
+
+    fn waiting(&self) -> Option<&Game> {
+        let waiting = self.waiting?;
+        self.games.iter().find(|game| game.process == waiting)
     }
 
     // active game first then recency order, deduplicated by title and skipping windowless games
@@ -243,6 +287,7 @@ impl Open {
                     || area(size) * 2 >= area(game.size)
                 {
                     game.window = Some(window);
+                    game.minimized = false;
                     game.size = size;
                 }
             }
@@ -250,6 +295,7 @@ impl Open {
                 process: seen.process,
                 title: seen.title.clone(),
                 window: Some(window),
+                minimized: false,
                 size,
                 logo: seen.logo.clone(),
                 art: seen.art.clone(),
@@ -269,39 +315,70 @@ impl Open {
         }
     }
 
-    fn play(&mut self, process: u32) -> bool {
-        if !self
+    fn play(&mut self, process: u32) -> Switch {
+        let Some(game) = self
             .games
             .iter()
-            .any(|game| game.process == process && (!self.allow_desktop || game.window.is_some()))
-        {
-            return false;
+            .find(|game| game.process == process && (!self.allow_desktop || game.window.is_some()))
+        else {
+            return Switch::None;
+        };
+        if self.playing == Some(process) {
+            // pin even if already active to block focus switching
+            self.picked = Some(Pick::Game(process));
+            return if self.waiting.take().is_some() {
+                Switch::Status
+            } else {
+                Switch::None
+            };
         }
-        // pin even if already active to block focus switching
+        if game.minimized {
+            self.waiting = Some(process);
+            return Switch::Status;
+        }
+        self.waiting = None;
         self.picked = Some(Pick::Game(process));
-        let changed = self.playing != Some(process);
         self.playing = Some(process);
-        changed
+        Switch::Capture
     }
 
-    fn play_desktop(&mut self) -> bool {
+    fn play_desktop(&mut self) -> Switch {
         if !self.allow_desktop || !self.games.iter().any(|game| game.window.is_some()) {
-            return false;
+            return Switch::None;
         }
+        let had_waiting = self.waiting.take().is_some();
         self.picked = Some(Pick::Desktop);
         let changed = self.playing.is_some();
         self.playing = None;
-        changed
+        if changed {
+            Switch::Capture
+        } else if had_waiting {
+            Switch::Status
+        } else {
+            Switch::None
+        }
     }
 
-    // clear dead windows and exited games, querying running only if window gone
-    fn tidy(&mut self, running: impl Fn(&Game) -> bool, is_window: impl Fn(isize, u32) -> bool) {
+    // clear dead windows and exited games, tracking minimized state and restored size
+    fn tidy(
+        &mut self,
+        running: impl Fn(&Game) -> bool,
+        is_window: impl Fn(isize, u32) -> bool,
+        is_minimized: impl Fn(isize) -> bool,
+        size_of: impl Fn(isize) -> (i32, i32),
+    ) {
         for game in &mut self.games {
-            if game
-                .window
-                .is_some_and(|window| !is_window(window, game.process))
-            {
-                game.window = None;
+            if let Some(window) = game.window {
+                if !is_window(window, game.process) {
+                    game.window = None;
+                    game.minimized = false;
+                } else {
+                    let minimized = is_minimized(window);
+                    if game.minimized && !minimized {
+                        game.size = size_of(window);
+                    }
+                    game.minimized = minimized;
+                }
             }
         }
         self.games
@@ -317,7 +394,7 @@ impl Open {
         self.games.len() != open
     }
 
-    // clear expired pick and fall back to most recent windowed game
+    // clear expired picks, promote restored waiting game, fall back to most recent windowed game
     fn settle(&mut self) {
         match self.picked {
             Some(Pick::Game(picked)) if self.games.iter().all(|game| game.process != picked) => {
@@ -328,12 +405,28 @@ impl Open {
             }
             _ => {}
         }
+        if let Some(waiting) = self.waiting {
+            match self
+                .games
+                .iter()
+                .find(|game| game.process == waiting && game.window.is_some())
+            {
+                Some(game) if !game.minimized => {
+                    self.waiting = None;
+                    self.picked = Some(Pick::Game(waiting));
+                    self.playing = Some(waiting);
+                }
+                Some(_) => {}
+                None => self.waiting = None,
+            }
+        }
         if self.picked != Some(Pick::Desktop) && self.game().is_none() {
             self.playing = self
                 .games
                 .iter()
                 .rev()
-                .find(|game| game.window.is_some())
+                .find(|game| game.window.is_some() && !game.minimized)
+                .or_else(|| self.games.iter().rev().find(|game| game.window.is_some()))
                 .or(self.games.last())
                 .map(|game| game.process);
         }
@@ -371,6 +464,14 @@ mod tests {
         open.game().map(|game| game.title.as_str())
     }
 
+    fn tidy(
+        open: &mut Open,
+        running: impl Fn(&Game) -> bool,
+        is_window: impl Fn(isize, u32) -> bool,
+    ) {
+        open.tidy(running, is_window, |_| false, |_| WHOLE);
+    }
+
     #[test]
     fn the_game_in_front_is_played_and_the_others_stay_open() {
         let mut open = Open::default();
@@ -389,20 +490,20 @@ mod tests {
     #[test]
     fn a_pick_holds_until_another_is_picked_or_it_ends() {
         let mut open = three();
-        assert!(open.play(1));
+        assert_eq!(open.play(1), Switch::Capture);
         assert_eq!(played(&open), Some("Alpha"));
-        assert!(!open.play(1));
-        assert!(!open.play(99));
+        assert_eq!(open.play(1), Switch::None);
+        assert_eq!(open.play(99), Switch::None);
         open.front(&seen(2, "Beta"), 21, WHOLE);
         open.front(&seen(4, "Delta"), 40, WHOLE);
-        open.tidy(|_| true, |_, _| true);
+        tidy(&mut open, |_| true, |_, _| true);
         assert_eq!(played(&open), Some("Alpha"));
         assert_eq!(open.games.len(), 4);
         assert_eq!(open.games[2].window, Some(21));
-        assert!(open.play(2));
+        assert_eq!(open.play(2), Switch::Capture);
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         assert_eq!(played(&open), Some("Beta"));
-        open.tidy(|_| false, |_, process| process != 2);
+        tidy(&mut open, |_| false, |_, process| process != 2);
         assert_eq!(played(&open), Some("Alpha"));
         open.front(&seen(3, "Gamma"), 30, WHOLE);
         assert_eq!(played(&open), Some("Gamma"));
@@ -421,9 +522,9 @@ mod tests {
         assert_eq!(played(&open), Some("Alpha"));
         assert_eq!(open.games.len(), 3);
         assert_eq!(open.games[2].window, Some(21));
-        assert!(open.play(3));
+        assert_eq!(open.play(3), Switch::Capture);
         assert_eq!(played(&open), Some("Gamma"));
-        open.tidy(|_| false, |_, process| process != 3);
+        tidy(&mut open, |_| false, |_, process| process != 3);
         assert_eq!(played(&open), Some("Beta"));
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         assert_eq!(played(&open), Some("Beta"));
@@ -439,7 +540,7 @@ mod tests {
             ..Open::default()
         };
         open.front(&seen(1, "Alpha"), 10, WHOLE);
-        open.tidy(|_| true, |_, _| false);
+        tidy(&mut open, |_| true, |_, _| false);
         assert_eq!(played(&open), Some("Alpha"));
         assert_eq!(open.game().unwrap().window, None);
         open.front(&seen(2, "Beta"), 20, WHOLE);
@@ -454,9 +555,13 @@ mod tests {
         open.front(&seen(3, "Gamma"), 30, WHOLE);
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         open.front(&seen(2, "Beta"), 20, WHOLE);
-        open.tidy(|game| game.process == 1, |_, process| process == 3);
+        tidy(
+            &mut open,
+            |game| game.process == 1,
+            |_, process| process == 3,
+        );
         assert_eq!(played(&open), Some("Gamma"));
-        open.tidy(|game| game.process == 1, |_, _| false);
+        tidy(&mut open, |game| game.process == 1, |_, _| false);
         assert_eq!(played(&open), Some("Alpha"));
         assert_eq!(open.games.len(), 1);
     }
@@ -477,7 +582,7 @@ mod tests {
     #[test]
     fn picking_the_game_played_keeps_it_through_another_in_front() {
         let mut open = three();
-        assert!(!open.play(3));
+        assert_eq!(open.play(3), Switch::None);
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         assert_eq!(played(&open), Some("Gamma"));
     }
@@ -485,12 +590,12 @@ mod tests {
     #[test]
     fn when_the_game_played_ends_the_one_last_in_front_is_played() {
         let mut open = three();
-        open.tidy(|_| false, |_, process| process != 3);
+        tidy(&mut open, |_| false, |_, process| process != 3);
         assert_eq!(played(&open), Some("Beta"));
-        open.tidy(|_| false, |_, process| process != 1);
+        tidy(&mut open, |_| false, |_, process| process != 1);
         assert_eq!(played(&open), Some("Beta"));
         assert_eq!(open.games.len(), 1);
-        open.tidy(|_| false, |_, _| false);
+        tidy(&mut open, |_| false, |_, _| false);
         assert_eq!(open, Open::default());
     }
 
@@ -515,9 +620,13 @@ mod tests {
     #[test]
     fn a_game_with_its_window_is_running_whatever_else_says() {
         let mut open = three();
-        open.tidy(|_| false, |_, _| true);
+        tidy(&mut open, |_| false, |_, _| true);
         assert_eq!(open.games.len(), 3);
-        open.tidy(|game| game.process == 3, |_, process| process == 1);
+        tidy(
+            &mut open,
+            |game| game.process == 3,
+            |_, process| process == 1,
+        );
         let left: Vec<(u32, Option<isize>)> = open
             .games
             .iter()
@@ -558,7 +667,7 @@ mod tests {
             titles(&open, 8),
             named(&[(1, "Alpha"), (4, "Beta"), (3, "Gamma")])
         );
-        open.tidy(|_| true, |_, process| process == 4);
+        tidy(&mut open, |_| true, |_, process| process == 4);
         assert_eq!(titles(&open, 8), named(&[(1, "Alpha"), (4, "Beta")]));
     }
 
@@ -570,7 +679,7 @@ mod tests {
         assert_eq!(open.game().unwrap().window, Some(10));
         open.front(&seen(1, "Alpha"), 12, (1920, 1080));
         assert_eq!(open.game().unwrap().window, Some(12));
-        open.tidy(|_| true, |window, _| window != 12);
+        tidy(&mut open, |_| true, |window, _| window != 12);
         assert_eq!(open.game().unwrap().window, None);
         open.front(&seen(1, "Alpha"), 11, (640, 360));
         assert_eq!(open.game().unwrap().window, Some(11));
@@ -580,28 +689,28 @@ mod tests {
     fn desktop_can_be_picked_in_hybrid_mode_and_holds_until_switched_or_games_close() {
         let mut open = Open::default();
         open.front(&seen(1, "Alpha"), 10, WHOLE);
-        assert!(!open.play_desktop());
+        assert_eq!(open.play_desktop(), Switch::None);
         assert_eq!(played(&open), Some("Alpha"));
 
         open.allow_desktop(true);
-        assert!(open.play_desktop());
+        assert_eq!(open.play_desktop(), Switch::Capture);
         assert_eq!(played(&open), None);
         assert_eq!(open.listed(8).len(), 1);
-        assert!(!open.play_desktop());
+        assert_eq!(open.play_desktop(), Switch::None);
         open.front(&seen(1, "Alpha"), 10, WHOLE);
         open.front(&seen(2, "Beta"), 20, WHOLE);
-        open.tidy(|_| true, |_, _| true);
+        tidy(&mut open, |_| true, |_, _| true);
         assert_eq!(played(&open), None);
         assert_eq!(open.listed(8).len(), 2);
-        assert!(open.play(2));
+        assert_eq!(open.play(2), Switch::Capture);
         assert_eq!(played(&open), Some("Beta"));
-        assert!(open.play_desktop());
-        open.tidy(|_| false, |_, process| process == 1);
+        assert_eq!(open.play_desktop(), Switch::Capture);
+        tidy(&mut open, |_| false, |_, process| process == 1);
         assert_eq!(played(&open), None);
         assert_eq!(open.picked, Some(Pick::Desktop));
-        open.tidy(|_| false, |_, _| false);
+        tidy(&mut open, |_| false, |_, _| false);
         assert_eq!(open.picked, None);
-        assert!(!open.play_desktop());
+        assert_eq!(open.play_desktop(), Switch::None);
         open.front(&seen(3, "Gamma"), 30, WHOLE);
         assert_eq!(played(&open), Some("Gamma"));
     }
@@ -611,7 +720,7 @@ mod tests {
         let mut open = Open::default();
         open.allow_desktop(true);
         open.front(&seen(1, "Alpha"), 10, WHOLE);
-        assert!(open.play_desktop());
+        assert_eq!(open.play_desktop(), Switch::Capture);
         assert_eq!(played(&open), None);
 
         open.allow_desktop(false);
@@ -619,11 +728,56 @@ mod tests {
         assert_eq!(played(&open), Some("Alpha"));
 
         open.allow_desktop(true);
-        assert!(open.play_desktop());
-        open.tidy(|_| true, |_, _| false);
+        assert_eq!(open.play_desktop(), Switch::Capture);
+        tidy(&mut open, |_| true, |_, _| false);
         assert_eq!(open.picked, None);
         assert!(open.listed(8).is_empty());
-        assert!(!open.play(1));
-        assert!(!open.play_desktop());
+        assert_eq!(open.play(1), Switch::None);
+        assert_eq!(open.play_desktop(), Switch::None);
+    }
+
+    #[test]
+    fn picking_a_minimized_game_waits_and_switches_when_restored() {
+        let mut open = Open {
+            held: true,
+            allow_desktop: true,
+            ..Open::default()
+        };
+        open.front(&seen(1, "Mini Metro"), 10, (802, 632));
+        // minimizing the active game keeps it active
+        open.tidy(|_| true, |_, _| true, |window| window == 10, |_| (802, 632));
+        assert_eq!(played(&open), Some("Mini Metro"));
+        assert_eq!(open.waiting(), None);
+
+        // switch to desktop, then pick minimized mini metro
+        assert_eq!(open.play_desktop(), Switch::Capture);
+        assert_eq!(played(&open), None);
+        assert_eq!(open.play(1), Switch::Status);
+        assert_eq!(played(&open), None);
+        assert_eq!(open.waiting().map(|g| g.title.as_str()), Some("Mini Metro"));
+
+        // picking desktop cancels waiting
+        assert_eq!(open.play_desktop(), Switch::Status);
+        assert_eq!(open.waiting(), None);
+
+        // pick minimized game again, then restore it
+        assert_eq!(open.play(1), Switch::Status);
+        open.tidy(|_| true, |_, _| true, |_| false, |_| (1280, 720));
+        assert_eq!(open.waiting(), None);
+        assert_eq!(played(&open), Some("Mini Metro"));
+        assert_eq!(open.picked, Some(Pick::Game(1)));
+        assert_eq!(open.game().unwrap().size, (1280, 720));
+
+        // closing a waiting game clears waiting
+        assert_eq!(open.play_desktop(), Switch::Capture);
+        open.tidy(
+            |_| true,
+            |_, _| true,
+            |window| window == 10,
+            |_| (1280, 720),
+        );
+        assert_eq!(open.play(1), Switch::Status);
+        open.tidy(|_| false, |_, _| false, |_| false, |_| WHOLE);
+        assert_eq!(open.waiting(), None);
     }
 }

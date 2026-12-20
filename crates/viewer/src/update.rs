@@ -527,6 +527,7 @@ mod tests {
             config: Config::default(),
             games: Vec::new(),
             saving: Vec::new(),
+            waiting: String::new(),
         }
     }
 

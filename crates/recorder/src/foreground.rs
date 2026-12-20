@@ -14,7 +14,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
 };
 use windows::core::HSTRING;
 
@@ -74,6 +74,10 @@ pub fn is_window_of(window: isize, process: u32) -> bool {
             && GetWindowThreadProcessId(window, Some(&mut owner)) != 0
             && owner == process
     }
+}
+
+pub fn is_minimized(window: isize) -> bool {
+    unsafe { IsIconic(HWND(window as _)).as_bool() }
 }
 
 // queries image path by pid without opening process; still succeeds for exited zombies

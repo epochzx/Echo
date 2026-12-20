@@ -97,6 +97,9 @@ pub struct Status {
     // pending clip saves, oldest first
     #[serde(default)]
     pub saving: Vec<Saving>,
+    // minimized game waiting to restore before switching
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +147,7 @@ impl Status {
             return Some(text);
         }
         short.games.clear();
+        short.waiting.clear();
         short.encode()
     }
 
@@ -195,9 +199,12 @@ mod tests {
                     file: String::new(),
                 },
             ],
+            waiting: "Mini Metro".to_owned(),
         };
-        let text = status.encode().unwrap();
-        assert_eq!(Status::decode(&text), Some(status.clone()));
+        assert_eq!(
+            Status::decode(&status.encode().unwrap()),
+            Some(status.clone())
+        );
         let idle = Status {
             app: String::new(),
             session: false,
@@ -206,6 +213,7 @@ mod tests {
             art: String::new(),
             games: Vec::new(),
             saving: Vec::new(),
+            waiting: String::new(),
             ..status
         };
         assert_eq!(Status::decode(&idle.encode().unwrap()), Some(idle));
@@ -219,6 +227,7 @@ mod tests {
         assert!(!status.session);
         assert!(status.logo.is_empty() && status.art.is_empty());
         assert!(status.saving.is_empty());
+        assert!(status.waiting.is_empty());
     }
 
     #[test]
@@ -253,6 +262,7 @@ mod tests {
                 };
                 SAVING_LISTED
             ],
+            waiting: "x".repeat(200),
         };
         assert!(status.encode().is_some());
     }
@@ -288,6 +298,7 @@ mod tests {
             config: Config::default(),
             games: Vec::new(),
             saving: Vec::new(),
+            waiting: String::new(),
         };
         assert_eq!(status.encode(), None);
         assert_eq!(status.encode_shortened(), None);

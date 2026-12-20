@@ -64,7 +64,7 @@ use crate::cues::Cue;
 use crate::recorder::{Clip, Recorder};
 use crate::saving::Saved;
 use crate::tray::Tray;
-use crate::watch::{Game, Watch};
+use crate::watch::{Game, Switch, Watch};
 
 const USAGE: &str = "usage: echo-recorder          watch for games and record until stopped
        echo-recorder clip     save a clip from the running recorder
@@ -203,10 +203,14 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(CLIP)) {
             last_look = Instant::now();
             let locked = locked();
+            let had_waiting = watch.waiting().is_some();
             if watch.look()
                 || session.display_moved(&watch, &config, locked)
                 || session.unlocked(locked)
             {
+                if had_waiting && watch.waiting().is_none() {
+                    session.clear_refused();
+                }
                 if let Err(e) = session.follow(&watch, &config, &library, None) {
                     eprintln!("cannot record: {e}");
                 }
@@ -269,12 +273,14 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 // enforced on next save
                 room::keep(&library, &config.storage);
                 watch.hold(!config.recording.switch);
-                watch.allow_desktop(
-                    effective_target(
-                        config.capture.target,
-                        platform::supports_borderless_capture(),
-                    ) == ClipTarget::Hybrid,
+                let target = effective_target(
+                    config.capture.target,
+                    platform::supports_borderless_capture(),
                 );
+                watch.allow_desktop(target == ClipTarget::Hybrid);
+                if target == ClipTarget::Desktop {
+                    watch.clear_waiting();
+                }
                 watch.exclude(&config.games.excluded);
                 watch.look();
                 // stop before restart since desktop duplication rejects two sessions on one monitor
@@ -297,15 +303,24 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 control.publish(&session.status(&watch, &config));
             }
             Wake::Event(SWITCH) => {
-                let switched = match control.wanted() {
+                watch.refresh_windows();
+                let before = watch.snapshot();
+                let outcome = match control.wanted() {
                     SWITCH_DESKTOP => watch.play_desktop(),
                     process => watch.play(process),
                 };
-                if switched {
-                    if let Err(e) = session.follow(&watch, &config, &library, None) {
-                        eprintln!("cannot record: {e}");
+                match outcome {
+                    Switch::Capture => {
+                        // explicit pick retries even if target failed earlier
+                        session.clear_refused();
+                        if let Err(e) = session.follow(&watch, &config, &library, None) {
+                            eprintln!("cannot record: {e}");
+                            watch.restore(before);
+                        }
+                        control.publish(&session.status(&watch, &config));
                     }
-                    control.publish(&session.status(&watch, &config));
+                    Switch::Status => control.publish(&session.status(&watch, &config)),
+                    Switch::None => {}
                 }
             }
             Wake::Event(SAVED) => control.publish(&session.status(&watch, &config)),
@@ -697,6 +712,10 @@ struct Session {
 }
 
 impl Session {
+    fn clear_refused(&mut self) {
+        self.refused = None;
+    }
+
     // fallback forces restart on config reload and restores old config on failure
     fn follow(
         &mut self,
@@ -968,6 +987,10 @@ impl Session {
                 })
                 .collect(),
             saving: self.saved.listed(),
+            waiting: watch
+                .waiting()
+                .map(|game| game.title.clone())
+                .unwrap_or_default(),
         }
     }
 }
