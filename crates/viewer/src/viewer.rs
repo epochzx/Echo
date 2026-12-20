@@ -10,7 +10,7 @@ use echo_core::mp4::Muted;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage, Rgba,
+    Bounds, Context, Entity, EntityId, MouseDownEvent, ObjectFit, Pixels, RenderImage,
     SharedString, Subscription, Task, Window, WindowControlArea, canvas, deferred, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, svg,
 };
@@ -614,22 +614,16 @@ impl Viewer {
 
     fn switcher(
         &self,
+        label: impl IntoElement,
         games: Vec<(u32, SharedString, bool)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let open = self.switching;
         let place = self.switch_button.clone();
         let button_place = place.clone();
-        let rest_bg = Rgba {
-            a: 0.8,
-            ..theme::background()
-        };
-        let rest_border = rgba(0xffffff26);
-        let active_border = rgba(0xffffff40);
         div()
             .relative()
             .flex_none()
-            .ml_1()
             .child(
                 div()
                     .id("switch-game")
@@ -637,16 +631,12 @@ impl Viewer {
                     // prevent top bar drag
                     .occlude()
                     .relative()
-                    .size(px(22.))
+                    .py_1()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if open { active_border } else { rest_border })
-                    .bg(if open { theme::hover() } else { rest_bg })
+                    .text_color(if open { rgb(0xffffff) } else { theme::text() })
                     .cursor_pointer()
-                    .hover(move |style| style.bg(theme::hover()).border_color(active_border))
+                    .hover(|style| style.text_color(rgb(0xffffff)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.switch_list(!this.switching, cx);
                     }))
@@ -657,13 +647,35 @@ impl Viewer {
                             .left_0()
                             .size_full(),
                     )
+                    .child(label)
                     .child(
-                        svg()
-                            .data(CHEVRON_DOWN)
-                            .size(px(12.))
+                        div()
+                            .relative()
                             .flex_none()
-                            .text_color(if open { rgb(0xffffff) } else { theme::text() })
-                            .group_hover("switch-game", |style| style.text_color(rgb(0xffffff))),
+                            .ml(px(2.))
+                            .top(px(DOT_DROP))
+                            .size(px(16.))
+                            .child(
+                                svg()
+                                    .data(CHEVRON_SHADOW)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .text_color(rgba(0x000000e6)),
+                            )
+                            .child(
+                                svg()
+                                    .data(CHEVRON_DOWN)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .text_color(if open { rgb(0xffffff) } else { theme::text() })
+                                    .group_hover("switch-game", |style| {
+                                        style.text_color(rgb(0xffffff))
+                                    }),
+                            ),
                     ),
             )
             .when(open, |control| {
@@ -671,7 +683,7 @@ impl Viewer {
                     deferred(
                         list_box("open-games")
                             .absolute()
-                            .top(px(26.))
+                            .top(px(30.))
                             .left_0()
                             .min_w(px(200.))
                             .max_w(px(360.))
@@ -1236,44 +1248,54 @@ impl Viewer {
                                 theme::faint()
                             }),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let state = div()
+                            .flex_none()
+                            .when(!running, |state| state.text_color(theme::muted()))
+                            .child(state);
+                        let line = div()
                             .flex()
                             .items_center()
                             .gap_1()
                             .text_size(px(15.))
-                            .line_height(px(22.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .when(!running, |state| state.text_color(theme::muted()))
-                                    .child(state),
-                            )
-                            .when_some(game, |line, game| {
-                                line.when_some(self.logo.clone(), |line, logo| {
-                                    line.child(
-                                        img(logo)
-                                            .flex_none()
-                                            .size(px(LOGO))
-                                            .rounded(px(3.))
-                                            .ml(px(6.))
-                                            .mr(px(2.))
-                                            .relative()
-                                            .top(px(1.)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .max_w(px(240.))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(game),
-                                )
-                            })
-                            .when(!games.is_empty(), |line| {
-                                line.child(self.switcher(games, cx))
-                            }),
-                    ),
+                            .line_height(px(22.));
+                        match game {
+                            Some(game) => {
+                                let target = div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(self.logo.clone(), |target, logo| {
+                                        target.child(
+                                            img(logo)
+                                                .flex_none()
+                                                .size(px(LOGO))
+                                                .rounded(px(3.))
+                                                .ml(px(6.))
+                                                .mr(px(2.))
+                                                .relative()
+                                                .top(px(1.)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .max_w(px(240.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(game),
+                                    );
+                                if games.is_empty() {
+                                    line.child(state).child(target)
+                                } else {
+                                    line.child(state).child(self.switcher(target, games, cx))
+                                }
+                            }
+                            None if !games.is_empty() => {
+                                line.child(self.switcher(state, games, cx))
+                            }
+                            None => line.child(state),
+                        }
+                    }),
             )
             .child(
                 div()
@@ -1409,8 +1431,9 @@ const CLIPS: &str = "\u{e714}";
 const GEAR: &str = "\u{e713}";
 const DOWNLOAD: &str = "\u{e896}";
 
-// thicker chevron svg for game switcher
-const CHEVRON_DOWN: &[u8] = br##"<svg viewBox="0 0 12 12" xmlns="http://www.w3.org/2000/svg"><path d="M2.5 4.25 6 7.75 9.5 4.25" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+// switcher chevron and soft shadow behind it
+const CHEVRON_DOWN: &[u8] = br##"<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="M4.5 6.25 8 9.75 11.5 6.25" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const CHEVRON_SHADOW: &[u8] = br##"<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><defs><filter id="s" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16"><feGaussianBlur stdDeviation="1.1"/></filter></defs><path d="M4.5 7 8 10.5 11.5 7" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" filter="url(#s)"/></svg>"##;
 
 fn glance() -> gpui::Div {
     div()
