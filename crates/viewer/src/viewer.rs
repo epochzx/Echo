@@ -22,7 +22,7 @@ use crate::player::Player;
 use crate::release_notes::{self, NotesBox};
 use crate::saving_audio::{self, SavingAudio};
 use crate::settings::{ReadNotes, Saved, Settings, UpdateAsked, Updates, hotkey_cap};
-use crate::widgets::{icon, icon_by_words, list_box, list_line, notice, tip_box, toast};
+use crate::widgets::{icon, icon_by_words, list_box, list_line, tip_box, toast};
 use crate::{
     art, compress, crop, format, link, logo, original, player, theme, trim, update, whats_new, work,
 };
@@ -77,8 +77,6 @@ pub struct Viewer {
     art_of: Option<(String, String)>,
     art: Option<Arc<RenderImage>>,
     problem: Option<SharedString>,
-    // waiting game title whose restore notice was dismissed
-    waiting_dismissed: Option<String>,
     _logo: Task<()>,
     _art: Task<()>,
     _looking: Task<()>,
@@ -214,7 +212,6 @@ impl Viewer {
             art_of: None,
             art: None,
             problem: None,
-            waiting_dismissed: None,
             _logo: Task::ready(()),
             _art: Task::ready(()),
             _looking: looking,
@@ -486,13 +483,6 @@ impl Viewer {
         }
         if seen != self.recorder {
             self.recorder = seen;
-            let waiting = self
-                .status()
-                .map(|status| status.waiting.as_str())
-                .filter(|waiting| !waiting.is_empty());
-            if self.waiting_dismissed.as_deref() != waiting {
-                self.waiting_dismissed = None;
-            }
             self.find_logo(cx);
             self.find_art(cx);
             self.show_recording(cx);
@@ -612,7 +602,6 @@ impl Viewer {
 
     // process id or desktop sentinel in hybrid mode
     fn switch_to(&mut self, process: u32, cx: &mut Context<Self>) {
-        self.waiting_dismissed = None;
         self.switch_list(false, cx);
         if !link::switch_to(process) {
             return;
@@ -1517,27 +1506,6 @@ impl Render for Viewer {
                         cx.notify();
                     }),
                 ))
-            })
-            .when(self.problem.is_none(), |root| {
-                let waiting = self
-                    .status()
-                    .map(|status| status.waiting.as_str())
-                    .filter(|waiting| !waiting.is_empty())
-                    .filter(|waiting| self.waiting_dismissed.as_deref() != Some(*waiting))
-                    .map(str::to_owned);
-                root.when_some(waiting, |root, waiting| {
-                    let message: SharedString = format!(
-                        "{waiting} is minimized — Echo will switch to it once you restore it"
-                    )
-                    .into();
-                    root.child(notice(
-                        message,
-                        cx.listener(move |this, _, _, cx| {
-                            this.waiting_dismissed = Some(waiting.clone());
-                            cx.notify();
-                        }),
-                    ))
-                })
             })
             .child(
                 div()

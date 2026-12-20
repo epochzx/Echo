@@ -503,7 +503,6 @@ unknown field `auto_update`, expected `start_minimized` or `quit_on_close`
             config: Config::default(),
             games: Vec::new(),
             saving: Vec::new(),
-            waiting: String::new(),
         }
     }
 

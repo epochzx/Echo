@@ -104,7 +104,6 @@ fn button_look(
 }
 
 const WARNING: &str = "\u{e7ba}";
-const INFO: &str = "\u{e946}";
 /// cross
 const DISMISS: &str = "\u{e8bb}";
 const TOAST_LIFT: f32 = 16.;
@@ -113,23 +112,6 @@ const TOAST_WIDTH: f32 = 640.;
 /// lay in a `relative` box, forget the message in `dismissed`
 pub fn toast(
     message: SharedString,
-    dismissed: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    banner(message, theme::problem(), WARNING, dismissed)
-}
-
-/// informational bottom notice, same frame as `toast` in accent blue
-pub fn notice(
-    message: SharedString,
-    dismissed: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    banner(message, theme::accent(), INFO, dismissed)
-}
-
-fn banner(
-    message: SharedString,
-    accent: Rgba,
-    glyph: &'static str,
     dismissed: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     deferred(
@@ -155,15 +137,18 @@ fn banner(
                     .py_1()
                     .rounded_lg()
                     .border_1()
-                    .border_color(Rgba { a: 0.5, ..accent })
+                    .border_color(Rgba {
+                        a: 0.5,
+                        ..theme::problem()
+                    })
                     .bg(theme::raised())
                     .shadow_lg()
                     .text_sm()
                     .child(
-                        icon_by_words(glyph)
+                        icon_by_words(WARNING)
                             .flex_none()
                             .text_size(px(14.))
-                            .text_color(accent),
+                            .text_color(theme::problem()),
                     )
                     .child(div().flex_1().min_w_0().py_1().child(message))
                     .child(

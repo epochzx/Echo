@@ -64,7 +64,7 @@ use crate::cues::Cue;
 use crate::recorder::{Clip, Recorder};
 use crate::saving::Saved;
 use crate::tray::Tray;
-use crate::watch::{Game, Switch, Watch};
+use crate::watch::{Game, Watch};
 
 const USAGE: &str = "usage: echo-recorder          watch for games and record until stopped
        echo-recorder clip     save a clip from the running recorder
@@ -203,14 +203,10 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
         if last_look.elapsed() >= LOOK || matches!(woken, Wake::Event(CLIP)) {
             last_look = Instant::now();
             let locked = locked();
-            let had_waiting = watch.waiting().is_some();
             if watch.look()
                 || session.display_moved(&watch, &config, locked)
                 || session.unlocked(locked)
             {
-                if had_waiting && watch.waiting().is_none() {
-                    session.clear_refused();
-                }
                 if let Err(e) = session.follow(&watch, &config, &library, None) {
                     eprintln!("cannot record: {e}");
                 }
@@ -273,14 +269,12 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
                 // enforced on next save
                 room::keep(&library, &config.storage);
                 watch.hold(!config.recording.switch);
-                let target = effective_target(
-                    config.capture.target,
-                    platform::supports_borderless_capture(),
+                watch.allow_desktop(
+                    effective_target(
+                        config.capture.target,
+                        platform::supports_borderless_capture(),
+                    ) == ClipTarget::Hybrid,
                 );
-                watch.allow_desktop(target == ClipTarget::Hybrid);
-                if target == ClipTarget::Desktop {
-                    watch.clear_waiting();
-                }
                 watch.exclude(&config.games.excluded);
                 watch.look();
                 // stop before restart since desktop duplication rejects two sessions on one monitor
@@ -305,22 +299,18 @@ fn record(replace: bool) -> Result<(), Box<dyn Error>> {
             Wake::Event(SWITCH) => {
                 watch.refresh_windows();
                 let before = watch.snapshot();
-                let outcome = match control.wanted() {
+                let switched = match control.wanted() {
                     SWITCH_DESKTOP => watch.play_desktop(),
                     process => watch.play(process),
                 };
-                match outcome {
-                    Switch::Capture => {
-                        // explicit pick retries even if target failed earlier
-                        session.clear_refused();
-                        if let Err(e) = session.follow(&watch, &config, &library, None) {
-                            eprintln!("cannot record: {e}");
-                            watch.restore(before);
-                        }
-                        control.publish(&session.status(&watch, &config));
+                if switched {
+                    // explicit pick retries even if target failed earlier
+                    session.clear_refused();
+                    if let Err(e) = session.follow(&watch, &config, &library, None) {
+                        eprintln!("cannot record: {e}");
+                        watch.restore(before);
                     }
-                    Switch::Status => control.publish(&session.status(&watch, &config)),
-                    Switch::None => {}
+                    control.publish(&session.status(&watch, &config));
                 }
             }
             Wake::Event(SAVED) => control.publish(&session.status(&watch, &config)),
@@ -518,6 +508,16 @@ struct Target {
 // in hybrid mode, windowless game falls back to desktop
 fn recorded(game: Option<&Game>, target: ClipTarget) -> Option<&Game> {
     game.filter(|game| target != ClipTarget::Hybrid || game.window.is_some())
+}
+
+// wait to start window capture while minimized, keeping an already-running capture alive
+fn waiting_minimized(game: Option<&Game>, wanted: &Target, running: Option<&Target>) -> bool {
+    game.is_some_and(|game| {
+        game.minimized
+            && wanted.window.is_some()
+            && wanted.window == game.window
+            && running.is_none_or(|now| now.window != wanted.window)
+    })
 }
 
 // false if windows refuses query
@@ -892,6 +892,13 @@ impl Session {
         let Some(wanted) = Target::now(watch.game(), config) else {
             return Ok(self.stop());
         };
+        if waiting_minimized(
+            watch.game(),
+            &wanted,
+            self.running.as_ref().map(|(_, now)| now),
+        ) {
+            return Ok(self.stop());
+        }
         if let Some((recorder, now)) = &mut self.running
             && !anew
             && !now.differs_in_kind(&wanted, config)
@@ -943,22 +950,24 @@ impl Session {
     }
 
     fn status(&self, watch: &Watch, config: &Config) -> Status {
-        let (app, recording, whole_display, session) =
-            self.running
-                .as_ref()
-                .map_or_else(Default::default, |(recorder, target)| {
-                    (
-                        target.title.clone(),
-                        recorder.describe(),
-                        target.window.is_none(),
-                        recorder.recording().is_some(),
-                    )
-                });
         let target = effective_target(
             config.capture.target,
             platform::supports_borderless_capture(),
         );
         let played = recorded(watch.game(), target);
+        let (app, recording, whole_display, session) = match &self.running {
+            Some((recorder, running)) => (
+                running.title.clone(),
+                recorder.describe(),
+                running.window.is_none(),
+                recorder.recording().is_some(),
+            ),
+            // show selected minimized game in top bar while buffer waits for restore
+            None => match played.filter(|game| target != ClipTarget::Desktop && game.minimized) {
+                Some(game) => (game.title.clone(), String::new(), false, false),
+                None => Default::default(),
+            },
+        };
         Status {
             app,
             recording,
@@ -987,10 +996,6 @@ impl Session {
                 })
                 .collect(),
             saving: self.saved.listed(),
-            waiting: watch
-                .waiting()
-                .map(|game| game.title.clone())
-                .unwrap_or_default(),
         }
     }
 }
@@ -1663,5 +1668,23 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(*events.borrow(), ["stop H.264", "fail 240", "resume H.264"]);
         assert_eq!(running.as_ref().map(|(codec, _)| *codec), Some(Codec::H264));
+    }
+
+    #[test]
+    fn minimized_game_waits_for_restore_only_before_capture_starts() {
+        let mut game = Game::for_test(1, "Mini Metro", Some(42));
+        game.minimized = true;
+        let window = Target::wanted(Some(&game), ClipTarget::Hybrid).unwrap();
+        let desktop = Target::wanted(None, ClipTarget::Hybrid).unwrap();
+        let screen = Target::wanted(Some(&game), ClipTarget::Desktop).unwrap();
+
+        assert!(waiting_minimized(Some(&game), &window, None));
+        assert!(waiting_minimized(Some(&game), &window, Some(&desktop)));
+        // already capturing the same window continues while minimized
+        assert!(!waiting_minimized(Some(&game), &window, Some(&window)));
+        // entire screen mode does not capture the game window
+        assert!(!waiting_minimized(Some(&game), &screen, None));
+        game.minimized = false;
+        assert!(!waiting_minimized(Some(&game), &window, None));
     }
 }
