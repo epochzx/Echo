@@ -81,7 +81,7 @@ fn keep(picture: &RgbaImage, file: &Path) -> io::Result<()> {
 }
 
 // game art size in pixels, 2x top bar slot for dpi scaling
-pub const ART: (u32, u32) = (480, 110);
+pub const ART: (u32, u32) = (560, 110);
 // art opacity bounds from left edge under text to peak
 const DIMMEST: f32 = 0.12;
 const BRIGHTEST: f32 = 0.42;
@@ -116,14 +116,14 @@ fn backdrop(file: &Path, under: [u8; 3]) -> Option<RgbaImage> {
     }))
 }
 
-// opacity curve across width, dim under text and fading to zero on right
+// opacity curve across width, dim under text and easing smoothly to zero on right
 fn shown(across: f32) -> f32 {
     let smooth = |along: f32| {
         let along = along.clamp(0., 1.);
         along * along * (3. - 2. * along)
     };
-    let rise = smooth(across / 0.6);
-    let fall = 1. - smooth((across - 0.75) / 0.25);
+    let rise = smooth(across / 0.55);
+    let fall = (1. - smooth((across - 0.55) / 0.45)).powf(1.25);
     (DIMMEST + (BRIGHTEST - DIMMEST) * rise) * fall
 }
 
@@ -330,14 +330,14 @@ mod tests {
     #[test]
     fn the_art_is_dimmest_under_the_words_and_ends_in_the_bars_colour() {
         assert!((shown(0.) - DIMMEST).abs() < 0.001);
-        assert!((shown(0.7) - BRIGHTEST).abs() < 0.001);
+        assert!((shown(0.55) - BRIGHTEST).abs() < 0.001);
         assert!(shown(1.).abs() < 0.001);
         let most = (0..=100)
             .map(|step| shown(step as f32 / 100.))
             .fold(0., f32::max);
         assert!(most <= BRIGHTEST + 0.001, "{most}");
-        assert!(shown(0.2) < shown(0.4) && shown(0.4) < shown(0.6));
-        assert!(shown(0.8) > shown(0.9) && shown(0.9) > shown(1.));
+        assert!(shown(0.15) < shown(0.35) && shown(0.35) < shown(0.55));
+        assert!(shown(0.65) > shown(0.8) && shown(0.8) > shown(0.9) && shown(0.9) > shown(1.));
     }
 
     #[test]
@@ -360,7 +360,7 @@ mod tests {
         };
         let edge = made.get_pixel(ART.0 - 1, 40);
         assert!(near(edge, 22, 23, 28), "{edge:?}");
-        let most = made.get_pixel(ART.0 * 7 / 10, 40);
+        let most = made.get_pixel(ART.0 * 55 / 100, 40);
         assert!(near(most, 114, 64, 25), "{most:?}");
         let left = made.get_pixel(0, 40);
         assert!(near(left, 48, 35, 27), "{left:?}");
@@ -376,7 +376,7 @@ mod tests {
         .save(&tall)
         .unwrap();
         let made = backdrop(&tall, [0, 0, 0]).unwrap();
-        assert!(made.get_pixel(ART.0 * 7 / 10, ART.1 / 2)[0] > 90);
+        assert!(made.get_pixel(ART.0 * 55 / 100, ART.1 / 2)[0] > 90);
         let broken = folder.join("broken.jpg");
         std::fs::write(&broken, "not a picture").unwrap();
         assert!(backdrop(&broken, under).is_none());
