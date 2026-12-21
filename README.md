@@ -4,7 +4,7 @@ A lightweight app for game clipping and recording. It runs quietly in the backgr
 
 No ads, no bloat, just clipping.
 
-![Echo vs Medal and ShadowPlay while clipping Call of Duty: Modern Warfare 4](bench/charts/echo-vs-medal-shadowplay-mw4.png)
+
 
 ## Features
 
