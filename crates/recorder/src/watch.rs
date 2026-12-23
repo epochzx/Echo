@@ -170,6 +170,13 @@ impl Watch {
                 {
                     self.front = self.identify(process);
                 }
+                // before full screen, which would keep java's name
+                if let Some(seen) = &mut self.front
+                    && !seen.game
+                    && games::is_minecraft(&seen.file, &foreground::title_of(window))
+                {
+                    seen.turn_out_minecraft(&self.excluded);
+                }
                 if let Some(seen) = &mut self.front
                     && !seen.ours
                     && !seen.excluded
@@ -212,6 +219,16 @@ impl Watch {
             art: titled.art,
             file,
         })
+    }
+}
+
+impl Seen {
+    fn turn_out_minecraft(&mut self, excluded: &[String]) {
+        games::MINECRAFT.clone_into(&mut self.title);
+        self.excluded = games::excluded(excluded, &self.title, &self.file);
+        self.game = !self.excluded;
+        // the program's icon is java's
+        self.logo.clear();
     }
 }
 
@@ -412,6 +429,25 @@ mod tests {
         is_window: impl Fn(isize, u32) -> bool,
     ) {
         open.tidy(running, is_window, |_| false, |_| WHOLE);
+    }
+
+    #[test]
+    fn java_found_to_be_minecraft_takes_its_name_and_can_be_excluded() {
+        let java = || Seen {
+            file: "javaw".to_owned(),
+            game: false,
+            logo: vec![PathBuf::from("javaw.exe")],
+            ..seen(1, "Azul Zulu 25")
+        };
+        let mut found = java();
+        found.turn_out_minecraft(&[]);
+        assert_eq!(found.title, "Minecraft");
+        assert!(found.game && !found.excluded && found.logo.is_empty());
+        for name in ["minecraft", "javaw"] {
+            let mut found = java();
+            found.turn_out_minecraft(&[name.to_owned()]);
+            assert!(!found.game && found.excluded, "{name}");
+        }
     }
 
     #[test]

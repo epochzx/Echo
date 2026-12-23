@@ -221,6 +221,30 @@ pub fn in_a_steam_library(program: &Path) -> bool {
     comparable(program).contains(STEAM_GAMES)
 }
 
+pub const MINECRAFT: &str = "Minecraft";
+
+// lowercase path substring of the java modrinth installs for minecraft
+const MINECRAFT_JAVA: &str = "\\modrinthapp\\meta\\java_versions\\";
+
+// lowercase starts of java window titles that are not the game's
+const NOT_MINECRAFT: [&str; 2] = ["minecraft server", "minecraft launcher"];
+
+fn is_java(file: &str) -> bool {
+    file.eq_ignore_ascii_case("javaw") || file.eq_ignore_ascii_case("java")
+}
+
+pub fn is_minecrafts_java(program: &Path, file: &str) -> bool {
+    is_java(file) && comparable(program).contains(MINECRAFT_JAVA)
+}
+
+// minecraft runs as java, told apart by its window title
+pub fn is_minecraft(file: &str, window_title: &str) -> bool {
+    let title = window_title.trim_start().to_lowercase();
+    is_java(file)
+        && title.starts_with("minecraft")
+        && !NOT_MINECRAFT.iter().any(|other| title.starts_with(other))
+}
+
 // matches sanitized title or exe stem case-insensitively
 pub fn excluded(excluded: &[String], title: &str, file: &str) -> bool {
     let file = file.to_lowercase();
@@ -472,6 +496,41 @@ mod tests {
         ] {
             assert!(!in_a_games_folder(Path::new(other)), "{other}");
         }
+    }
+
+    #[test]
+    fn java_with_minecrafts_window_is_minecraft() {
+        for title in [
+            "Minecraft* 26.3 - Multiplayer (3rd-party Server)",
+            "Minecraft 1.8.9",
+            "Minecraft: NeoForge Loading...",
+        ] {
+            assert!(is_minecraft("javaw", title), "{title}");
+            assert!(is_minecraft("Java", title), "{title}");
+            assert!(!is_minecraft("chrome", title), "{title}");
+        }
+        for title in [
+            "",
+            "IntelliJ IDEA",
+            "How to play Minecraft",
+            "Minecraft server",
+            "Minecraft Launcher 1.6.93",
+        ] {
+            assert!(!is_minecraft("javaw", title), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_java_modrinth_installs_is_minecrafts() {
+        let modrinth = Path::new(
+            "C:\\Users\\someone\\AppData\\Roaming\\ModrinthApp\\meta\\java_versions\\zulu25\\bin\\javaw.exe",
+        );
+        assert!(is_minecrafts_java(modrinth, "javaw"));
+        assert!(!is_minecrafts_java(modrinth, "keytool"));
+        assert!(!is_minecrafts_java(
+            Path::new("C:\\Program Files\\Java\\jdk-25\\bin\\javaw.exe"),
+            "javaw"
+        ));
     }
 
     #[test]

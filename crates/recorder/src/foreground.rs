@@ -14,7 +14,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow,
 };
 use windows::core::HSTRING;
 
@@ -58,6 +59,13 @@ pub fn fills_its_display(window: HWND) -> bool {
         .as_bool()
             && place == display.rcMonitor
     }
+}
+
+// windows' own copy of the title, no message sent to the program
+pub fn title_of(window: HWND) -> String {
+    let mut letters = [0u16; 256];
+    let length = unsafe { GetWindowTextW(window, &mut letters) };
+    String::from_utf16_lossy(&letters[..usize::try_from(length).unwrap_or(0)])
 }
 
 pub fn window_size(window: HWND) -> (i32, i32) {
@@ -248,6 +256,15 @@ impl Titles {
                 art: None,
             };
         };
+        if games::is_minecrafts_java(&path, file) {
+            return Titled {
+                title: games::MINECRAFT.to_owned(),
+                game: true,
+                // the program's icon is java's
+                logo: Vec::new(),
+                art: None,
+            };
+        }
         let mut steam = self.steam.title_of(&path).map(str::to_owned);
         if steam.is_none() && games::in_a_steam_library(&path) {
             // rescan steam libraries for newly installed game
