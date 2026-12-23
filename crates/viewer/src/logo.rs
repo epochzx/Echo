@@ -31,10 +31,27 @@ fn from(files: &[String]) -> Option<RenderImage> {
     Some(RenderImage::new(vec![Frame::new(picture)]))
 }
 
-// extracts logo and caches copy under folder
-pub fn from_for(files: &[String], game: &str, folder: &Path) -> Option<RenderImage> {
-    let picture = files.iter().find_map(|file| pixels(Path::new(file)))?;
-    if !game.is_empty() && !games::same(game, games::DESKTOP) {
+// logo from files, else kept copy, else fetched rgba icon; caches copy under folder
+pub fn from_for(
+    files: &[String],
+    game: &str,
+    folder: &Path,
+    fetch: impl FnOnce() -> Option<RgbaImage>,
+) -> Option<RenderImage> {
+    let named = !game.is_empty() && !games::same(game, games::DESKTOP);
+    let on_disk = files.iter().find_map(|file| pixels(Path::new(file)));
+    let picture = match on_disk {
+        Some(picture) => picture,
+        None if named => {
+            let kept = kept_path(folder, game);
+            match kept.is_file().then(|| pixels(&kept)).flatten() {
+                Some(picture) => return Some(RenderImage::new(vec![Frame::new(picture)])),
+                None => sized(fetch()?),
+            }
+        }
+        None => return None,
+    };
+    if named {
         let file = kept_path(folder, game);
         if let Err(e) = keep(&picture, &file) {
             eprintln!("logo of {game} could not be kept: {e}");
@@ -60,6 +77,19 @@ pub fn for_game(game: &str, steam: &SteamGames, folder: &Path) -> Option<RenderI
 
 fn kept_path(folder: &Path, game: &str) -> PathBuf {
     folder.join(format!("{}.png", folder_name(game)))
+}
+
+// rgba icon of any size to bgra no larger than shown
+fn sized(icon: RgbaImage) -> RgbaImage {
+    let mut picture = if icon.width().max(icon.height()) > SIDE {
+        image::imageops::resize(&icon, SIDE, SIDE, FilterType::Triangle)
+    } else {
+        icon
+    };
+    for pixel in picture.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    picture
 }
 
 // converts bgra to rgba and writes png atomically
@@ -311,7 +341,8 @@ mod tests {
         sample.save(&source).unwrap();
 
         let files = [source.display().to_string()];
-        assert!(from_for(&files, "Call of Duty: Black Ops 7", &logos).is_some());
+        let never = || -> Option<RgbaImage> { panic!("nothing should be fetched") };
+        assert!(from_for(&files, "Call of Duty: Black Ops 7", &logos, never).is_some());
         let saved = logos.join("Call of Duty Black Ops 7.png");
         assert!(saved.is_file());
         let read = pixels(&saved).unwrap();
@@ -321,10 +352,41 @@ mod tests {
         let no_steam = SteamGames::default();
         assert!(for_game("Call of Duty Black Ops 7", &no_steam, &logos).is_some());
         assert!(for_game("Unknown Game", &no_steam, &logos).is_none());
-        assert!(from_for(&files, games::DESKTOP, &logos).is_some());
+        assert!(from_for(&files, games::DESKTOP, &logos, never).is_some());
         assert!(!logos.join("Desktop.png").exists());
         assert!(for_game(games::DESKTOP, &no_steam, &logos).is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_game_with_no_logo_on_the_pc_has_one_fetched_once_and_kept() {
+        let logos = std::env::temp_dir().join(format!("echo-logo-fetch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&logos);
+        let never = || -> Option<RgbaImage> { panic!("nothing should be fetched") };
+        assert!(from_for(&[], games::DESKTOP, &logos, never).is_none());
+        assert!(from_for(&[], "", &logos, never).is_none());
+        assert!(from_for(&[], "Minecraft", &logos, || None).is_none());
+
+        // left half red, right half clear
+        let icon = RgbaImage::from_fn(256, 256, |x, _| {
+            image::Rgba(if x < 128 {
+                [200, 40, 10, 255]
+            } else {
+                [0, 0, 0, 0]
+            })
+        });
+        let logo = from_for(&[], "Minecraft", &logos, || Some(icon)).unwrap();
+        assert_eq!(logo.size(0).width.0, SIDE as i32);
+        assert_eq!(logo.as_bytes(0).unwrap()[..4], [10, 40, 200, 255]);
+        let kept = image::open(logos.join("Minecraft.png"))
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(kept.get_pixel(2, 2).0, [200, 40, 10, 255]);
+        assert_eq!(kept.get_pixel(SIDE - 2, 2).0[3], 0);
+
+        assert!(from_for(&[], "Minecraft", &logos, never).is_some());
+        assert!(for_game("Minecraft", &SteamGames::default(), &logos).is_some());
+        fs::remove_dir_all(&logos).unwrap();
     }
 
     #[test]

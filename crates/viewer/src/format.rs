@@ -183,17 +183,11 @@ pub fn how_to_stop(key: Option<Hotkey>) -> String {
     }
 }
 
-// candidate logo files, best first
-pub fn logo(status: Option<&Status>) -> &[String] {
-    match status {
-        Some(status)
-            if matches!(shown(Some(status)), Shown::Game(_))
-                || recorded(Some(status)).is_some() =>
-        {
-            &status.logo
-        }
-        _ => &[],
-    }
+// game name and candidate logo files, best first
+pub fn logo(status: Option<&Status>) -> Option<(&str, &[String])> {
+    let status = status?;
+    (matches!(shown(Some(status)), Shown::Game(_)) || recorded(Some(status)).is_some())
+        .then_some((&status.app, &status.logo))
 }
 
 // game name and steam art path when clipping game
@@ -421,13 +415,14 @@ mod tests {
                 saving: Vec::new(),
             }
         };
+        let bf6 = Some(("Battlefield 6", &["C:\\Games\\bf6.exe".to_owned()][..]));
         assert_eq!(clipping(None), ("Nothing to clip", None));
-        assert!(logo(None).is_empty() && art(None).is_none());
+        assert!(logo(None).is_none() && art(None).is_none());
         let idle = status("", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&idle)), ("Nothing to clip", None));
         let game = status("Battlefield 6", false, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&game)), ("Clipping", Some("Battlefield 6")));
-        assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
+        assert_eq!(logo(Some(&game)), bf6);
         assert_eq!(
             art(Some(&game)),
             Some(("Battlefield 6", "C:\\Games\\library_hero.jpg"))
@@ -437,7 +432,7 @@ mod tests {
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
         assert_eq!(clipping(Some(&screen)), ("Clipping entire screen", None));
         for nameless in [&idle, &desktop, &screen] {
-            assert!(logo(Some(nameless)).is_empty());
+            assert!(logo(Some(nameless)).is_none());
             assert!(art(Some(nameless)).is_none());
         }
         assert!(glows(Some(&desktop)) && glows(Some(&screen)));
@@ -466,9 +461,10 @@ mod tests {
                 saving: Vec::new(),
             }
         };
+        let bf6 = Some(("Battlefield 6", &["C:\\Games\\bf6.exe".to_owned()][..]));
         let game = status("Battlefield 6", false, ClipTarget::Game);
         assert_eq!(clipping(Some(&game)), ("Recording", Some("Battlefield 6")));
-        assert_eq!(logo(Some(&game)), ["C:\\Games\\bf6.exe"]);
+        assert_eq!(logo(Some(&game)), bf6);
         let desktop = status("Desktop", true, ClipTarget::Hybrid);
         assert_eq!(clipping(Some(&desktop)), ("Recording desktop", None));
         let screen = status("Battlefield 6", true, ClipTarget::Desktop);
@@ -480,13 +476,13 @@ mod tests {
         let key = Some(game.config.hotkeys.record);
         assert_eq!(recorded(Some(&game)), Some(("Battlefield 6", key)));
         assert_eq!(recorded(Some(&screen)), Some(("Battlefield 6", key)));
-        assert_eq!(logo(Some(&screen)), ["C:\\Games\\bf6.exe"]);
+        assert_eq!(logo(Some(&screen)), bf6);
         assert_eq!(recorded(Some(&desktop)), Some(("Desktop", key)));
         let no_game = Status {
             logo: Vec::new(),
             ..desktop.clone()
         };
-        assert!(logo(Some(&no_game)).is_empty());
+        assert_eq!(logo(Some(&no_game)), Some(("Desktop", &[][..])));
         assert_eq!(recorded(None), None);
         assert_eq!(recorded(Some(&idle)), None);
         let clipped = Status {

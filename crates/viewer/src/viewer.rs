@@ -70,8 +70,8 @@ pub struct Viewer {
     switching: bool,
     // switcher button bounds to ignore clicks on it in mouse-down-out
     switch_button: Rc<Cell<Bounds<Pixels>>>,
-    // exe paths last used to load game logo
-    logo_from: Vec<String>,
+    // (game, exe paths) last used to load game logo
+    logo_of: Option<(String, Vec<String>)>,
     logo: Option<Arc<RenderImage>>,
     // (game, steam art path) last used to load header art
     art_of: Option<(String, String)>,
@@ -207,7 +207,7 @@ impl Viewer {
             restarting: false,
             switching: false,
             switch_button: Rc::default(),
-            logo_from: Vec::new(),
+            logo_of: None,
             logo: None,
             art_of: None,
             art: None,
@@ -500,24 +500,26 @@ impl Viewer {
 
     fn find_logo(&mut self, cx: &mut Context<Self>) {
         let status = self.status();
-        let from = format::logo(status);
-        if from == self.logo_from {
+        let of = format::logo(status).map(|(game, from)| (game.to_owned(), from.to_vec()));
+        if of == self.logo_of {
             return;
         }
-        let game = status.map(|status| status.app.clone()).unwrap_or_default();
-        let from = from.to_vec();
-        self.logo_from.clone_from(&from);
+        self.logo_of.clone_from(&of);
         // explicitly drop previous gpui image handle
         if let Some(old) = self.logo.take() {
             cx.drop_image(old, None);
         }
-        self._logo = if from.is_empty() {
-            Task::ready(())
-        } else {
-            cx.spawn(async move |this, cx| {
+        self._logo = match of {
+            None => Task::ready(()),
+            Some((game, from)) => cx.spawn(async move |this, cx| {
                 let kept = game.clone();
                 let logo = cx
-                    .background_spawn(async move { logo::from_for(&from, &kept, &logo::folder()) })
+                    .background_spawn(async move {
+                        let folder = logo::folder();
+                        logo::from_for(&from, &kept, &folder, || {
+                            art::icon(&kept, &folder, art::key().as_deref())
+                        })
+                    })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     let found = logo.is_some();
@@ -529,7 +531,7 @@ impl Viewer {
                     this.show_recording(cx);
                     cx.notify();
                 });
-            })
+            }),
         };
     }
 

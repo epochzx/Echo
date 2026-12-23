@@ -8,7 +8,7 @@ use echo_core::games::tidy;
 use echo_core::library::folder_name;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ImageReader, RgbImage};
+use image::{DynamicImage, ImageReader, RgbImage, RgbaImage};
 use serde_json::Value;
 
 use crate::web::{self, Answer};
@@ -97,7 +97,7 @@ fn find_with(
     if nothing.exists() {
         return None;
     }
-    match look_up(game, key, fetch) {
+    match look_up(game, key, "heroes", pictures_among, picture_in, fetch) {
         Ok(Some(picture)) => match keep(&picture, &file) {
             Ok(()) => Some(file),
             Err(e) => {
@@ -118,12 +118,45 @@ fn find_with(
     }
 }
 
+// rgba icon of game, a definite miss marked in folder, blocks on network
+pub fn icon(game: &str, folder: &Path, key: Option<&str>) -> Option<RgbaImage> {
+    icon_with(game, folder, key, web::get)
+}
+
+fn icon_with(
+    game: &str,
+    folder: &Path,
+    key: Option<&str>,
+    fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
+) -> Option<RgbaImage> {
+    let key = key?;
+    let nothing = folder.join(format!("{}.none", folder_name(game)));
+    let _looking = LOOKING.lock().unwrap_or_else(PoisonError::into_inner);
+    if nothing.exists() {
+        return None;
+    }
+    match look_up(game, key, "icons", icons_among, icon_in, fetch) {
+        Ok(None) => {
+            let _ = fs::create_dir_all(folder).and_then(|()| fs::write(&nothing, ""));
+            None
+        }
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("logo of {game} could not be looked up: {why}");
+            None
+        }
+    }
+}
+
 // ok(none) means definitive miss, err means network or api failure
-fn look_up(
+fn look_up<P>(
     game: &str,
     key: &str,
+    kind: &str,
+    among: impl Fn(&[Value]) -> Vec<String>,
+    read: impl Fn(&[u8]) -> Result<P, String>,
     fetch: impl Fn(&str, Option<&str>, usize) -> Result<Answer, String>,
-) -> Result<Option<RgbImage>, String> {
+) -> Result<Option<P>, String> {
     let ask = |address: &str| listed(&fetch(address, Some(key), MOST_LIST)?);
     let games = ask(&format!(
         "{API}/search/autocomplete/{}",
@@ -132,18 +165,18 @@ fn look_up(
     let Some(id) = game_among(&games, game) else {
         return Ok(None);
     };
-    let pictures = ask(&format!("{API}/heroes/game/{id}"))?;
+    let pictures = ask(&format!("{API}/{kind}/game/{id}"))?;
     let mut failed = None;
-    for address in pictures_among(&pictures).into_iter().take(TRIES) {
+    for address in among(&pictures).into_iter().take(TRIES) {
         // never send key to image cdn
-        let read = fetch(&address, None, MOST_PICTURE).and_then(|answer| {
+        let picture = fetch(&address, None, MOST_PICTURE).and_then(|answer| {
             if answer.status == 200 {
-                picture_in(&answer.body)
+                read(&answer.body)
             } else {
                 Err(format!("status {} for a picture", answer.status))
             }
         });
-        match read {
+        match picture {
             Ok(picture) => return Ok(Some(picture)),
             Err(why) => failed = Some(why),
         }
@@ -194,21 +227,47 @@ fn plain(title: &str) -> String {
         .collect()
 }
 
-// filter wide safe still images, highest score first
-fn pictures_among(pictures: &[Value]) -> Vec<String> {
-    let marked = |picture: &Value, mark: &str| {
-        picture[mark] == Value::Bool(true)
+fn is_safe(picture: &Value) -> bool {
+    !["nsfw", "humor", "epilepsy"].iter().any(|mark| {
+        picture[*mark] == Value::Bool(true)
             || picture["tags"]
                 .as_array()
                 .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(mark)))
-    };
+    })
+}
+
+// address in field if it names a still image that can be read
+fn still<'a>(picture: &'a Value, field: &str) -> Option<&'a str> {
+    let address = picture[field].as_str()?;
+    let file = address.split(['?', '#']).next()?;
+    let kind = file.rsplit_once('.')?.1.to_lowercase();
+    KINDS.contains(&kind.as_str()).then_some(address)
+}
+
+// filter square safe icons, official first then highest score
+fn icons_among(pictures: &[Value]) -> Vec<String> {
+    let mut usable: Vec<(bool, i64, &str)> = pictures
+        .iter()
+        .filter(|picture| is_safe(picture) && picture["width"] == picture["height"])
+        .filter_map(|picture| {
+            // an .ico cannot be read, its thumbnail can
+            let address = still(picture, "url").or_else(|| still(picture, "thumb"))?;
+            let official = picture["style"].as_str() == Some("official");
+            Some((official, picture["score"].as_i64().unwrap_or(0), address))
+        })
+        .collect();
+    usable.sort_by_key(|(official, score, _)| std::cmp::Reverse((*official, *score)));
+    usable
+        .into_iter()
+        .map(|(_, _, address)| address.to_owned())
+        .collect()
+}
+
+// filter wide safe still images, highest score first
+fn pictures_among(pictures: &[Value]) -> Vec<String> {
     let mut usable: Vec<(i64, String)> = pictures
         .iter()
-        .filter(|picture| {
-            !["nsfw", "humor", "epilepsy"]
-                .iter()
-                .any(|mark| marked(picture, mark))
-        })
+        .filter(|picture| is_safe(picture))
         .filter(|picture| {
             // accept missing dimensions
             match (picture["width"].as_u64(), picture["height"].as_u64()) {
@@ -217,12 +276,8 @@ fn pictures_among(pictures: &[Value]) -> Vec<String> {
             }
         })
         .filter_map(|picture| {
-            let address = picture["url"].as_str()?;
-            let file = address.split(['?', '#']).next()?;
-            let kind = file.rsplit_once('.')?.1.to_lowercase();
-            KINDS
-                .contains(&kind.as_str())
-                .then(|| (picture["score"].as_i64().unwrap_or(0), address.to_owned()))
+            let address = still(picture, "url")?;
+            Some((picture["score"].as_i64().unwrap_or(0), address.to_owned()))
         })
         .collect();
     // preserve api order on score ties
@@ -230,16 +285,30 @@ fn pictures_among(pictures: &[Value]) -> Vec<String> {
     usable.into_iter().map(|(_, address)| address).collect()
 }
 
-fn picture_in(file: &[u8]) -> Result<RgbImage, String> {
+fn decoded(file: &[u8]) -> Result<DynamicImage, String> {
     let picture = ImageReader::new(Cursor::new(file))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
-        .map_err(|e| format!("a picture that cannot be read: {e}"))?
-        .into_rgb8();
+        .map_err(|e| format!("a picture that cannot be read: {e}"))?;
     if picture.width() == 0 || picture.height() == 0 {
         return Err("a picture of no size".to_owned());
     }
+    Ok(picture)
+}
+
+// keeps see-through edges
+fn icon_in(file: &[u8]) -> Result<RgbaImage, String> {
+    let icon = decoded(file)?.into_rgba8();
+    if icon.width() == icon.height() {
+        Ok(icon)
+    } else {
+        Err("an icon that is not square".to_owned())
+    }
+}
+
+fn picture_in(file: &[u8]) -> Result<RgbImage, String> {
+    let picture = decoded(file)?.into_rgb8();
     Ok(if picture.width() > WIDEST {
         let high = (u64::from(picture.height()) * u64::from(WIDEST) / u64::from(picture.width()))
             .max(1) as u32;
@@ -580,10 +649,89 @@ mod tests {
             }
             answer
         };
-        match look_up(&game, &key, fetch) {
+        match look_up(&game, &key, "heroes", pictures_among, picture_in, fetch) {
             Ok(Some(picture)) => println!("a picture {}x{}", picture.width(), picture.height()),
             Ok(None) => println!("no picture of {game}"),
             Err(why) => println!("could not be looked up: {why}"),
         }
+        match look_up(&game, &key, "icons", icons_among, icon_in, fetch) {
+            Ok(Some(icon)) => {
+                println!("an icon {}x{}", icon.width(), icon.height());
+                if let Ok(to) = std::env::var("ECHO_TEST_PICTURE") {
+                    icon.save(to).unwrap();
+                }
+            }
+            Ok(None) => println!("no icon of {game}"),
+            Err(why) => println!("the icon could not be looked up: {why}"),
+        }
+    }
+
+    #[test]
+    fn an_official_square_icon_is_tried_first_and_an_ico_by_its_thumbnail() {
+        let icons = values(
+            r#"[{"score": 9, "style": "custom", "url": "https://cdn.example/a.png", "width": 512, "height": 512},
+                {"score": 1, "style": "official", "url": "https://cdn.example/b.ico", "thumb": "https://cdn.example/b.png", "width": 256, "height": 256},
+                {"score": 50, "url": "https://cdn.example/c.png", "width": 512, "height": 256},
+                {"score": 40, "url": "https://cdn.example/d.png", "nsfw": true},
+                {"score": 30, "url": "https://cdn.example/e.ico"},
+                {"score": 12, "url": "https://cdn.example/f.webp"}]"#,
+        );
+        assert_eq!(
+            icons_among(&icons),
+            [
+                "https://cdn.example/b.png",
+                "https://cdn.example/f.webp",
+                "https://cdn.example/a.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_icon_is_looked_up_with_its_clear_parts_and_a_definite_nothing_is_remembered() {
+        let folder = scratch("icon-fetched");
+        let mut png = Vec::new();
+        let mut picture = RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 0]));
+        picture.put_pixel(1, 1, image::Rgba([200, 40, 10, 255]));
+        picture
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let fetch = |address: &str, key: Option<&str>, _: usize| {
+            assert_eq!(key.is_some(), address.starts_with(API), "{address}");
+            if address.ends_with("/search/autocomplete/Minecraft") {
+                answer(
+                    200,
+                    r#"{"success": true, "data": [{"id": 5, "name": "Minecraft"}]}"#,
+                )
+            } else if address.ends_with("/icons/game/5") {
+                answer(
+                    200,
+                    r#"{"success": true, "data": [{"url": "https://cdn.example/icon.png"}]}"#,
+                )
+            } else {
+                Ok(Answer {
+                    status: 200,
+                    body: png.clone(),
+                })
+            }
+        };
+        assert_eq!(
+            icon_with("Minecraft", &folder, Some(KEY), fetch),
+            Some(picture)
+        );
+        assert!(!folder.join("Minecraft.none").exists());
+        let never = |_: &str, _: Option<&str>, _: usize| -> Result<Answer, String> {
+            panic!("nothing should be fetched")
+        };
+        assert_eq!(icon_with("Minecraft", &folder, None, never), None);
+        let offline = |_: &str, _: Option<&str>, _: usize| -> Result<Answer, String> {
+            Err("no internet".to_owned())
+        };
+        assert_eq!(icon_with("Notepad", &folder, Some(KEY), offline), None);
+        assert!(!folder.join("Notepad.none").exists());
+        let unknown =
+            |_: &str, _: Option<&str>, _: usize| answer(200, r#"{"success": true, "data": []}"#);
+        assert_eq!(icon_with("Notepad", &folder, Some(KEY), unknown), None);
+        assert_eq!(icon_with("Notepad", &folder, Some(KEY), never), None);
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
